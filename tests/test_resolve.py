@@ -12,7 +12,11 @@ def test_every_quirk_entry(raw, expected):
 @pytest.mark.parametrize("raw,expected", [
     ("BRK.B", "BRK-B"),            # share-class dot -> dash
     ("HEI.A", "HEI-A"),
-    ("X.Y", "X-Y"),                # generic single-letter class rule
+    ("X.C", "X-C"),                # recognized class letters convert
+    ("AZN.L", "AZN.L"),            # London listing — NOT a share class (live VXUS bug)
+    ("7203.T", "7203.T"),          # Tokyo
+    ("SHOP.V", "SHOP.V"),          # TSX-V
+    ("BMW.F", "BMW.F"),            # Frankfurt
     ("2330.TW", "2330.TW"),        # foreign listings pass through untouched
     ("0700.HK", "0700.HK"),
     ("NESN.SW", "NESN.SW"),

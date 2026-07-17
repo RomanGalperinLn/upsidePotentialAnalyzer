@@ -68,3 +68,33 @@ proves nothing. Existence check = `quoteType` present OR a long/short name
 present. `FAKETICK` now raises `FundLookupError` → exit 3 (all-failed) as the
 Phase-1 gate requires. Found by the live acceptance run, not by fixtures —
 which is exactly why the gate demands live runs.
+
+## 2026-07-17 — share-class vs exchange-suffix ambiguity (live bug, VXUS)
+
+`AZN.L` (AstraZeneca, LSE) was being converted to `AZN-L` by the generic
+"single-letter dot suffix = US share class" rule — the same shape as `BRK.B`.
+Fix: only recognized CLASS letters {A,B,C,K} convert; single-letter EXCHANGE
+suffixes (L, T, V, F, ...) pass through. The sets don't overlap today; any new
+class letter is a one-line QUIRKS addition. Found by the phase-2 live cold run
+on VXUS — third live-run catch of this build.
+
+## 2026-07-17 — misc phase-2 decisions
+
+- Cache key is `holdings:{fund}:{top_n}` (spec said `holdings:{fund}`): a cached
+  top-10 answer is not a valid answer to `--top 15`. Correctness over literalism.
+- Negative target/quote results are cached with the same TTLs — "we asked and
+  Yahoo had nothing" is real information; avoids re-hammering uncovered symbols.
+- `pytest-cov` used TRANSIENTLY to verify the §14 coverage bar (compute 97%,
+  resolve 94%, cache 89%); not added to project dependencies (§16 closed list).
+- `service.py` added as the cache-aware pipeline core (architecture addition;
+  cli.py stays thin, doctor/compare reuse it).
+- FMP/Finnhub: price-target endpoints are typically paid-tier; adapters detect
+  401/402/403 at runtime, disable themselves for the run, and `doctor` reports
+  the plan situation. Documented in README. Never assumed free.
+
+## 2026-07-17 — resolution is code, not data (cache design fix)
+
+The holdings cache stored RESOLVED symbols, so the AZN.L resolver fix was
+invisible until the 24h TTL expired. Fix: the cache stores what the fund
+reported; `normalize()`/`classify_asset()` re-run on every cache read. Resolver
+improvements now apply instantly to cached data.

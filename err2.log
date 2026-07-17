@@ -1,5 +1,0 @@
-[07/17/26 14:53:37] ERROR    HTTP Error 404:                                    
-                             {"quoteSummary":{"result":null,"error":{"code":"Not
-                             Found","description":"Quote not found for symbol:  
-                             FAKETICK"}}}                                       
-                    WARNING  funds_data failed for FAKETICK: HTTP Error 404:    
