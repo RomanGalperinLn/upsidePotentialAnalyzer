@@ -72,6 +72,45 @@ def aggregate(fund_symbol: str, fund_name: str, fund_type: str, rows: list[Holdi
         warnings=list(warnings), generated_at=datetime.now(timezone.utc))
 
 
+def merge_reports(reports: list[FundReport], allocs: list[float],
+                  min_analysts: int = 1) -> tuple[FundReport, list[dict]]:
+    """Compare mode (§15 phase 3): merge per-fund top holdings into one portfolio
+    view using --alloc weights. Merged weight per holding = Σ allocₖ·weightₖ.
+    Statuses are recomputed from the same quotes/targets (pure). Returns
+    (merged_report, overlaps) where overlaps lists symbols held by 2+ funds."""
+    import dataclasses as dc
+    total = sum(allocs)
+    fracs = [a / total for a in allocs]
+    by_symbol: dict[str, dict] = {}
+    for rep, frac in zip(reports, fracs):
+        for row in rep.rows:
+            key = row.holding.symbol or row.holding.raw_symbol or row.holding.name
+            slot = by_symbol.setdefault(key, {"row": row, "weight": 0.0, "funds": {}})
+            slot["weight"] += frac * row.holding.weight
+            slot["funds"][rep.fund_symbol] = row.holding.weight
+            if slot["row"].quote is None and row.quote is not None:
+                slot["row"] = row                      # prefer the row that has data
+    merged_rows = []
+    overlaps = []
+    for key, slot in by_symbol.items():
+        src = slot["row"]
+        holding = dc.replace(src.holding, weight=slot["weight"])
+        merged_rows.append(build_row(holding, src.quote, src.target,
+                                     min_analysts=min_analysts))
+        if len(slot["funds"]) > 1:
+            overlaps.append({"symbol": key, "name": src.holding.name,
+                             "funds": slot["funds"], "combined": slot["weight"]})
+    merged_rows.sort(key=lambda r: -r.holding.weight)
+    overlaps.sort(key=lambda o: -o["combined"])
+    label = " + ".join(f"{f:.0%} {r.fund_symbol}" for r, f in zip(reports, fracs))
+    warnings = [w for rep in reports for w in rep.warnings]
+    merged = aggregate("PORTFOLIO", label, "COMPARE", merged_rows, warnings,
+                       top_n=max(r.top_n for r in reports))
+    # portfolio-level top-N weight = alloc-weighted sum of each fund's top-N weight
+    merged.top10_weight = sum(f * r.top10_weight for r, f in zip(reports, fracs))
+    return merged, overlaps
+
+
 def coverage_warnings(report: FundReport) -> list[str]:
     """Derive plain-language coverage warnings the summary must lead with (§17)."""
     out: list[str] = []

@@ -26,6 +26,11 @@ QUIRKS: dict[str, str] = {
     "STZ.B": "STZ-B",
 }
 
+# X.Y with Y a single letter is AMBIGUOUS: BRK.B is a US share class, but AZN.L
+# is a London listing (found live on VXUS). Only recognized CLASS letters convert;
+# single-letter EXCHANGE suffixes (L=LSE, T=Tokyo, V=TSXV, F=Frankfurt, ...) pass
+# through. The two sets do not overlap today; new class letters go in QUIRKS.
+_CLASS_LETTERS = {"A", "B", "C", "K"}
 _SHARE_CLASS = re.compile(r"^([A-Z0-9]{1,6})\.([A-Z])$")      # X.Y, Y single letter
 _PLAUSIBLE = re.compile(r"^[A-Z0-9][A-Z0-9.\-=^]{0,14}$")     # anything Yahoo-shaped
 
@@ -43,7 +48,7 @@ def normalize(raw: str | None) -> str | None:
     if sym in QUIRKS:
         return QUIRKS[sym]
     m = _SHARE_CLASS.match(sym)
-    if m:
+    if m and m.group(2) in _CLASS_LETTERS:
         return f"{m.group(1)}-{m.group(2)}"
     if _PLAUSIBLE.match(sym):
         return sym

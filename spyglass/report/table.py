@@ -121,3 +121,26 @@ def render(reports: list[FundReport], console: Console | None = None) -> None:
     for rep in reports:
         render_fund(rep, console)
     render_caveats(reports, console)
+
+
+def render_overlap(overlaps: list[dict], fund_symbols: list[str],
+                   console: Console) -> None:
+    """Compare mode: symbols held by 2+ funds, per-fund weight + combined weight."""
+    if not overlaps:
+        console.print(Panel("No overlapping top holdings between these funds.",
+                            title="Overlap", expand=False))
+        return
+    table = Table(title="Overlapping top holdings", header_style="bold")
+    table.add_column("Ticker")
+    table.add_column("Name")
+    for f in fund_symbols:
+        table.add_column(f"in {f}", justify="right")
+    table.add_column("Combined wt", justify="right")
+    for o in overlaps:
+        cells = [o["symbol"], (o["name"] or "")[:28]]
+        for f in fund_symbols:
+            w = o["funds"].get(f)
+            cells.append(f"{w:.2%}" if w is not None else "—")
+        cells.append(f"{o['combined']:.2%}")
+        table.add_row(*cells)
+    console.print(table)

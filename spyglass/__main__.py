@@ -1,4 +1,4 @@
 """python -m spyglass"""
-from spyglass.cli import app
+from spyglass.cli import run
 
-app()
+run()
