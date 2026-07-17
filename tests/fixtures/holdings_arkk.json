@@ -1,0 +1,77 @@
+{
+ "symbol": "ARKK",
+ "info_subset": {
+  "quoteType": "ETF",
+  "longName": "ARK Innovation ETF",
+  "shortName": "ARK Innovation ETF"
+ },
+ "top_holdings": {
+  "index_name": "Symbol",
+  "columns": [
+   "Name",
+   "Holding Percent"
+  ],
+  "rows": [
+   {
+    "Symbol": "TSLA",
+    "Name": "Tesla Inc",
+    "Holding Percent": 0.101908594
+   },
+   {
+    "Symbol": "TEM",
+    "Name": "Tempus AI Inc Class A common stock",
+    "Holding Percent": 0.0557791
+   },
+   {
+    "Symbol": "AMD",
+    "Name": "Advanced Micro Devices Inc",
+    "Holding Percent": 0.0497914
+   },
+   {
+    "Symbol": "CRSP",
+    "Name": "CRISPR Therapeutics AG",
+    "Holding Percent": 0.0486797
+   },
+   {
+    "Symbol": "HOOD",
+    "Name": "Robinhood Markets Inc Class A",
+    "Holding Percent": 0.0449427
+   },
+   {
+    "Symbol": "SPCX",
+    "Name": "Space Exploration Technologies Corp Class A",
+    "Holding Percent": 0.0448392
+   },
+   {
+    "Symbol": "SHOP",
+    "Name": "Shopify Inc Registered Shs -A- Subord Vtg",
+    "Holding Percent": 0.041813403
+   },
+   {
+    "Symbol": "TWST",
+    "Name": "Twist Bioscience Corp",
+    "Holding Percent": 0.039467
+   },
+   {
+    "Symbol": "COIN",
+    "Name": "Coinbase Global Inc Ordinary Shares - Class A",
+    "Holding Percent": 0.0353499
+   },
+   {
+    "Symbol": "BEAM",
+    "Name": "Beam Therapeutics Inc",
+    "Holding Percent": 0.0330667
+   }
+  ]
+ },
+ "asset_classes": {
+  "cashPosition": 0.00059999997,
+  "stockPosition": 0.97260004,
+  "bondPosition": 0.0,
+  "preferredPosition": 0.0,
+  "convertiblePosition": 0.0,
+  "otherPosition": 0.026800001
+ },
+ "_captured": "2026-07-17T06:35:13.182225+00:00",
+ "_yfinance": "1.2.0"
+}
