@@ -25,9 +25,10 @@ datas: list = []
 binaries: list = []
 hiddenimports: list = []
 
-# The two mandatory collect-alls. curl_cffi carries native transport binaries;
-# customtkinter carries JSON theme data.
-for _pkg in ("customtkinter", "curl_cffi"):
+# Mandatory collect-alls. curl_cffi carries native transport binaries;
+# customtkinter carries JSON theme data; openpyxl (v2: SSGA XLSX holdings
+# files) ships data files PyInstaller misses.
+for _pkg in ("customtkinter", "curl_cffi", "openpyxl"):
     _d, _b, _h = collect_all(_pkg)
     datas += _d
     binaries += _b
@@ -37,6 +38,13 @@ for _pkg in ("customtkinter", "curl_cffi"):
 # build succeeds with no icon present.
 if os.path.isdir("assets"):
     datas += [("assets", "assets")]
+
+# v2: the issuer-holdings registry ships with the app (resolved through
+# sys._MEIPASS by fund_analyzer.paths.bundled_data_path).
+datas += [
+    (os.path.join("fund_analyzer", "data", "issuer_registry.json"),
+     os.path.join("fund_analyzer", "data")),
+]
 _icon = os.path.join("assets", "icon.ico")
 icon = _icon if os.path.exists(_icon) else None
 

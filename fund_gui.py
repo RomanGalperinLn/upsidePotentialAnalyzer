@@ -36,7 +36,13 @@ import customtkinter as ctk  # noqa: E402
 # Engine facade — the GUI's ONLY window into the analysis package. History
 # reads also go through engine wrappers so no other module is imported.
 from fund_analyzer import analyze_fund  # noqa: E402
-from fund_analyzer.engine import compare_funds, history_runs, list_history_funds  # noqa: E402
+from fund_analyzer.engine import (  # noqa: E402
+    compare_funds,
+    default_report_name,
+    history_runs,
+    list_history_funds,
+    write_html_report,
+)
 from fund_gui_logic import (  # noqa: E402
     CAVEAT_FOOTER,
     LOW_COVERAGE_WARNING,
@@ -274,7 +280,16 @@ class FundAnalyzerApp(ctk.CTk):
             command=self._on_export,
             state="disabled",
         )
-        self._export_btn.grid(row=0, column=4, padx=(6, 10), pady=10)
+        self._export_btn.grid(row=0, column=4, padx=6, pady=10)
+
+        self._report_btn = ctk.CTkButton(
+            bar,
+            text="Export report",
+            width=120,
+            command=self._on_export_report,
+            state="disabled",
+        )
+        self._report_btn.grid(row=0, column=6, padx=(6, 10), pady=10)
 
     def _build_main_split(self, parent: Any) -> None:
         main = ctk.CTkFrame(parent, fg_color="transparent")
@@ -784,6 +799,42 @@ class FundAnalyzerApp(ctk.CTk):
             return
         self._set_status(f"Exported to {path}")
 
+    def _on_export_report(self) -> None:
+        """Export the standalone HTML report (§7): inline CSS + base64 chart."""
+        if self._result is None:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".html",
+            initialfile=default_report_name(self._result["fund"]),
+            filetypes=[("HTML files", "*.html"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            import io as _io
+
+            buffer = _io.BytesIO()
+            self._fig.savefig(
+                buffer, format="png", dpi=150, facecolor=self._fig.get_facecolor()
+            )
+            active = (
+                self._mode
+                if self._mode in (self._result.get("modes") or {})
+                else "analyst"
+            )
+            write_html_report(
+                path,
+                self._result,
+                buffer.getvalue(),
+                active_mode=active,
+                caveat_footer=CAVEAT_FOOTER,
+            )
+        except Exception as exc:  # noqa: BLE001 — surface inline, never crash
+            log.exception("report export failed")
+            self._set_status(f"Report export failed: {exc}", error=True)
+            return
+        self._set_status(f"Report written to {path}")
+
     # -- poll loop + UISink implementation ----------------------------------
 
     def _poll(self) -> None:
@@ -820,6 +871,7 @@ class FundAnalyzerApp(ctk.CTk):
         self._set_status(f"Done — {result['fund']}.")
         self._analyze_btn.configure(state="normal")
         self._export_btn.configure(state="normal")
+        self._report_btn.configure(state="normal")
         try:
             self._refresh_history()  # keep the History tab's fund list warm
         except Exception:  # noqa: BLE001 — history must never break a run

@@ -212,6 +212,23 @@ class FundReport:
 # --- Input normalization ---------------------------------------------------
 
 
+def apply_config_thresholds(
+    low_coverage: float | None = None, dispersion: float | None = None
+) -> None:
+    """Apply user-config threshold overrides (§8) to the module constants.
+
+    Called once at startup by the engine/CLI/GUI after ``load_config``.
+    Module-level on purpose: the thresholds are read in properties and the
+    evaluate path, and threading them through every call would bloat pure
+    function signatures for a start-up-time setting.
+    """
+    global LOW_COVERAGE_THRESHOLD, DISPERSION_THRESHOLD
+    if low_coverage is not None and 0 < low_coverage <= 1:
+        LOW_COVERAGE_THRESHOLD = float(low_coverage)
+    if dispersion is not None and dispersion > 0:
+        DISPERSION_THRESHOLD = float(dispersion)
+
+
 def normalize_ticker(raw: str) -> str:
     """Normalize user ticker input: strip, drop a leading ``$``, uppercase.
 

@@ -1,6 +1,8 @@
 # fund_analyzer
 
-Blend sell-side analyst price-target upside across a fund's top holdings.
+Blend sell-side analyst price-target upside across a fund's holdings — with
+full issuer holdings files, fund-overlap analysis, snapshot history, and
+three switchable upside modes (v2).
 
 Give it an ETF or mutual-fund **ticker** (`QQQ`, `VUG`, `ARKK`, `VTSAX`); it
 fetches the fund's top 10 holdings and weights, looks up each holding's
@@ -60,6 +62,124 @@ Error: Enter a ticker, not a fund name.          # exit code 1
 
 Ticker input only: fund-name → ticker resolution is an explicit non-goal
 (names are ambiguous; the tool refuses to fuzzy-match).
+
+## v2 features
+
+### Full holdings from issuer files
+
+For registered ETFs the tool downloads the issuer's **complete daily holdings
+file** instead of Yahoo's top-10 (validated live against SSGA; iShares and
+Invesco parsers built to their documented layouts). The report then shows the
+**parsed as-of date**, the source, and an explicit **unanalyzed tail**.
+Depth is configurable: analyze in weight order until 90% cumulative fund
+weight (default, capped at 50 names) or a fixed `top K`:
+
+```bash
+python -m fund_analyzer SPY                 # issuer file, default depth
+python -m fund_analyzer SPY --depth top25   # top 25 names
+python -m fund_analyzer SPY --depth 0.8     # 80% cumulative coverage
+python -m fund_analyzer SPY --no-issuer     # force Yahoo top-10
+```
+
+Unregistered tickers (and any download/parse failure — issuer sites
+bot-block sometimes) fall back to Yahoo top-10 **with a visible note**.
+Cash/futures/FX rows are classified from the file's asset-class data (no
+quote lookups burned); negative weights (payables/shorts) are carried
+through with their sign and never join a blend.
+
+**Issuer holdings registry** (`fund_analyzer/data/issuer_registry.json`):
+maps `TICKER → {issuer, format, url}`. Formats: `ishares_csv`, `ssga_xlsx`,
+`invesco_csv`. Add your own entries; `{ticker}`/`{ticker_lower}` substitute
+into the URL. Shipped registry covers IVV, IWM, EFA (iShares), SPY + XL*
+sector funds (SSGA), QQQ (Invesco). Vanguard is deliberately absent — their
+disclosure pipeline is hostile to automated fetching; the registry seam is
+where such a source would plug in.
+
+### Concurrent fetching
+
+Quotes fetch on a small thread pool (default 4 workers — deliberately small
+as Yahoo politeness, tunable via `--workers`/config). Results keep weight
+order; progress counts completions monotonically; one failing symbol still
+degrades to a single `n/a` row.
+
+### Concentration & dispersion
+
+The summary shows **HHI** and **effective number of holdings**
+`(Σw)²/Σw²` — always with its basis labeled ("over the analyzed 63.0% of
+the fund"), because an effective N on a top-10 slice reads very differently.
+Per-holding **analyst dispersion** `(high − low)/target` above 60% flags the
+row `~` ("wide analyst disagreement — low-conviction target"), and every
+chart bar carries a low↔high **conviction whisker**.
+
+### Fund overlap (Compare tab / CLI)
+
+```bash
+python -m fund_analyzer overlap QQQ VUG
+```
+
+Weighted overlap = `Σ min(w_A, w_B)` over the union of holdings, with the
+shared-holdings table and a paired bar chart in the GUI's **Compare** tab.
+Symbols are matched after dot/dash canonicalization; **share classes are
+never merged** (GOOG ≠ GOOGL) and ADR/home-listing unification is not
+attempted. If either side only has top-10 data, a prominent caveat says the
+true overlap is likely higher. Exactly two funds (N-way is a non-goal).
+
+### Snapshot history (History tab)
+
+Every successful analysis auto-snapshots into SQLite
+(`%LOCALAPPDATA%\FundAnalyzer\history.db`, WAL mode, versioned schema). The
+summary then shows a delta line vs the prior run —
+`vs last run (2026-06-30): +9.3% → +8.1% — driven mainly by rising prices` —
+with the change **attributed** to a target effect (Δtarget at old price) and
+a price effect (Δprice at old target) that reconcile with a residual. The
+**History** tab charts blended upside over time per fund.
+
+### Upside modes
+
+A segmented control (GUI) / `--mode` (CLI) switches the methodology; chart,
+summary, and caveat follow the active mode, and modes are **never averaged**:
+
+- **Analyst** (default) — the v1 analyst-target blend, unchanged.
+- **Valuation** — each holding's PE (trailing, forward fallback) vs the
+  **median PE of its sector peers within this fund's analyzed set**;
+  cheap > 0, rich < 0. Sectors with < 3 usable peers and negative/absent
+  earnings are n/a. *"It is a relative-cheapness screen, not a price
+  forecast."* A `get_multiples` provider seam awaits true historical
+  percentiles from a paid fundamentals API (not built).
+- **Implied ±** — options-implied expected move per holding (ATM straddle at
+  the nearest expiry ≥ 25 days; zero-bid quotes fall back to last price),
+  displayed as non-directional bands with each holding's own horizon, plus
+  the fund's **own** implied move beside the holdings-weighted figure — the
+  gap reflects index options pricing correlation < 1. Chains are fetched
+  only when this mode is active.
+
+### HTML report export
+
+**Export report** writes a single self-contained HTML file (inline CSS,
+chart embedded as base64 PNG, zero external requests — it renders from
+`file://` with networking disabled and survives email forwarding). Default
+name `{FUND}_{date}_report.html`. Need a PDF? Print to PDF from the browser.
+
+### Configuration
+
+`%LOCALAPPDATA%\FundAnalyzer\config.json` (`~/.fundanalyzer/config.json` in
+dev), created with defaults on first run:
+
+```json
+{
+  "holdings_providers": ["issuer", "yahoo"],
+  "targets_providers": ["yahoo"],
+  "depth": {"coverage_target": 0.9},
+  "max_workers": 4,
+  "low_coverage_threshold": 0.6,
+  "dispersion_flag_threshold": 0.6,
+  "holdings_ttl_hours": 24.0,
+  "quote_ttl_minutes": 15.0
+}
+```
+
+CLI flags override config; the GUI reads it at startup; a malformed file is
+logged and defaults apply (the file is left in place for inspection).
 
 ## Desktop app (GUI)
 
