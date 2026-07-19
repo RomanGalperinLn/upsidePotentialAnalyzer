@@ -1,0 +1,22 @@
+iShares Core S&P 500 ETF
+Fund Holdings as of,"Jul 17, 2026"
+Inception Date,"May 15, 2000"
+Shares Outstanding,"920,150,000"
+Stock,"-"
+Bond,"-"
+
+Ticker,Name,Sector,Asset Class,Market Value,Weight (%),Notional Value,Shares,CUSIP,ISIN,SEDOL,Price,Location,Exchange,Currency
+NVDA,NVIDIA CORP,Information Technology,Equity,"44,290,155,000.00",7.60,"44,290,155,000.00","218,400,000",67066G104,US67066G1040,2379504,202.79,United States,NASDAQ,USD
+AAPL,APPLE INC,Information Technology,Equity,"38,933,000,000.00",6.68,"38,933,000,000.00","116,700,000",037833100,US0378331005,2046251,333.62,United States,NASDAQ,USD
+MSFT,MICROSOFT CORP,Information Technology,Equity,"25,105,000,000.00",4.31,"25,105,000,000.00","63,700,000",594918104,US5949181045,2588173,394.10,United States,NASDAQ,USD
+AMZN,AMAZON.COM INC,Consumer Discretionary,Equity,"20,979,000,000.00",3.60,"20,979,000,000.00","84,900,000",023135106,US0231351067,2000019,247.10,United States,NASDAQ,USD
+GOOGL,ALPHABET INC CLASS A,Communication,Equity,"18,647,000,000.00",3.20,"18,647,000,000.00","53,800,000",02079K305,US02079K3059,BYVY8G0,346.60,United States,NASDAQ,USD
+GOOG,ALPHABET INC CLASS C,Communication,Equity,"15,148,000,000.00",2.60,"15,148,000,000.00","43,800,000",02079K107,US02079K1079,BYY88Y7,345.90,United States,NASDAQ,USD
+BRK.B,BERKSHIRE HATHAWAY INC CLASS B,Financials,Equity,"9,905,000,000.00",1.70,"9,905,000,000.00","20,200,000",084670702,US0846707026,2073390,490.35,United States,New York Stock Exchange Inc.,USD
+7203,TOYOTA MOTOR CORP,Consumer Discretionary,Equity,"3,020,000,000.00",0.52,"3,020,000,000.00","110,000,000",J92676113,JP3633400001,6900643,27.45,Japan,Tokyo Stock Exchange,JPY
+ESM6,S&P500 EMINI FUT JUN 26,Cash and/or Derivatives,Futures,"651,000,000.00",0.11,"651,000,000.00","2,150",ESM26,,,6060.25,United States,Chicago Mercantile Exchange,USD
+XTSLA,BLK CSH FND TREASURY SL AGENCY,Cash and/or Derivatives,Money Market,"1,864,000,000.00",0.32,"1,864,000,000.00","1,864,000,000",449561AV4,,,1.00,United States,-,USD
+USD,USD CASH,Cash and/or Derivatives,Cash,"-291,000,000.00",-0.05,"-291,000,000.00","-291,000,000",,,,,United States,-,USD
+
+"The content contained herein is owned or licensed by BlackRock and/or its third-party information providers and is protected by applicable copyrights."
+"Holdings are subject to change. Provided for informational purposes only, not investment advice."

@@ -1,0 +1,58 @@
+{
+  "_comment": "Fund ticker -> issuer full-holdings file. Formats: ishares_csv | ssga_xlsx | invesco_csv. {ticker} / {ticker_lower} substitute into url. Add your own entries; unknown tickers fall back to Yahoo top-10 automatically. See README 'Issuer holdings registry'.",
+  "IVV": {
+    "issuer": "ishares",
+    "format": "ishares_csv",
+    "url": "https://www.ishares.com/us/products/239726/ishares-core-sp-500-etf/1467271812596.ajax?fileType=csv&fileName=IVV_holdings&dataType=fund"
+  },
+  "IWM": {
+    "issuer": "ishares",
+    "format": "ishares_csv",
+    "url": "https://www.ishares.com/us/products/239710/ishares-russell-2000-etf/1467271812596.ajax?fileType=csv&fileName=IWM_holdings&dataType=fund"
+  },
+  "EFA": {
+    "issuer": "ishares",
+    "format": "ishares_csv",
+    "url": "https://www.ishares.com/us/products/239623/ishares-msci-eafe-etf/1467271812596.ajax?fileType=csv&fileName=EFA_holdings&dataType=fund"
+  },
+  "SPY": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLK": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLF": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLE": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLV": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLI": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLY": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "QQQ": {
+    "issuer": "invesco",
+    "format": "invesco_csv",
+    "url": "https://www.invesco.com/us/financial-products/etfs/holdings/main/holdings/0?audienceType=Investor&action=download&ticker={ticker}"
+  }
+}

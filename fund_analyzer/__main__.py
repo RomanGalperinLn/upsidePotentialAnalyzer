@@ -41,7 +41,27 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.3,
         metavar="SECONDS",
-        help="pause between per-holding fetches (default 0.3, rate-limit protection)",
+        help="pause between per-holding fetches (sequential mode only; default 0.3)",
+    )
+    parser.add_argument(
+        "--depth",
+        metavar="SPEC",
+        help=(
+            "analyzed depth for full issuer holdings: 'top25' (top K names) or "
+            "'0.9' (cumulative coverage target; default 0.9, capped at 50)"
+        ),
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        metavar="N",
+        help="concurrent quote fetches (default 1 = sequential; keep ≤4 for Yahoo politeness)",
+    )
+    parser.add_argument(
+        "--no-issuer",
+        action="store_true",
+        help="skip issuer full-holdings files; use Yahoo top-10 only",
     )
     parser.add_argument(
         "--no-cache", action="store_true", help="bypass the on-disk cache entirely"
@@ -67,6 +87,29 @@ def _configure_logging(verbose: bool) -> None:
         logging.getLogger("yfinance").setLevel(logging.CRITICAL)
 
 
+def _parse_depth(spec: str | None) -> dict | None:
+    """Parse --depth: 'top25' → {"top_k": 25}; '0.9' → {"coverage_target": 0.9}."""
+    if spec is None:
+        return None
+    text = spec.strip().lower().lstrip("=").replace(":", "")
+    if text.startswith("top"):
+        try:
+            return {"top_k": int(text[3:])}
+        except ValueError as exc:
+            raise core.FundAnalyzerError(
+                f"Bad --depth '{spec}': use e.g. 'top25' or '0.9'."
+            ) from exc
+    try:
+        target = float(text)
+    except ValueError as exc:
+        raise core.FundAnalyzerError(
+            f"Bad --depth '{spec}': use e.g. 'top25' or '0.9'."
+        ) from exc
+    if not 0 < target <= 1:
+        raise core.FundAnalyzerError("--depth coverage target must be in (0, 1].")
+    return {"coverage_target": target}
+
+
 def _read_ticker(arg: str | None) -> str:
     """Return the normalized ticker from the CLI arg or an interactive prompt."""
     raw = arg
@@ -88,11 +131,21 @@ def main(argv: list[str] | None = None) -> int:
             cache.NullCache() if args.no_cache else cache.Cache()
         )
         provider = YahooProvider(cache=store)
+        from .providers.issuer_holdings import IssuerHoldingsProvider
+        from .providers.yahoo import YahooTopHoldingsProvider
+
+        chain: list = []
+        if not args.no_issuer:
+            chain.append(IssuerHoldingsProvider(cache=store))
+        chain.append(YahooTopHoldingsProvider(provider))
         result = core.analyze(
             ticker,
             provider=provider,
             top=args.top,
             delay=args.delay,
+            holdings_chain=chain,
+            depth=_parse_depth(args.depth),
+            max_workers=args.workers,
         )
         print(report.render_report(result))
         if args.json:
