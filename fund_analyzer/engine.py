@@ -37,8 +37,12 @@ from .core import (
     FundReport,
     analyze,
     attribute_change,
+    compute_overlap,
     delta_driver_text,
+    holdings_weight_map,
     normalize_ticker,
+    overlap_depth_caveat,
+    resolve_holdings,
 )
 from .providers.base import HoldingsProvider
 from .providers.issuer_holdings import IssuerHoldingsProvider
@@ -113,6 +117,68 @@ def analyze_fund(
     else:
         result["delta"] = None
     return result
+
+
+def compare_funds(
+    fund_a: str,
+    fund_b: str,
+    holdings_chain: Sequence[HoldingsProvider] | None = None,
+) -> dict[str, Any]:
+    """Weighted-overlap comparison of exactly two funds (§2).
+
+    Uses each fund's COMPLETE holdings list from the chain (issuer full
+    files preferred; Yahoo top-10 fallback) — no quote fetches, so this is
+    cheap. Expected failures surface as :class:`ValueError`.
+    """
+    try:
+        ticker_a = normalize_ticker(fund_a)
+        ticker_b = normalize_ticker(fund_b)
+        if ticker_a == ticker_b:
+            raise FundAnalyzerError("Enter two different fund tickers to compare.")
+        cache = Cache()
+        provider = YahooProvider(cache=cache)
+        chain = (
+            list(holdings_chain)
+            if holdings_chain is not None
+            else build_holdings_chain(provider, cache)
+        )
+        warnings: list[str] = []
+        result_a = resolve_holdings(ticker_a, provider, chain, warnings)
+        result_b = resolve_holdings(ticker_b, provider, chain, warnings)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    overlap = compute_overlap(
+        ticker_a,
+        holdings_weight_map(result_a.holdings),
+        ticker_b,
+        holdings_weight_map(result_b.holdings),
+    )
+    caveat = overlap_depth_caveat(result_a.full, result_b.full, ticker_a, ticker_b)
+    return {
+        "fund_a": ticker_a,
+        "fund_b": ticker_b,
+        "weighted_overlap": overlap.weighted_overlap,
+        "n_shared": overlap.n_shared,
+        "shared": [
+            (s.symbol, s.weight_a, s.weight_b, s.contribution) for s in overlap.shared
+        ],
+        "weight_a": overlap.weight_a,
+        "weight_b": overlap.weight_b,
+        "source_a": result_a.source,
+        "source_b": result_b.source,
+        "full_a": result_a.full,
+        "full_b": result_b.full,
+        "as_of_a": result_a.as_of,
+        "as_of_b": result_b.as_of,
+        "depth_caveat": caveat,
+        "warnings": warnings,
+        "methodology_note": (
+            "Symbols matched after dot/dash canonicalization; distinct share "
+            "classes (e.g. GOOG vs GOOGL) are separate lines; ADR/home-listing "
+            "unification is not attempted."
+        ),
+    }
 
 
 def list_history_funds(db: str | Path | None = None) -> list[str]:

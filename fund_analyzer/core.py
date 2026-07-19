@@ -651,6 +651,105 @@ def resolve_holdings(
     )
 
 
+# --- Fund overlap (§2) -------------------------------------------------------
+
+
+def canonical_symbol(symbol: str) -> str:
+    """Symbol identity for overlap matching: trim, uppercase, dots→dashes.
+
+    The dot/dash canonicalization makes ``BRK.B`` (issuer files) and
+    ``BRK-B`` (Yahoo) the same line. Distinct share classes (GOOG vs GOOGL)
+    remain distinct strings and are NEVER merged; ADR/home-listing
+    unification is an explicit non-goal.
+    """
+    return symbol.strip().upper().replace(".", "-")
+
+
+@dataclass
+class SharedHolding:
+    """One symbol held by both funds."""
+
+    symbol: str
+    weight_a: float
+    weight_b: float
+
+    @property
+    def contribution(self) -> float:
+        """min(w_A, w_B), floored at 0 — a short leg contributes no overlap."""
+        return max(0.0, min(self.weight_a, self.weight_b))
+
+
+@dataclass
+class OverlapResult:
+    """Weighted overlap of two funds' holdings."""
+
+    fund_a: str
+    fund_b: str
+    weighted_overlap: float  # Σ min(w_A, w_B) over the union (fraction)
+    shared: list[SharedHolding]  # sorted by contribution descending
+    weight_a: float  # Σ positive weights known for A
+    weight_b: float
+
+    @property
+    def n_shared(self) -> int:
+        return len(self.shared)
+
+
+def holdings_weight_map(holdings: Sequence[Holding]) -> dict[str, float]:
+    """Canonical-symbol → weight map (duplicate lines summed)."""
+    weights: dict[str, float] = {}
+    for holding in holdings:
+        key = canonical_symbol(holding.symbol)
+        if not key:
+            continue
+        weights[key] = weights.get(key, 0.0) + holding.weight
+    return weights
+
+
+def compute_overlap(
+    fund_a: str,
+    map_a: dict[str, float],
+    fund_b: str,
+    map_b: dict[str, float],
+) -> OverlapResult:
+    """Weighted overlap ``Σ_s min(w_A[s], w_B[s])`` over the union.
+
+    Symbols must already be canonicalized (see :func:`holdings_weight_map`).
+    Contributions are floored at zero so negative rows (shorts/payables)
+    never subtract from overlap. Symmetric by construction.
+    """
+    shared: list[SharedHolding] = []
+    for symbol in map_a.keys() & map_b.keys():
+        entry = SharedHolding(symbol, map_a[symbol], map_b[symbol])
+        if entry.contribution > 0:
+            shared.append(entry)
+    shared.sort(key=lambda s: s.contribution, reverse=True)
+    return OverlapResult(
+        fund_a=fund_a,
+        fund_b=fund_b,
+        weighted_overlap=sum(s.contribution for s in shared),
+        shared=shared,
+        weight_a=sum(w for w in map_a.values() if w > 0),
+        weight_b=sum(w for w in map_b.values() if w > 0),
+    )
+
+
+def overlap_depth_caveat(
+    full_a: bool, full_b: bool, fund_a: str, fund_b: str
+) -> str | None:
+    """§2.3 depth-asymmetry caveat; None when both sides are full files."""
+    if full_a and full_b:
+        return None
+
+    def label(full: bool) -> str:
+        return "full" if full else "top-10"
+
+    return (
+        f"computed on partial holdings ({fund_a}: {label(full_a)}, "
+        f"{fund_b}: {label(full_b)}) — true overlap is likely higher."
+    )
+
+
 # --- Run-over-run delta attribution (§3.4) ----------------------------------
 
 

@@ -378,6 +378,36 @@ def drain_scoped(
         _dispatch(msg, sink)
 
 
+# --- Compare tab (§2.4) ------------------------------------------------------
+
+
+def overlap_headline(overlap: dict[str, Any]) -> str:
+    """``QQQ and VUG share 62.4% of portfolio weight across 214 common holdings``."""
+    return (
+        f"{overlap['fund_a']} and {overlap['fund_b']} share "
+        f"{overlap['weighted_overlap'] * 100.0:.1f}% of portfolio weight "
+        f"across {overlap['n_shared']} common holdings"
+    )
+
+
+def compare_chart_series(
+    shared: list[tuple[str, float, float, float]], top_n: int = 15
+) -> tuple[list[str], list[float], list[float], list[float]]:
+    """Top-N shared names for the paired bar chart.
+
+    Input rows are ``(symbol, w_a, w_b, contribution)`` sorted by
+    contribution descending; output is reversed so the biggest shared
+    position plots at the top of a bottom-origin ``barh``. Values in %.
+    """
+    top = list(shared[:top_n])
+    top.reverse()
+    labels = [row[0] for row in top]
+    weight_a = [row[1] * 100.0 for row in top]
+    weight_b = [row[2] * 100.0 for row in top]
+    overlap_part = [row[3] * 100.0 for row in top]
+    return labels, weight_a, weight_b, overlap_part
+
+
 # --- Run-over-run delta display (§3.4) -------------------------------------
 
 
