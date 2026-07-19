@@ -383,15 +383,23 @@ class IssuerHoldingsProvider:
             log.warning("issuer registry entry for %s has unknown format %r", ticker, fmt)
             return None
 
-        content = self._get_content(ticker, entry)
+        content, from_cache = self._get_content(ticker, entry)
         if content is None:
             return None
         try:
             payload: Any = content if fmt in BINARY_FORMATS else content.decode("utf-8-sig", errors="replace")
             holdings, as_of = parser(payload)
-        except Exception:
-            log.warning("issuer file for %s failed to parse — falling back", ticker, exc_info=True)
+        except Exception as exc:
+            log.warning("issuer file for %s failed to parse (%s) — falling back", ticker, exc)
+            log.debug("issuer parse traceback", exc_info=True)
             return None
+        if not from_cache:
+            # Cache only content that PARSED — a bot-wall or truncated
+            # download must never be memoized as a holdings file.
+            self._cache.set(
+                self._cache_key(ticker),
+                {"b64": base64.b64encode(content).decode("ascii")},
+            )
         return HoldingsResult(
             holdings=holdings,
             source=f"issuer file ({entry.get('issuer', 'unknown')})",
@@ -401,12 +409,17 @@ class IssuerHoldingsProvider:
 
     # -- internals -----------------------------------------------------------
 
-    def _get_content(self, ticker: str, entry: dict[str, str]) -> bytes | None:
-        key = f"issuerfile:{ticker.upper()}"
-        cached = self._cache.get(key, HOLDINGS_TTL)
+    @staticmethod
+    def _cache_key(ticker: str) -> str:
+        return f"issuerfile:{ticker.upper()}"
+
+    def _get_content(self, ticker: str, entry: dict[str, str]) -> tuple[bytes | None, bool]:
+        """Return ``(content, from_cache)``; caching happens after a
+        successful parse in :meth:`fetch`, never here."""
+        cached = self._cache.get(self._cache_key(ticker), HOLDINGS_TTL)
         if cached is not None:
             try:
-                return base64.b64decode(cached["b64"])
+                return base64.b64decode(cached["b64"]), True
             except (KeyError, TypeError, ValueError):
                 pass  # unreadable cache entry — refetch
 
@@ -425,12 +438,11 @@ class IssuerHoldingsProvider:
                 )
                 log.debug("issuer download traceback", exc_info=True)
         if content is None:
-            return None
+            return None, False
         if _looks_like_html(content):
             log.warning("issuer endpoint for %s returned HTML (blocked?) — falling back", ticker)
-            return None
-        self._cache.set(key, {"b64": base64.b64encode(content).decode("ascii")})
-        return content
+            return None, False
+        return content, False
 
     @staticmethod
     def _download(url: str) -> bytes:
@@ -459,6 +471,12 @@ def _ssl_context() -> ssl.SSLContext:
 
 
 def _looks_like_html(content: bytes) -> bool:
-    """Issuer endpoints sometimes answer bot-walls with HTML, status 200."""
-    head = content[:300].lstrip().lower()
-    return head.startswith((b"<!doctype", b"<html"))
+    """Issuer endpoints sometimes answer bot-walls with HTML, status 200.
+
+    Checked broadly: Invesco's wall opens with an HTML comment, not
+    ``<!DOCTYPE``, so the first KB is searched for an ``<html`` tag too.
+    """
+    head = content[:1024].lstrip().lower()
+    if head.startswith((b"<!doctype", b"<html", b"<!--", b"<script")):
+        return True
+    return b"<html" in head

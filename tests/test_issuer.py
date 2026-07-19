@@ -206,6 +206,37 @@ class TestIssuerProvider:
         )
         assert provider.fetch("FUND") is None
 
+    def test_comment_prefixed_bot_wall_detected(self, tmp_path):
+        # Invesco's wall opens with an HTML comment, not <!DOCTYPE (seen live).
+        wall = b"<!--\n* SPA language shim\n-->\n<!DOCTYPE html>\n<html lang='en'>x</html>"
+        provider = IssuerHoldingsProvider(
+            cache=Cache(tmp_path),
+            registry={"FUND": {"issuer": "t", "format": "invesco_csv", "url": "u"}},
+            fetcher=lambda url: wall,
+        )
+        assert provider.fetch("FUND") is None
+
+    def test_unparseable_content_never_cached(self, tmp_path):
+        # A junk (non-HTML, non-parseable) response must not be memoized:
+        # the next run should re-download rather than replay the failure.
+        calls = {"n": 0}
+        payloads = [b"garbage,that,is,not,holdings", (DATA / "ishares_sample.csv").read_bytes()]
+
+        def fetcher(url: str) -> bytes:
+            payload = payloads[min(calls["n"], 1)]
+            calls["n"] += 1
+            return payload
+
+        provider = IssuerHoldingsProvider(
+            cache=Cache(tmp_path),
+            registry={"FUND": {"issuer": "t", "format": "ishares_csv", "url": "u"}},
+            fetcher=fetcher,
+        )
+        assert provider.fetch("FUND") is None  # junk → parse fails, NOT cached
+        result = provider.fetch("FUND")  # re-downloads, now good
+        assert result is not None and len(result.holdings) == 11
+        assert calls["n"] == 2
+
     def test_file_cached_for_reruns(self, tmp_path):
         provider, calls = _provider_with("ishares_sample.csv", "ishares_csv", tmp_path)
         provider.fetch("FUND")

@@ -121,8 +121,42 @@ def _read_ticker(arg: str | None) -> str:
     return core.normalize_ticker(raw)
 
 
+def _overlap_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer overlap A B`` — two-fund overlap (§2.5)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer overlap",
+        description="Weighted holdings overlap of exactly two funds.",
+    )
+    parser.add_argument("fund_a", help="first fund ticker")
+    parser.add_argument("fund_b", help="second fund ticker")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import compare_funds
+
+        print(report.render_overlap(compare_funds(args.fund_a, args.fund_b)))
+        return 0
+    except (ValueError, core.FundAnalyzerError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Unexpected error: {exc} (re-run with --verbose)", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI; returns the process exit code."""
+    argv = list(sys.argv[1:]) if argv is None else list(argv)
+    if argv and argv[0] == "overlap":
+        return _overlap_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:

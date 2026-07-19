@@ -36,13 +36,14 @@ import customtkinter as ctk  # noqa: E402
 # Engine facade — the GUI's ONLY window into the analysis package. History
 # reads also go through engine wrappers so no other module is imported.
 from fund_analyzer import analyze_fund  # noqa: E402
-from fund_analyzer.engine import history_runs, list_history_funds  # noqa: E402
+from fund_analyzer.engine import compare_funds, history_runs, list_history_funds  # noqa: E402
 from fund_gui_logic import (  # noqa: E402
     CAVEAT_FOOTER,
     LOW_COVERAGE_WARNING,
     NO_TARGETS_MESSAGE,
     augment_error,
     chart_series,
+    compare_chart_series,
     coverage_line,
     coverage_of_top_n,
     default_export_name,
@@ -58,6 +59,7 @@ from fund_gui_logic import (  # noqa: E402
     fmt_weight,
     is_low_coverage,
     normalize_input,
+    overlap_headline,
     progress_message,
     row_marker,
     row_marker_ext,
@@ -148,6 +150,22 @@ def enable_dpi_awareness() -> None:
             pass
 
 
+class _CompareSink:
+    """UISink adapter routing 'compare'-scope messages to the Compare tab."""
+
+    def __init__(self, app: "FundAnalyzerApp") -> None:
+        self._app = app
+
+    def on_progress(self, i: int, n: int, symbol: str) -> None:
+        """Compare runs emit no per-holding progress; ignore defensively."""
+
+    def on_done(self, result: dict) -> None:
+        self._app._on_compare_done(result)
+
+    def on_error(self, message: str) -> None:
+        self._app._on_compare_error(message)
+
+
 # --- The application -------------------------------------------------------
 
 
@@ -192,7 +210,10 @@ class FundAnalyzerApp(ctk.CTk):
         self._tabs = ctk.CTkTabview(self, command=self._on_tab_change)
         self._tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         analyze_tab = self._tabs.add("Analyze")
+        compare_tab = self._tabs.add("Compare")
         history_tab = self._tabs.add("History")
+        self._compare_run_id = 0  # independent guard for the Compare tab
+        self._compare_result: dict[str, Any] | None = None
 
         # Analyze tab keeps the v1 three-row layout (middle row grows).
         analyze_tab.grid_columnconfigure(0, weight=1)
@@ -204,6 +225,7 @@ class FundAnalyzerApp(ctk.CTk):
         # Single figure + canvas, created once and reused every run (§5).
         self._build_figure()
 
+        self._build_compare_tab(compare_tab)
         self._build_history_tab(history_tab)
 
         self._entry.focus_set()
@@ -346,6 +368,172 @@ class FundAnalyzerApp(ctk.CTk):
             text_color=MUTED_FG,
         )
         self._caveat.grid(row=4, column=0, sticky="ew", padx=12, pady=(2, 10))
+
+    def _build_compare_tab(self, parent: Any) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        bar = ctk.CTkFrame(parent)
+        bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        bar.grid_columnconfigure(4, weight=1)
+        self._cmp_entry_a = ctk.CTkEntry(bar, placeholder_text="First fund, e.g. QQQ", width=170)
+        self._cmp_entry_a.grid(row=0, column=0, padx=(10, 6), pady=10)
+        ctk.CTkLabel(bar, text="vs").grid(row=0, column=1, padx=2)
+        self._cmp_entry_b = ctk.CTkEntry(bar, placeholder_text="Second fund, e.g. VUG", width=170)
+        self._cmp_entry_b.grid(row=0, column=2, padx=6, pady=10)
+        self._cmp_entry_b.bind("<Return>", lambda _e: self._on_compare())
+        self._compare_btn = ctk.CTkButton(bar, text="Compare", width=100, command=self._on_compare)
+        self._compare_btn.grid(row=0, column=3, padx=6, pady=10)
+        self._cmp_status = ctk.CTkLabel(bar, text="Overlap needs no per-holding quotes — it is fast.", anchor="w")
+        self._cmp_status.grid(row=0, column=4, sticky="ew", padx=10, pady=10)
+
+        body = ctk.CTkFrame(parent, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=45)
+        body.grid_columnconfigure(1, weight=55)
+
+        table_frame = ctk.CTkFrame(body)
+        table_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
+        columns = ("symbol", "wa", "wb", "overlap")
+        self._cmp_tree = ttk.Treeview(
+            table_frame, columns=columns, show="headings", style="Fund.Treeview"
+        )
+        for col, (label, anchor, width) in {
+            "symbol": ("Symbol", "w", 80),
+            "wa": ("Weight A", "e", 90),
+            "wb": ("Weight B", "e", 90),
+            "overlap": ("Overlap", "e", 90),
+        }.items():
+            self._cmp_tree.heading(col, text=label, anchor=anchor)
+            self._cmp_tree.column(col, anchor=anchor, width=width, stretch=True)
+        cmp_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self._cmp_tree.yview)
+        self._cmp_tree.configure(yscrollcommand=cmp_scroll.set)
+        self._cmp_tree.grid(row=0, column=0, sticky="nsew")
+        cmp_scroll.grid(row=0, column=1, sticky="ns")
+
+        chart_frame = ctk.CTkFrame(body)
+        chart_frame.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        chart_frame.grid_rowconfigure(0, weight=1)
+        chart_frame.grid_columnconfigure(0, weight=1)
+        # Compare owns its own single reused Figure (same discipline as §5).
+        self._cmp_fig = Figure(figsize=(5.6, 4.0), dpi=100, facecolor=PANEL_BG)
+        self._cmp_ax = self._cmp_fig.add_subplot(111)
+        self._cmp_canvas = FigureCanvasTkAgg(self._cmp_fig, master=chart_frame)
+        self._cmp_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+
+        bottom = ctk.CTkFrame(parent)
+        bottom.grid(row=2, column=0, sticky="ew", padx=8, pady=(4, 8))
+        bottom.grid_columnconfigure(0, weight=1)
+        self._cmp_headline = ctk.CTkLabel(
+            bottom, text="", anchor="w", font=ctk.CTkFont(size=17, weight="bold")
+        )
+        self._cmp_headline.grid(row=0, column=0, sticky="ew", padx=12, pady=(8, 2))
+        self._cmp_caveat = ctk.CTkLabel(
+            bottom, text="", anchor="w", justify="left", wraplength=1000,
+            text_color=WARNING_FG,
+        )
+        self._cmp_caveat.grid(row=1, column=0, sticky="ew", padx=12, pady=2)
+        self._cmp_note = ctk.CTkLabel(
+            bottom, text="", anchor="w", justify="left", wraplength=1000,
+            text_color=MUTED_FG,
+        )
+        self._cmp_note.grid(row=2, column=0, sticky="ew", padx=12, pady=(2, 8))
+
+    # -- Compare tab behavior ------------------------------------------------
+
+    def _on_compare(self) -> None:
+        ticker_a, err_a = normalize_input(self._cmp_entry_a.get())
+        ticker_b, err_b = normalize_input(self._cmp_entry_b.get())
+        error = err_a or err_b
+        if error:
+            self._set_cmp_status(error, error=True)
+            return
+        if ticker_a is None or ticker_b is None:
+            return  # one side empty — ignore the click
+        # Independent per-tab guard: supersedes only prior COMPARE runs.
+        self._compare_run_id += 1
+        run_id = self._compare_run_id
+        self._compare_btn.configure(state="disabled")
+        self._set_cmp_status(f"Comparing {ticker_a} vs {ticker_b}…")
+        threading.Thread(
+            target=self._compare_worker, args=(ticker_a, ticker_b, run_id), daemon=True
+        ).start()
+
+    def _compare_worker(self, ticker_a: str, ticker_b: str, run_id: int) -> None:
+        """Worker thread: touches NO widgets, only the queue (scope 'compare')."""
+        try:
+            result = compare_funds(ticker_a, ticker_b)
+            self._queue.put(done_message(run_id, result, scope="compare"))
+        except Exception as exc:  # noqa: BLE001 — surface everything inline
+            log.exception("compare failed for %s vs %s", ticker_a, ticker_b)
+            self._queue.put(
+                error_message(run_id, augment_error(str(exc)), scope="compare")
+            )
+
+    def _on_compare_done(self, result: dict[str, Any]) -> None:
+        self._compare_result = result
+        self._cmp_headline.configure(text=overlap_headline(result))
+        caveats = []
+        if result.get("depth_caveat"):
+            caveats.append(f"⚠ {result['depth_caveat']}")
+        caveats.extend(f"⚠ {w}" for w in result.get("warnings") or [])
+        self._cmp_caveat.configure(text="\n".join(caveats))
+        self._cmp_note.configure(text=result.get("methodology_note") or "")
+        self._fill_compare_table(result)
+        self._draw_compare_chart(result)
+        self._set_cmp_status(f"Done — {result['fund_a']} vs {result['fund_b']}.")
+        self._compare_btn.configure(state="normal")
+
+    def _on_compare_error(self, message: str) -> None:
+        self._set_cmp_status(message, error=True)
+        self._compare_btn.configure(state="normal")
+
+    def _fill_compare_table(self, result: dict[str, Any]) -> None:
+        self._cmp_tree.delete(*self._cmp_tree.get_children())
+        for symbol, wa, wb, contribution in result["shared"]:
+            self._cmp_tree.insert(
+                "", "end",
+                values=(symbol, fmt_weight(wa), fmt_weight(wb), fmt_weight(contribution)),
+            )
+
+    def _draw_compare_chart(self, result: dict[str, Any]) -> None:
+        ax = self._cmp_ax
+        ax.clear()
+        ax.set_facecolor(PANEL_BG)
+        for spine in ax.spines.values():
+            spine.set_color(HEADING_BG)
+        ax.tick_params(colors=PANEL_FG, labelsize=8)
+
+        labels, weight_a, weight_b, overlap_part = compare_chart_series(result["shared"])
+        if not labels:
+            ax.text(0.5, 0.5, "No shared holdings found.", ha="center", va="center",
+                    color=MUTED_FG, transform=ax.transAxes)
+        else:
+            y = list(range(len(labels)))
+            height = 0.38
+            # Paired bars; the min(w_A, w_B) portion is emphasized full-alpha,
+            # the excess above the overlap rendered translucent.
+            ax.barh([yi + height / 2 for yi in y], weight_a, height=height,
+                    color=ACCENT, alpha=0.35, zorder=3, label=result["fund_a"])
+            ax.barh([yi + height / 2 for yi in y], overlap_part, height=height,
+                    color=ACCENT, zorder=4)
+            ax.barh([yi - height / 2 for yi in y], weight_b, height=height,
+                    color=GREEN, alpha=0.35, zorder=3, label=result["fund_b"])
+            ax.barh([yi - height / 2 for yi in y], overlap_part, height=height,
+                    color=GREEN, zorder=4)
+            ax.set_yticks(y)
+            ax.set_yticklabels(labels)
+            ax.set_xlabel("Weight (%)", color=PANEL_FG)
+            ax.legend(loc="lower right", fontsize=8, facecolor=PANEL_BG,
+                      edgecolor=HEADING_BG, labelcolor=PANEL_FG)
+        self._cmp_fig.tight_layout()
+        self._cmp_canvas.draw_idle()
+
+    def _set_cmp_status(self, text: str, *, error: bool = False) -> None:
+        self._cmp_status.configure(text=text, text_color=ERROR_FG if error else PANEL_FG)
 
     def _build_history_tab(self, parent: Any) -> None:
         parent.grid_columnconfigure(0, weight=1)
@@ -557,8 +745,11 @@ class FundAnalyzerApp(ctk.CTk):
         try:
             drain_scoped(
                 self._queue.get_nowait,
-                sinks={"analyze": self},
-                current_ids={"analyze": self._run_id},
+                sinks={"analyze": self, "compare": _CompareSink(self)},
+                current_ids={
+                    "analyze": self._run_id,
+                    "compare": self._compare_run_id,
+                },
             )
         finally:
             # Re-arm unconditionally, or one stray exception kills the UI.

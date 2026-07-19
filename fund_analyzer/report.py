@@ -225,6 +225,41 @@ def render_report(report: FundReport) -> str:
     return "\n".join(lines)
 
 
+def render_overlap(overlap: dict[str, Any], max_rows: int = 25) -> str:
+    """Plain-text overlap report for the CLI (§2.5) — same content as the tab."""
+    a, b = overlap["fund_a"], overlap["fund_b"]
+    lines = [
+        f"{a} and {b} share {_fmt_pct(overlap['weighted_overlap'])} of portfolio "
+        f"weight across {overlap['n_shared']} common holdings.",
+        "",
+        f"  {a}: {overlap['source_a']}"
+        + (f", as of {overlap['as_of_a']}" if overlap.get("as_of_a") else ""),
+        f"  {b}: {overlap['source_b']}"
+        + (f", as_of {overlap['as_of_b']}".replace("as_of", "as of") if overlap.get("as_of_b") else ""),
+    ]
+    if overlap.get("depth_caveat"):
+        lines += ["", f"⚠  {overlap['depth_caveat']}"]
+    for warning in overlap.get("warnings") or []:
+        lines.append(f"⚠  {warning}")
+    shared = overlap["shared"]
+    if shared:
+        lines += ["", f"{'Symbol':<8}  {'w(' + a + ')':>9}  {'w(' + b + ')':>9}  {'overlap':>9}"]
+        lines.append(f"{'-'*8}  {'-'*9}  {'-'*9}  {'-'*9}")
+        for symbol, wa, wb, contribution in shared[:max_rows]:
+            lines.append(
+                f"{symbol:<8}  {_fmt_pct(wa):>9}  {_fmt_pct(wb):>9}  "
+                f"{_fmt_pct(contribution):>9}"
+            )
+        if len(shared) > max_rows:
+            rest = sum(c for *_x, c in shared[max_rows:])
+            lines.append(
+                f"… {len(shared) - max_rows} more shared names contributing "
+                f"{_fmt_pct(rest)}"
+            )
+    lines += ["", f"Note: {overlap['methodology_note']}"]
+    return "\n".join(lines)
+
+
 def render_delta_line(delta: dict[str, Any] | None) -> str:
     """Run-over-run delta line for the CLI (mirrors the GUI's wording)."""
     if not delta:
