@@ -199,6 +199,17 @@ def _positive_number(value: Any) -> float | None:
     return float(value)
 
 
+def _finite(value: Any) -> float | None:
+    """Coerce to a finite float (0.0 allowed — option bids can be zero)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 # --- Provider --------------------------------------------------------------
 
 
@@ -303,6 +314,101 @@ class YahooProvider:
         ):
             self._cache.set(key, asdict(quote))
         return quote
+
+    # -- options (Mode C) ----------------------------------------------------
+
+    #: Nearest listed expiry at least this many days out (shorter-dated
+    #: straddles are too noisy for a screening figure).
+    MIN_EXPIRY_DAYS = 25
+
+    def get_expected_move(self, symbol: str) -> tuple[float, str] | None:
+        """Options-implied expected move: ATM straddle / spot (±fraction).
+
+        Method: nearest listed expiry ≥ 25 days out; ATM strike nearest to
+        spot present on both sides; mids per :func:`core.option_mid` (zero
+        bid → lastPrice fallback). Unoptionable/sparse names → None. Cached
+        15 minutes — chains are slow, which is also why this is fetched only
+        when Mode C is active.
+        """
+        from ..core import option_mid, straddle_expected_move
+
+        key = f"impliedmove:{symbol}"
+        cached = self._cache.get(key, QUOTE_TTL)
+        if cached is not None:
+            move, expiry = cached.get("move"), cached.get("expiry")
+            return (move, expiry) if move is not None else None
+        try:
+            ticker = yf.Ticker(symbol)
+            expiry = self._pick_expiry(ticker)
+            if expiry is None:
+                return None
+            spot = _positive_number(
+                (ticker.info or {}).get("regularMarketPrice")
+            )
+            if spot is None:
+                try:
+                    spot = _positive_number(ticker.fast_info.last_price)
+                except Exception:
+                    spot = None
+            if spot is None:
+                return None
+            chain = ticker.option_chain(expiry)
+            calls, puts = chain.calls, chain.puts
+            strikes = sorted(
+                set(calls["strike"].tolist()) & set(puts["strike"].tolist()),
+                key=lambda s: abs(s - spot),
+            )
+            if not strikes:
+                return None
+            atm = strikes[0]
+            call_row = calls[calls["strike"] == atm].iloc[0]
+            put_row = puts[puts["strike"] == atm].iloc[0]
+            call_mid = option_mid(
+                _finite(call_row.get("bid")),
+                _finite(call_row.get("ask")),
+                _finite(call_row.get("lastPrice")),
+            )
+            put_mid = option_mid(
+                _finite(put_row.get("bid")),
+                _finite(put_row.get("ask")),
+                _finite(put_row.get("lastPrice")),
+            )
+            move = straddle_expected_move(call_mid, put_mid, spot)
+            if move is None:
+                return None
+            self._cache.set(key, {"move": move, "expiry": expiry})
+            return move, expiry
+        except Exception:
+            log.debug("option chain unavailable for %s", symbol, exc_info=True)
+            return None
+
+    def _pick_expiry(self, ticker: Any) -> str | None:
+        """Nearest expiry ≥ MIN_EXPIRY_DAYS out; None for unoptionable names."""
+        import datetime as _dt
+
+        try:
+            expiries = list(ticker.options or ())
+        except Exception:
+            return None
+        today = _dt.date.today()
+        for expiry in expiries:  # yfinance returns these sorted ascending
+            try:
+                date = _dt.datetime.strptime(expiry, "%Y-%m-%d").date()
+            except ValueError:
+                continue
+            if (date - today).days >= self.MIN_EXPIRY_DAYS:
+                return expiry
+        return None
+
+    def get_multiples(self, symbol: str) -> dict[str, Any] | None:
+        """SEAM (§5.1): historical-multiple percentiles for valuation mode.
+
+        Yahoo free data has no usable multiple history; the cross-sectional
+        PEs already ride on :meth:`get_quote`. A paid fundamentals provider
+        (e.g. FMP) implements this to return true historical percentiles —
+        by design, without touching core.py.
+        """
+        return None
 
     # -- internals ----------------------------------------------------------
 

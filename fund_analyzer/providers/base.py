@@ -83,3 +83,15 @@ class Provider(Protocol):
         """Return the holdings' as-of date if the source exposes one, else
         None (the report then prints a fixed staleness note)."""
         ...  # pragma: no cover
+
+    def get_expected_move(self, symbol: str) -> tuple[float, str] | None:
+        """Options-implied expected move ``(±fraction, expiry_date)`` for
+        Mode C, or None when unoptionable/unavailable. Minimal providers may
+        omit this method — core degrades every row to n/a."""
+        ...  # pragma: no cover
+
+    def get_multiples(self, symbol: str) -> dict | None:
+        """SEAM for valuation mode v2: true historical multiple percentiles
+        from a paid fundamentals API (e.g. FMP). Yahoo returns None — the
+        cross-sectional PEs already ride on :meth:`get_quote`."""
+        ...  # pragma: no cover

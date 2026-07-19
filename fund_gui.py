@@ -58,6 +58,10 @@ from fund_gui_logic import (  # noqa: E402
     fmt_upside,
     fmt_weight,
     is_low_coverage,
+    MODE_LABELS,
+    mode_caveat_text,
+    mode_chart_series,
+    mode_summary_line,
     normalize_input,
     overlap_headline,
     progress_message,
@@ -248,6 +252,13 @@ class FundAnalyzerApp(ctk.CTk):
             bar, text="Analyze", width=100, command=self._on_analyze
         )
         self._analyze_btn.grid(row=0, column=1, padx=6, pady=10)
+
+        self._mode = "analyst"
+        self._mode_control = ctk.CTkSegmentedButton(
+            bar, values=list(MODE_LABELS), command=self._on_mode_change, width=240
+        )
+        self._mode_control.set("Analyst")
+        self._mode_control.grid(row=0, column=5, padx=6, pady=10)
 
         self._progress = ctk.CTkProgressBar(bar, width=180, mode="determinate")
         self._progress.grid(row=0, column=2, padx=6, pady=10)
@@ -706,21 +717,55 @@ class FundAnalyzerApp(ctk.CTk):
         thread.start()
 
     def _worker(self, ticker: str, run_id: int) -> None:
-        """Runs on a daemon thread. Touches NO widgets — only the queue."""
+        """Runs on a daemon thread. Touches NO widgets — only the queue.
+
+        The engine's progress callback fires from ITS worker threads under
+        concurrent fetching — safe here because this callback only does
+        ``queue.put`` (thread-safe by contract).
+        """
         def progress(i: int, n: int, symbol: str) -> None:
             self._queue.put(progress_message(run_id, i, n, symbol))
 
+        kwargs: dict[str, Any] = dict(
+            top_n=self._top_n, polite_delay=self._polite_delay, progress=progress
+        )
+        if self._engine_accepts_mode():
+            kwargs["mode"] = self._mode
         try:
-            result = self._engine(
-                ticker,
-                top_n=self._top_n,
-                polite_delay=self._polite_delay,
-                progress=progress,
-            )
+            result = self._engine(ticker, **kwargs)
             self._queue.put(done_message(run_id, result))
         except Exception as exc:  # noqa: BLE001 — every failure must reach the UI
             log.exception("analysis failed for %s", ticker)
             self._queue.put(error_message(run_id, augment_error(str(exc))))
+
+    def _engine_accepts_mode(self) -> bool:
+        """True when the injected engine takes a ``mode`` kwarg (fakes may not)."""
+        import inspect
+
+        try:
+            params = inspect.signature(self._engine).parameters
+        except (TypeError, ValueError):
+            return False
+        return "mode" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _on_mode_change(self, label: str) -> None:
+        """Segmented control: chart, summary, and caveat follow the mode.
+
+        Analyst ↔ valuation switch instantly (data already fetched); implied
+        move needs option chains, so a result without them triggers a fresh
+        run for the same fund.
+        """
+        self._mode = MODE_LABELS.get(label, "analyst")
+        if self._result is None:
+            return  # next Analyze will use the selected mode
+        if self._mode in (self._result.get("modes") or {"analyst": None}):
+            self._render(self._result)
+            return
+        if self._mode == "implied_move":
+            self._set_status("Fetching option chains for implied move…")
+            self._start_run(self._result["fund"])
 
     def _on_export(self) -> None:
         if self._result is None:
@@ -791,8 +836,60 @@ class FundAnalyzerApp(ctk.CTk):
 
     def _render(self, result: dict[str, Any]) -> None:
         self._fill_table(result["rows"], result.get("rows_ext"))
-        self._draw_chart(result)
-        self._fill_summary(result)
+        mode = (result.get("modes") or {}).get(self._mode)
+        if mode is not None and self._mode != "analyst":
+            self._draw_mode_chart(result, mode)
+        else:
+            self._draw_chart(result)
+        self._fill_summary(result, mode)
+        self._caveat.configure(text=mode_caveat_text(mode))
+
+    def _draw_mode_chart(self, result: dict[str, Any], mode: dict[str, Any]) -> None:
+        """Chart for valuation / implied modes (whiskers are analyst-only)."""
+        ax = self._ax
+        ax.clear()
+        self._style_axes()
+        labels, values = mode_chart_series(result["rows"], mode["per_holding"])
+        if not labels:
+            ax.text(0.5, 0.5, "No holdings covered by this mode.",
+                    ha="center", va="center", color=MUTED_FG, transform=ax.transAxes)
+            self._fig.tight_layout()
+            self._canvas.draw_idle()
+            return
+        y = list(range(len(labels)))
+        if mode["directional"]:
+            colors = [GREEN if v >= 0 else RED for v in values]
+            ax.barh(y, values, color=colors, height=0.6, zorder=3)
+            ax.axvline(0, color=PANEL_FG, linewidth=0.6, zorder=2)
+            if mode.get("blended") is not None:
+                ax.axvline(mode["blended"] * 100.0, color=ACCENT, linestyle="--",
+                           linewidth=1.4, zorder=2)
+            ax.set_xlabel("Cheap (+) / rich (−) vs in-fund sector peers (%)",
+                          color=PANEL_FG)
+        else:
+            # Non-directional (§5.2): symmetric neutral bands around zero —
+            # no green/red, because there is no direction.
+            ax.barh(y, [2 * v for v in values], left=[-v for v in values],
+                    color=ACCENT, height=0.6, zorder=3, alpha=0.85)
+            ax.axvline(0, color=PANEL_FG, linewidth=0.6, zorder=4)
+            if mode.get("blended") is not None:
+                for sign in (1, -1):
+                    ax.axvline(sign * mode["blended"] * 100.0, color=PANEL_FG,
+                               linestyle="--", linewidth=1.0, zorder=4)
+            fund_move = result.get("fund_implied_move")
+            if fund_move and fund_move.get("move") is not None:
+                for sign in (1, -1):
+                    ax.axvline(sign * fund_move["move"] * 100.0, color=WARNING_FG,
+                               linestyle=":", linewidth=1.2, zorder=4,
+                               label="fund's own ±" if sign == 1 else None)
+                ax.legend(loc="lower right", fontsize=8, facecolor=PANEL_BG,
+                          edgecolor=HEADING_BG, labelcolor=PANEL_FG)
+            ax.set_xlabel("Expected move by each holding's own expiry (±%)",
+                          color=PANEL_FG)
+        ax.set_yticks(y)
+        ax.set_yticklabels(labels)
+        self._fig.tight_layout()
+        self._canvas.draw_idle()
 
     def _fill_table(
         self,
@@ -820,10 +917,21 @@ class FundAnalyzerApp(ctk.CTk):
                 tags=tags,
             )
 
-    def _fill_summary(self, result: dict[str, Any]) -> None:
+    def _fill_summary(
+        self, result: dict[str, Any], mode: dict[str, Any] | None = None
+    ) -> None:
         n = len(result["rows"])
         b = coverage_of_top_n(result["coverage"], result["top_n_weight"])
-        self._summary.configure(text=summary_line(result["fund"], result["blended_upside"]))
+        if mode is not None and self._mode != "analyst":
+            self._summary.configure(
+                text=mode_summary_line(
+                    result["fund"], mode, result.get("fund_implied_move")
+                )
+            )
+        else:
+            self._summary.configure(
+                text=summary_line(result["fund"], result["blended_upside"])
+            )
         coverage_text = coverage_line(n, result["top_n_weight"], b)
         eff_n = effective_n_line(
             result.get("effective_n"), result.get("effective_n_basis")
