@@ -1,0 +1,269 @@
+"""Snapshot history: SQLite persistence for every successful analysis run.
+
+Storage lives in the app-data dir (``%LOCALAPPDATA%/FundAnalyzer/history.db``
+frozen, ``~/.fundanalyzer/history.db`` in dev — :mod:`fund_analyzer.paths`).
+
+Threading contract (§ SQLite and threads): connections are PER-THREAD and
+never shared. Every public function here opens its own connection, does its
+work, and closes it — safe to call from the GUI worker thread. All write
+paths are wrapped so a locked/corrupt DB degrades to a logged warning:
+history must never break an analysis.
+
+Schema versioning: ``PRAGMA user_version`` + a trivial forward-only migration
+runner. Version 0 (fresh file or the app-v1 era, which had no DB) migrates to
+version 1 by creating the tables.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+log = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+
+#: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
+MIGRATIONS: dict[int, list[str]] = {
+    1: [
+        """
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            fund TEXT NOT NULL,
+            provider TEXT,
+            depth_desc TEXT,
+            target_source TEXT,
+            target_stat TEXT,
+            blended_upside REAL,
+            coverage REAL,
+            top_n_weight REAL,
+            holdings_as_of TEXT,
+            hhi REAL,
+            effective_n REAL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS run_holdings (
+            run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            symbol TEXT NOT NULL,
+            weight REAL,
+            price REAL,
+            target REAL,
+            target_low REAL,
+            target_high REAL,
+            upside REAL,
+            n_analysts INTEGER,
+            flags TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_runs_fund_ts ON runs(fund, ts_utc)",
+        "CREATE INDEX IF NOT EXISTS idx_run_holdings_run ON run_holdings(run_id)",
+    ]
+}
+
+
+def connect(path: str | Path) -> sqlite3.Connection:
+    """Open a connection (WAL mode) and apply any pending migrations.
+
+    The caller owns the connection and must not share it across threads.
+    """
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    _migrate(conn)
+    return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Apply forward-only migrations up to :data:`SCHEMA_VERSION`."""
+    current = conn.execute("PRAGMA user_version").fetchone()[0]
+    while current < SCHEMA_VERSION:
+        nxt = current + 1
+        statements = MIGRATIONS.get(nxt)
+        if statements is None:  # pragma: no cover - malformed migration table
+            raise RuntimeError(f"no migration defined for schema version {nxt}")
+        for statement in statements:
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {nxt}")
+        conn.commit()
+        log.info("history DB migrated to schema version %d", nxt)
+        current = nxt
+
+
+def utc_now_iso() -> str:
+    """Current UTC time in the format stored in ``runs.ts_utc``."""
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def record_run(
+    path: str | Path,
+    result: dict[str, Any],
+    target_source: str = "yahoo",
+    mode_key: str = "analyst",
+    ts_utc: str | None = None,
+) -> int | None:
+    """Insert one successful analysis snapshot; returns the run id.
+
+    Never raises: any failure (locked DB, corrupt file, read-only disk) is
+    logged and swallowed, returning None — history must never break an
+    analysis. Opens its own connection, so it is safe from the worker thread.
+    """
+    try:
+        conn = connect(path)
+    except Exception:
+        log.warning("history DB unavailable at %s — snapshot skipped", path, exc_info=True)
+        return None
+    try:
+        with conn:  # transaction
+            cursor = conn.execute(
+                """
+                INSERT INTO runs (ts_utc, fund, provider, depth_desc,
+                                  target_source, target_stat, blended_upside,
+                                  coverage, top_n_weight, holdings_as_of,
+                                  hhi, effective_n)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_utc if ts_utc is not None else utc_now_iso(),
+                    result["fund"],
+                    result.get("holdings_source"),
+                    result.get("depth_desc"),
+                    target_source,
+                    ",".join(result.get("target_stats_used") or []) or mode_key,
+                    result.get("blended_upside"),
+                    result.get("coverage"),
+                    result.get("top_n_weight"),
+                    result.get("holdings_as_of"),
+                    result.get("hhi"),
+                    result.get("effective_n"),
+                ),
+            )
+            run_id = int(cursor.lastrowid)
+            rows_ext = result.get("rows_ext")
+            if rows_ext:
+                payload = [
+                    (
+                        run_id,
+                        r["symbol"],
+                        r.get("weight"),
+                        r.get("price"),
+                        r.get("target"),
+                        r.get("target_low"),
+                        r.get("target_high"),
+                        r.get("upside"),
+                        r.get("n_analysts"),
+                        ",".join(r.get("flags") or []),
+                    )
+                    for r in rows_ext
+                ]
+            else:  # v1-shaped result: fall back to the 5-tuples
+                payload = [
+                    (run_id, s, w, p, t, None, None, u, None, "")
+                    for (s, w, p, t, u) in result.get("rows", [])
+                ]
+            conn.executemany(
+                """
+                INSERT INTO run_holdings (run_id, symbol, weight, price, target,
+                                          target_low, target_high, upside,
+                                          n_analysts, flags)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                payload,
+            )
+        return run_id
+    except Exception:
+        log.warning("history snapshot failed for %s", result.get("fund"), exc_info=True)
+        return None
+    finally:
+        conn.close()
+
+
+@dataclass
+class RunSummary:
+    """One row of the runs table (History tab / delta lookups)."""
+
+    id: int
+    ts_utc: str
+    fund: str
+    blended_upside: float | None
+    coverage: float | None
+    top_n_weight: float | None
+    depth_desc: str | None
+    holdings_as_of: str | None
+    hhi: float | None
+    effective_n: float | None
+
+
+def list_funds(path: str | Path) -> list[str]:
+    """Distinct funds with at least one snapshot, alphabetical. [] on failure."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return []
+    try:
+        rows = conn.execute("SELECT DISTINCT fund FROM runs ORDER BY fund").fetchall()
+        return [r["fund"] for r in rows]
+    except Exception:
+        log.warning("history list_funds failed", exc_info=True)
+        return []
+    finally:
+        conn.close()
+
+
+def runs_for_fund(path: str | Path, fund: str) -> list[RunSummary]:
+    """All snapshots for one fund, oldest first. [] on failure."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT id, ts_utc, fund, blended_upside, coverage, top_n_weight,
+                   depth_desc, holdings_as_of, hhi, effective_n
+            FROM runs WHERE fund = ? ORDER BY ts_utc ASC, id ASC
+            """,
+            (fund,),
+        ).fetchall()
+        return [RunSummary(**dict(r)) for r in rows]
+    except Exception:
+        log.warning("history runs_for_fund failed", exc_info=True)
+        return []
+    finally:
+        conn.close()
+
+
+def latest_run(path: str | Path, fund: str) -> RunSummary | None:
+    """Most recent snapshot for ``fund``, or None."""
+    runs = runs_for_fund(path, fund)
+    return runs[-1] if runs else None
+
+
+def run_holdings(path: str | Path, run_id: int) -> list[dict[str, Any]]:
+    """Holdings rows stored with one run. [] on failure."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return []
+    try:
+        rows = conn.execute(
+            """
+            SELECT symbol, weight, price, target, target_low, target_high,
+                   upside, n_analysts, flags
+            FROM run_holdings WHERE run_id = ?
+            """,
+            (run_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except Exception:
+        log.warning("history run_holdings failed", exc_info=True)
+        return []
+    finally:
+        conn.close()

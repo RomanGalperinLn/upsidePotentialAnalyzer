@@ -296,24 +296,27 @@ def _csv_num(value: float | None) -> str:
 
 # --- Worker → UI message protocol (§4) ------------------------------------
 
-#: A message from the worker thread to the UI thread, tagged with the run it
-#: belongs to. ``kind`` is "progress" | "done" | "error".
-Message = namedtuple("Message", ["run_id", "kind", "payload"])
+#: A message from a worker thread to the UI thread, tagged with the run it
+#: belongs to and the tab (scope) it targets. ``kind`` is
+#: "progress" | "done" | "error". RUN-GUARD DESIGN: guards are INDEPENDENT
+#: PER TAB — an Analyze run and a Compare run may proceed concurrently; a
+#: new click supersedes only its own tab's prior run.
+Message = namedtuple("Message", ["run_id", "kind", "payload", "scope"], defaults=("analyze",))
 
 
-def progress_message(run_id: int, i: int, n: int, symbol: str) -> Message:
+def progress_message(run_id: int, i: int, n: int, symbol: str, scope: str = "analyze") -> Message:
     """Build a progress message ``payload=(i, n, symbol)``."""
-    return Message(run_id, "progress", (i, n, symbol))
+    return Message(run_id, "progress", (i, n, symbol), scope)
 
 
-def done_message(run_id: int, result: dict[str, Any]) -> Message:
+def done_message(run_id: int, result: dict[str, Any], scope: str = "analyze") -> Message:
     """Build a done message carrying the result dict."""
-    return Message(run_id, "done", result)
+    return Message(run_id, "done", result, scope)
 
 
-def error_message(run_id: int, text: str) -> Message:
+def error_message(run_id: int, text: str, scope: str = "analyze") -> Message:
     """Build an error message carrying the (augmented) error text."""
-    return Message(run_id, "error", text)
+    return Message(run_id, "error", text, scope)
 
 
 class UISink(Protocol):
@@ -340,10 +343,96 @@ def drain_queue(get_nowait: Callable[[], Message], sink: UISink, current_run_id:
             break  # queue empty (queue.Empty) — nothing more to drain
         if msg.run_id != current_run_id:
             continue  # stale: belongs to a superseded run
-        if msg.kind == "progress":
-            i, n, symbol = msg.payload
-            sink.on_progress(i, n, symbol)
-        elif msg.kind == "done":
-            sink.on_done(msg.payload)
-        elif msg.kind == "error":
-            sink.on_error(msg.payload)
+        _dispatch(msg, sink)
+
+
+def _dispatch(msg: Message, sink: UISink) -> None:
+    if msg.kind == "progress":
+        i, n, symbol = msg.payload
+        sink.on_progress(i, n, symbol)
+    elif msg.kind == "done":
+        sink.on_done(msg.payload)
+    elif msg.kind == "error":
+        sink.on_error(msg.payload)
+
+
+def drain_scoped(
+    get_nowait: Callable[[], Message],
+    sinks: dict[str, UISink],
+    current_ids: dict[str, int],
+) -> None:
+    """Scope-aware drain: one shared queue, independent run-guards per tab.
+
+    A message is dispatched to ``sinks[msg.scope]`` only when its run id
+    matches that scope's current id; anything else (stale run, unknown
+    scope) is discarded. Queue order is preserved within and across scopes.
+    """
+    while True:
+        try:
+            msg = get_nowait()
+        except Exception:
+            break
+        sink = sinks.get(msg.scope)
+        if sink is None or msg.run_id != current_ids.get(msg.scope):
+            continue
+        _dispatch(msg, sink)
+
+
+# --- Run-over-run delta display (§3.4) -------------------------------------
+
+
+def delta_line(delta: dict[str, Any] | None) -> str:
+    """Summary delta text, e.g.
+    ``vs last run (2026-06-30): +9.3% → +8.1% — driven mainly by rising prices``.
+
+    Empty string when there is no prior run. The driver clause appears only
+    when the attribution could be computed.
+    """
+    if not delta:
+        return ""
+    prev_ts = str(delta.get("prev_ts") or "")[:10] or "earlier"
+    text = (
+        f"vs last run ({prev_ts}): {fmt_upside(delta.get('prev_blended'))} → "
+        f"{fmt_upside(delta.get('curr_blended'))}"
+    )
+    driver = delta.get("driver")
+    if driver:
+        text += f" — driven mainly by {driver}"
+    return text
+
+
+# --- History-tab data prep (§3.5) -------------------------------------------
+
+
+def history_chart_series(
+    runs: list[dict[str, Any]],
+) -> tuple[list[str], list[float]]:
+    """(date labels, blended-upside %) for the history line chart.
+
+    Runs arrive oldest-first; entries without a blend are skipped so the
+    line never breaks on a low-coverage n/a run.
+    """
+    labels: list[str] = []
+    values: list[float] = []
+    for run in runs:
+        blended = run.get("blended_upside")
+        if blended is None:
+            continue
+        labels.append(str(run.get("ts_utc") or "")[:10])
+        values.append(blended * 100.0)
+    return labels, values
+
+
+def history_table_rows(runs: list[dict[str, Any]]) -> list[tuple[str, str, str, str]]:
+    """(date, blend, coverage, depth) display rows, newest first."""
+    rows: list[tuple[str, str, str, str]] = []
+    for run in reversed(runs):
+        rows.append(
+            (
+                str(run.get("ts_utc") or "")[:16].replace("T", " "),
+                fmt_upside(run.get("blended_upside")),
+                fmt_weight(run.get("coverage")),
+                str(run.get("depth_desc") or "—"),
+            )
+        )
+    return rows

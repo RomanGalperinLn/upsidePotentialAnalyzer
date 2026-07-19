@@ -33,7 +33,10 @@ from typing import Any, Callable  # noqa: E402
 
 import customtkinter as ctk  # noqa: E402
 
-from fund_analyzer import analyze_fund  # engine facade — the only engine import  # noqa: E402
+# Engine facade — the GUI's ONLY window into the analysis package. History
+# reads also go through engine wrappers so no other module is imported.
+from fund_analyzer import analyze_fund  # noqa: E402
+from fund_analyzer.engine import history_runs, list_history_funds  # noqa: E402
 from fund_gui_logic import (  # noqa: E402
     CAVEAT_FOOTER,
     LOW_COVERAGE_WARNING,
@@ -43,9 +46,12 @@ from fund_gui_logic import (  # noqa: E402
     coverage_line,
     coverage_of_top_n,
     default_export_name,
+    delta_line,
     done_message,
-    drain_queue,
+    drain_scoped,
     effective_n_line,
+    history_chart_series,
+    history_table_rows,
     error_message,
     fmt_money,
     fmt_upside,
@@ -153,14 +159,19 @@ class FundAnalyzerApp(ctk.CTk):
         engine: Callable[..., dict[str, Any]] = analyze_fund,
         top_n: int = 10,
         polite_delay: float = 0.0,
+        history_db: str | None = None,
     ) -> None:
         super().__init__()
         self._engine = engine
         self._top_n = top_n
         self._polite_delay = polite_delay
+        self._history_db = history_db  # None → engine default location
 
+        # One shared queue; INDEPENDENT run-guards per tab (documented in
+        # fund_gui_logic.Message): a new Analyze click supersedes only the
+        # prior Analyze run, never a Compare run, and vice versa.
         self._queue: "queue.Queue" = queue.Queue()
-        self._run_id = 0
+        self._run_id = 0  # analyze-tab guard (name kept stable for tests)
         self._result: dict[str, Any] | None = None
 
         self.title("Fund Upside Analyzer")
@@ -176,24 +187,32 @@ class FundAnalyzerApp(ctk.CTk):
         except Exception:  # noqa: BLE001 — icon is cosmetic
             log.debug("icon load failed", exc_info=True)
 
-        # Three rows; the middle (table + chart) grows.
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._tabs = ctk.CTkTabview(self, command=self._on_tab_change)
+        self._tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
+        analyze_tab = self._tabs.add("Analyze")
+        history_tab = self._tabs.add("History")
 
-        self._build_top_bar()
-        self._build_main_split()
-        self._build_bottom_block()
+        # Analyze tab keeps the v1 three-row layout (middle row grows).
+        analyze_tab.grid_columnconfigure(0, weight=1)
+        analyze_tab.grid_rowconfigure(1, weight=1)
+        self._build_top_bar(analyze_tab)
+        self._build_main_split(analyze_tab)
+        self._build_bottom_block(analyze_tab)
 
         # Single figure + canvas, created once and reused every run (§5).
         self._build_figure()
+
+        self._build_history_tab(history_tab)
 
         self._entry.focus_set()
         self.after(100, self._poll)
 
     # -- widget construction ------------------------------------------------
 
-    def _build_top_bar(self) -> None:
-        bar = ctk.CTkFrame(self)
+    def _build_top_bar(self, parent: Any) -> None:
+        bar = ctk.CTkFrame(parent)
         bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
         bar.grid_columnconfigure(3, weight=1)  # status label expands
 
@@ -224,8 +243,8 @@ class FundAnalyzerApp(ctk.CTk):
         )
         self._export_btn.grid(row=0, column=4, padx=(6, 10), pady=10)
 
-    def _build_main_split(self) -> None:
-        main = ctk.CTkFrame(self, fg_color="transparent")
+    def _build_main_split(self, parent: Any) -> None:
+        main = ctk.CTkFrame(parent, fg_color="transparent")
         main.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
         main.grid_rowconfigure(0, weight=1)
         main.grid_columnconfigure(0, weight=45)  # table ~45%
@@ -294,8 +313,8 @@ class FundAnalyzerApp(ctk.CTk):
         scroll.grid(row=0, column=1, sticky="ns")
         self._tree = tree
 
-    def _build_bottom_block(self) -> None:
-        block = ctk.CTkFrame(self)
+    def _build_bottom_block(self, parent: Any) -> None:
+        block = ctk.CTkFrame(parent)
         block.grid(row=2, column=0, sticky="ew", padx=12, pady=(6, 12))
         block.grid_columnconfigure(0, weight=1)
 
@@ -307,13 +326,16 @@ class FundAnalyzerApp(ctk.CTk):
         )
         self._summary.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
 
-        self._coverage = ctk.CTkLabel(block, text="", anchor="w")
-        self._coverage.grid(row=1, column=0, sticky="ew", padx=12, pady=2)
+        self._delta = ctk.CTkLabel(block, text="", anchor="w", text_color=MUTED_FG)
+        self._delta.grid(row=1, column=0, sticky="ew", padx=12, pady=0)
+
+        self._coverage = ctk.CTkLabel(block, text="", anchor="w", justify="left")
+        self._coverage.grid(row=2, column=0, sticky="ew", padx=12, pady=2)
 
         self._warning = ctk.CTkLabel(
             block, text="", anchor="w", text_color=WARNING_FG
         )
-        self._warning.grid(row=2, column=0, sticky="ew", padx=12, pady=2)
+        self._warning.grid(row=3, column=0, sticky="ew", padx=12, pady=2)
 
         self._caveat = ctk.CTkLabel(
             block,
@@ -323,7 +345,135 @@ class FundAnalyzerApp(ctk.CTk):
             wraplength=1000,
             text_color=MUTED_FG,
         )
-        self._caveat.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 10))
+        self._caveat.grid(row=4, column=0, sticky="ew", padx=12, pady=(2, 10))
+
+    def _build_history_tab(self, parent: Any) -> None:
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(1, weight=1)
+
+        bar = ctk.CTkFrame(parent)
+        bar.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        ctk.CTkLabel(bar, text="Fund:").grid(row=0, column=0, padx=(10, 6), pady=8)
+        self._history_fund = ctk.CTkOptionMenu(
+            bar, values=["(no history yet)"], command=lambda _v: self._render_history()
+        )
+        self._history_fund.grid(row=0, column=1, padx=6, pady=8)
+        ctk.CTkButton(bar, text="Refresh", width=90, command=self._refresh_history).grid(
+            row=0, column=2, padx=6, pady=8
+        )
+
+        body = ctk.CTkFrame(parent, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=8, pady=(4, 8))
+        body.grid_rowconfigure(0, weight=1)
+        body.grid_columnconfigure(0, weight=55)
+        body.grid_columnconfigure(1, weight=45)
+
+        chart_frame = ctk.CTkFrame(body)
+        chart_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        chart_frame.grid_rowconfigure(0, weight=1)
+        chart_frame.grid_columnconfigure(0, weight=1)
+        # This tab owns its OWN single Figure, reused across refreshes (§3.5
+        # keeps the v1 single-figure discipline per surface).
+        self._hist_fig = Figure(figsize=(5.4, 3.8), dpi=100, facecolor=PANEL_BG)
+        self._hist_ax = self._hist_fig.add_subplot(111)
+        self._hist_canvas = FigureCanvasTkAgg(self._hist_fig, master=chart_frame)
+        self._hist_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+
+        table_frame = ctk.CTkFrame(body)
+        table_frame.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
+        columns = ("date", "blend", "coverage", "depth")
+        self._hist_tree = ttk.Treeview(
+            table_frame, columns=columns, show="headings", style="Fund.Treeview"
+        )
+        for col, (label, width) in {
+            "date": ("Date", 130),
+            "blend": ("Blend", 70),
+            "coverage": ("Coverage", 80),
+            "depth": ("Depth", 220),
+        }.items():
+            self._hist_tree.heading(col, text=label, anchor="w")
+            self._hist_tree.column(col, anchor="w", width=width, stretch=True)
+        hist_scroll = ttk.Scrollbar(
+            table_frame, orient="vertical", command=self._hist_tree.yview
+        )
+        self._hist_tree.configure(yscrollcommand=hist_scroll.set)
+        self._hist_tree.grid(row=0, column=0, sticky="nsew")
+        hist_scroll.grid(row=0, column=1, sticky="ns")
+
+        self._hist_empty = ctk.CTkLabel(
+            parent,
+            text="No history yet — run an analysis on the Analyze tab.",
+            text_color=MUTED_FG,
+        )
+        self._render_history_axes_empty()
+
+    # -- History tab behavior ------------------------------------------------
+
+    def _refresh_history(self) -> None:
+        funds = list_history_funds(self._history_db)
+        if not funds:
+            self._history_fund.configure(values=["(no history yet)"])
+            self._history_fund.set("(no history yet)")
+            self._hist_empty.place(relx=0.5, rely=0.5, anchor="center")
+            self._render_history_axes_empty()
+            self._hist_tree.delete(*self._hist_tree.get_children())
+            return
+        self._hist_empty.place_forget()
+        current = self._history_fund.get()
+        self._history_fund.configure(values=funds)
+        if current not in funds:
+            self._history_fund.set(funds[0])
+        self._render_history()
+
+    def _render_history(self) -> None:
+        fund = self._history_fund.get()
+        if not fund or fund.startswith("("):
+            return
+        runs = history_runs(fund, self._history_db)
+        labels, values = history_chart_series(runs)
+
+        ax = self._hist_ax
+        ax.clear()
+        self._style_history_axes()
+        if values:
+            x = range(len(values))
+            ax.plot(list(x), values, color=ACCENT, marker="o", linewidth=1.6)
+            ax.set_xticks(list(x))
+            ax.set_xticklabels(labels, rotation=30, ha="right", fontsize=7)
+            ax.set_ylabel("Blended upside (%)", color=PANEL_FG)
+            ax.set_title(f"{fund} — blended upside over time", color=PANEL_FG, fontsize=10)
+            ax.axhline(0, color=PANEL_FG, linewidth=0.5)
+        else:
+            ax.text(
+                0.5, 0.5, "No stored blends for this fund.",
+                ha="center", va="center", color=MUTED_FG, transform=ax.transAxes,
+            )
+        self._hist_fig.tight_layout()
+        self._hist_canvas.draw_idle()
+
+        self._hist_tree.delete(*self._hist_tree.get_children())
+        for row in history_table_rows(runs):
+            self._hist_tree.insert("", "end", values=row)
+
+    def _render_history_axes_empty(self) -> None:
+        ax = self._hist_ax
+        ax.clear()
+        self._style_history_axes()
+        ax.text(
+            0.5, 0.5, "No history yet.", ha="center", va="center",
+            color=MUTED_FG, transform=ax.transAxes,
+        )
+        self._hist_fig.tight_layout()
+        self._hist_canvas.draw_idle()
+
+    def _style_history_axes(self) -> None:
+        ax = self._hist_ax
+        ax.set_facecolor(PANEL_BG)
+        for spine in ax.spines.values():
+            spine.set_color(HEADING_BG)
+        ax.tick_params(colors=PANEL_FG, labelsize=8)
 
     def _build_figure(self) -> None:
         self._fig = Figure(figsize=(6.2, 4.2), dpi=100, facecolor=PANEL_BG)
@@ -405,10 +555,22 @@ class FundAnalyzerApp(ctk.CTk):
 
     def _poll(self) -> None:
         try:
-            drain_queue(self._queue.get_nowait, self, self._run_id)
+            drain_scoped(
+                self._queue.get_nowait,
+                sinks={"analyze": self},
+                current_ids={"analyze": self._run_id},
+            )
         finally:
             # Re-arm unconditionally, or one stray exception kills the UI.
             self.after(100, self._poll)
+
+    def _on_tab_change(self) -> None:
+        """Refresh the History tab whenever the user switches onto it."""
+        try:
+            if self._tabs.get() == "History":
+                self._refresh_history()
+        except Exception:  # tab callbacks must never kill the UI
+            log.debug("tab change handling failed", exc_info=True)
 
     def on_progress(self, i: int, n: int, symbol: str) -> None:
         self._progress.set(i / n if n else 0.0)
@@ -417,10 +579,15 @@ class FundAnalyzerApp(ctk.CTk):
     def on_done(self, result: dict[str, Any]) -> None:
         self._result = result
         self._render(result)
+        self._delta.configure(text=delta_line(result.get("delta")))
         self._progress.set(1.0)
         self._set_status(f"Done — {result['fund']}.")
         self._analyze_btn.configure(state="normal")
         self._export_btn.configure(state="normal")
+        try:
+            self._refresh_history()  # keep the History tab's fund list warm
+        except Exception:  # noqa: BLE001 — history must never break a run
+            log.debug("history refresh failed", exc_info=True)
 
     def on_error(self, message: str) -> None:
         self._set_status(message, error=True)
