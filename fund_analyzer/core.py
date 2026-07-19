@@ -67,6 +67,11 @@ FLAG_NO_TARGET = "no-target"
 FLAG_SUSPECT = "suspect"
 FLAG_FEW_ANALYSTS = "few-analysts"
 FLAG_ERROR = "error"
+FLAG_WIDE_DISPERSION = "wide-dispersion"
+
+#: (high − low) / target above this marks "wide analyst disagreement" —
+#: strictly greater; exactly 0.6 does not flag.
+DISPERSION_THRESHOLD = 0.60
 
 
 # --- Errors ----------------------------------------------------------------
@@ -134,6 +139,7 @@ class UpsideQuote:
     forward_pe: float | None = None
     expected_move: float | None = None  # options-implied ±fraction (Mode C)
     expected_move_expiry: str | None = None  # expiry date the move refers to
+    dispersion: float | None = None  # (high − low) / target, set by the model
 
 
 @dataclass
@@ -172,6 +178,13 @@ class FundReport:
     total_holdings_count: int = 0  # rows in the source file (0 = unknown/v1)
     total_weight: float | None = None  # Σ all source-row weights (fund fraction)
     depth_desc: str = ""  # human description of the analyzed slice
+    hhi: float | None = None  # Σw² over analyzed positive weights
+    effective_n: float | None = None  # (Σw)²/Σw² — generalized, labeled basis
+
+    @property
+    def effective_n_basis(self) -> str:
+        """Basis label the metrics must always carry (§4.1)."""
+        return f"over the analyzed {self.top_n_weight * 100.0:.1f}% of the fund"
 
     @property
     def unanalyzed_tail(self) -> float | None:
@@ -303,6 +316,13 @@ class AnalystTargetModel:
                 )
             if quote.n_analysts is not None and quote.n_analysts < MIN_ANALYSTS:
                 _add_flag(flags, FLAG_FEW_ANALYSTS)
+            quote.dispersion = dispersion_ratio(
+                quote.target_low, quote.target_high, target
+            )
+            if quote.dispersion is not None and quote.dispersion > DISPERSION_THRESHOLD:
+                # Wide analyst disagreement — the target stays in the blend
+                # but the row is marked low-conviction.
+                _add_flag(flags, FLAG_WIDE_DISPERSION)
 
         quote.upside = upside
         quote.flags = flags
@@ -396,6 +416,43 @@ def blend_rows(rows: Sequence[HoldingRow]) -> BlendResult:
         covered_weight=covered_weight,
         range_weight=range_weight,
     )
+
+
+# --- Concentration metrics (§4.1) -------------------------------------------
+
+
+def concentration(weights: Sequence[float]) -> tuple[float | None, float | None]:
+    """HHI and effective number of holdings over the analyzed set.
+
+    ``HHI = Σ wᵢ²`` and ``effective N = (Σ wᵢ)² / Σ wᵢ²`` — the generalized
+    form, because analyzed weights are fractions of the whole fund and do NOT
+    sum to 1. Only positive weights participate (shorts/payables are not
+    "concentration"). Returns ``(None, None)`` for an empty/degenerate set.
+
+    The caller must label the basis when displaying: an effective N computed
+    on a top-10 slice reads very differently from one on 90% of the fund.
+    """
+    positive = [w for w in weights if w > 0]
+    if not positive:
+        return None, None
+    hhi = sum(w * w for w in positive)
+    if hhi <= 0:
+        return None, None
+    total = sum(positive)
+    return hhi, (total * total) / hhi
+
+
+def dispersion_ratio(
+    target_low: float | None, target_high: float | None, target: float | None
+) -> float | None:
+    """Per-holding analyst disagreement: ``(high − low) / target``.
+
+    None unless all three are present and positive. Values above
+    :data:`DISPERSION_THRESHOLD` (strictly) mark a low-conviction target.
+    """
+    if target_low is None or target_high is None or target is None or target <= 0:
+        return None
+    return (target_high - target_low) / target
 
 
 # --- Depth selection (full holdings files) ---------------------------------
@@ -678,6 +735,7 @@ def analyze(
     ]
 
     blend = blend_rows(rows)
+    hhi, effective_n = concentration([r.holding.weight for r in rows])
     stats_used = sorted(
         {r.quote.target_stat for r in rows if r.quote.target_stat is not None}
     )
@@ -701,6 +759,8 @@ def analyze(
         total_holdings_count=len(holdings_result.holdings),
         total_weight=holdings_result.total_weight,
         depth_desc=depth_desc,
+        hhi=hhi,
+        effective_n=effective_n,
     )
     if report.low_coverage:
         cov = report.coverage_of_top_n

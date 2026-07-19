@@ -171,7 +171,63 @@ def augment_error(text: str) -> str:
     return text
 
 
+# --- Concentration display (§4.1) ------------------------------------------
+
+
+def effective_n_line(
+    effective_n: float | None, basis: str | None
+) -> str:
+    """Summary chip like ``effective N ≈ 14.8 (over the analyzed 63.0% …)``.
+
+    The basis label is mandatory — an unlabeled effective N is misleading.
+    Empty string when the metric is unavailable.
+    """
+    if effective_n is None:
+        return ""
+    label = basis or "basis unknown"
+    return f"effective N ≈ {effective_n:.1f} ({label})"
+
+
 # --- Chart data prep (§5) --------------------------------------------------
+
+
+def whisker_series(
+    rows_ext: list[dict[str, Any]],
+) -> tuple[list[str], list[float], list[float], list[tuple[float, float] | None]]:
+    """Chart data with conviction bands from extended rows.
+
+    Returns ``(labels, upside%, weight%, whiskers)`` for rows with an upside,
+    reversed so the heaviest holding plots at the top. ``whiskers[i]`` is
+    ``(low%, high%)`` computed as ``low/price − 1`` and ``high/price − 1``,
+    or None when the row lacks low/high/price.
+    """
+    kept = [r for r in rows_ext if r.get("upside") is not None]
+    kept.reverse()
+    labels = [str(r["symbol"]) for r in kept]
+    upsides = [r["upside"] * 100.0 for r in kept]
+    weights = [r["weight"] * 100.0 for r in kept]
+    whiskers: list[tuple[float, float] | None] = []
+    for r in kept:
+        low, high, price = r.get("target_low"), r.get("target_high"), r.get("price")
+        if low is not None and high is not None and price:
+            whiskers.append(((low / price - 1.0) * 100.0, (high / price - 1.0) * 100.0))
+        else:
+            whiskers.append(None)
+    return labels, upsides, weights, whiskers
+
+
+def row_marker_ext(upside: float | None, flags: list[str] | None) -> str:
+    """Marker-column glyphs from extended row data: ``•`` no target, ``†``
+    few analysts, ``!`` suspect, ``~`` wide dispersion."""
+    marks = NO_TARGET_MARKER if upside is None else ""
+    for flag, glyph in (
+        ("few-analysts", "†"),
+        ("suspect", "!"),
+        ("wide-dispersion", "~"),
+    ):
+        if flags and flag in flags:
+            marks += glyph
+    return marks
 
 
 def chart_series(
