@@ -1,143 +1,79 @@
-"""CLI smoke tests via typer's runner: table/json/csv paths, exit codes, --file,
-compare merging. Offline — the DataService network layer is monkeypatched."""
+"""CLI tests — YahooProvider is monkeypatched out, so no network is used."""
+
+from __future__ import annotations
+
 import json
-from datetime import datetime, timezone
 
 import pytest
-from typer.testing import CliRunner
 
-import spyglass.cli as cli
-from spyglass.fetch.holdings import FundLookupError, HoldingsResult, NotAFundError
-from spyglass.models import Holding, PriceTarget, Quote
+import fund_analyzer.__main__ as cli
+from fund_analyzer.core import Holding
 
-runner = CliRunner()
-NOW = datetime.now(timezone.utc)
-
-FUNDS = {
-    "VOO": HoldingsResult("VOO", "Vanguard S&P 500 ETF", "ETF", [
-        Holding("NVDA", "NVDA", "NVIDIA Corp", 0.075, "equity"),
-        Holding("AAPL", "AAPL", "Apple Inc", 0.066, "equity"),
-        Holding("2330.TW", "2330.TW", "TSMC", 0.02, "equity"),
-    ], [], 0.99),
-    "QQQ": HoldingsResult("QQQ", "Invesco QQQ", "ETF", [
-        Holding("NVDA", "NVDA", "NVIDIA Corp", 0.09, "equity"),
-        Holding("MSFT", "MSFT", "Microsoft Corp", 0.08, "equity"),
-    ], [], 0.99),
-}
-QUOTES = {
-    "NVDA": Quote("NVDA", 200.0, "USD", NOW),
-    "AAPL": Quote("AAPL", 300.0, "USD", NOW),
-    "MSFT": Quote("MSFT", 400.0, "USD", NOW),
-    "2330.TW": Quote("2330.TW", 2000.0, "TWD", NOW),
-}
-TARGETS = {
-    "NVDA": PriceTarget("NVDA", 260.0, None, None, None, 50, None, "yfinance", NOW),
-    "AAPL": PriceTarget("AAPL", 315.0, None, None, None, 43, None, "yfinance", NOW),
-    "MSFT": PriceTarget("MSFT", 500.0, None, None, None, 55, None, "yfinance", NOW),
-    # 2330.TW deliberately uncovered
-}
+from .conftest import FakeProvider, equity_quote
 
 
-@pytest.fixture(autouse=True)
-def offline_service(monkeypatch, tmp_path):
-    import spyglass.service as svc
-    from rich.console import Console
-    monkeypatch.setattr(cli, "console", Console(width=250))   # no cell truncation
-
-    def fake_holdings(self, fund, top_n):
-        if fund == "AAPL":
-            raise NotAFundError("AAPL is a stock, not a fund — SPYGLASS analyzes funds")
-        if fund not in FUNDS:
-            raise FundLookupError(f"{fund}: not found on Yahoo Finance")
-        return FUNDS[fund]
-
-    monkeypatch.setattr(svc.DataService, "holdings", fake_holdings)
-    monkeypatch.setattr(svc.DataService, "quote", lambda self, s: QUOTES.get(s))
-    monkeypatch.setattr(svc.DataService, "target", lambda self, s: TARGETS.get(s))
-    monkeypatch.chdir(tmp_path)                        # isolate aliases.toml / exports
-    yield
+@pytest.fixture
+def fake_provider(monkeypatch):
+    provider = FakeProvider(
+        fund_type="ETF",
+        holdings=[Holding("AAA", 0.30), Holding("BBB", 0.20)],
+        quotes={
+            "AAA": equity_quote("AAA", price=100.0, target=110.0),
+            "BBB": equity_quote("BBB", price=50.0, target=60.0),
+        },
+    )
+    monkeypatch.setattr(cli, "YahooProvider", lambda cache=None: provider)
+    return provider
 
 
-def test_table_output_and_exit_0():
-    result = runner.invoke(cli.app, ["main", "VOO"])
-    assert result.exit_code == 0
-    assert "VOO" in result.output
-    assert "Caveats" in result.output                  # mandatory footer present
-    assert "no coverage" in result.output              # 2330.TW rendered honestly
+class TestMain:
+    def test_happy_path_exit_zero(self, fake_provider, capsys):
+        assert cli.main(["QQQ", "--delay", "0"]) == 0
+        out = capsys.readouterr().out
+        assert "Blended upside" in out
+        assert "Coverage:" in out
 
+    def test_input_normalized(self, fake_provider, capsys):
+        assert cli.main([" $qqq ", "--delay", "0"]) == 0
+        assert "QQQ" in capsys.readouterr().out
 
-def test_json_format_is_pure_json():
-    result = runner.invoke(cli.app, ["main", "VOO", "--format", "json"])
-    assert result.exit_code == 0
-    payload = json.loads(result.stdout)                # must parse — no rich noise
-    assert payload["schema_version"] == 1
-    fund = payload["funds"][0]
-    assert fund["fund_symbol"] == "VOO"
-    assert fund["covered_count"] == 2 and fund["total_count"] == 3
-    # full precision, not rounded: (0.075*0.30 + 0.066*0.05) / 0.141
-    expected = (0.075 * (260 / 200 - 1) + 0.066 * (315 / 300 - 1)) / (0.075 + 0.066)
-    assert abs(fund["weighted_upside_covered"] - expected) < 1e-12
+    def test_fund_name_rejected_exit_one(self, capsys):
+        assert cli.main(["vanguard growth fund"]) == 1
+        assert "Enter a ticker, not a fund name." in capsys.readouterr().err
 
+    def test_stock_rejected_exit_one(self, fake_provider, capsys):
+        fake_provider.fund_type = "EQUITY"
+        assert cli.main(["AAPL", "--delay", "0"]) == 1
+        assert "is a stock, not a fund" in capsys.readouterr().err
 
-def test_csv_format():
-    result = runner.invoke(cli.app, ["main", "VOO", "--format", "csv"])
-    assert result.exit_code == 0
-    lines = result.stdout.strip().splitlines()
-    assert lines[0].startswith("fund,rank,raw_symbol")
-    assert len(lines) == 4                             # header + 3 holdings
-    assert any(",no_coverage," in ln for ln in lines)
+    def test_unknown_ticker_exit_one(self, fake_provider, capsys):
+        fake_provider.holdings = []
+        assert cli.main(["ZZZZZZ", "--delay", "0"]) == 1
+        err = capsys.readouterr().err
+        assert err.startswith("Error:")
+        assert len(err.strip().splitlines()) == 1  # one-line, no traceback
 
+    def test_prompts_when_no_ticker(self, fake_provider, capsys, monkeypatch):
+        monkeypatch.setattr("builtins.input", lambda prompt: "qqq")
+        assert cli.main(["--delay", "0"]) == 0
+        assert "Blended upside" in capsys.readouterr().out
 
-def test_export_writes_file(tmp_path):
-    result = runner.invoke(cli.app, ["main", "VOO", "--export", "csv", "--out",
-                                     str(tmp_path / "out")])
-    assert result.exit_code == 0
-    files = list((tmp_path / "out").glob("*.csv"))
-    assert len(files) == 1 and "VOO" in files[0].name
+    def test_empty_prompt_exit_one(self, fake_provider, capsys, monkeypatch):
+        monkeypatch.setattr("builtins.input", lambda prompt: "  ")
+        assert cli.main(["--delay", "0"]) == 1
+        assert "No ticker provided." in capsys.readouterr().err
 
+    def test_json_and_csv_written(self, fake_provider, tmp_path, capsys):
+        json_path = tmp_path / "out.json"
+        csv_path = tmp_path / "out.csv"
+        code = cli.main(
+            ["QQQ", "--delay", "0", "--json", str(json_path), "--csv", str(csv_path)]
+        )
+        assert code == 0
+        data = json.loads(json_path.read_text())
+        assert data["fund"] == "QQQ"
+        assert csv_path.read_text().startswith("symbol,")
 
-def test_not_a_fund_exit_3():
-    result = runner.invoke(cli.app, ["main", "AAPL"])
-    assert result.exit_code == 3
-
-
-def test_mixed_batch_exit_1():
-    result = runner.invoke(cli.app, ["main", "VOO", "FAKETICK"])
-    assert result.exit_code == 1
-    assert "VOO" in result.output                      # good fund still reported
-
-
-def test_no_funds_exit_2():
-    result = runner.invoke(cli.app, ["main"])
-    assert result.exit_code == 2
-
-
-def test_file_input_with_comments(tmp_path):
-    f = tmp_path / "funds.txt"
-    f.write_text("# my funds\nVOO   # sp500\n\nQQQ\n")
-    result = runner.invoke(cli.app, ["main", "--file", str(f)])
-    assert result.exit_code == 0
-    assert "VOO" in result.output and "QQQ" in result.output
-
-
-def test_compare_merges_and_shows_overlap():
-    result = runner.invoke(cli.app, ["compare", "VOO", "QQQ", "--alloc", "60,40"])
-    assert result.exit_code == 0
-    assert "PORTFOLIO" in result.output
-    assert "Overlapping top holdings" in result.output
-    assert "NVDA" in result.output                     # the overlap
-    # merged NVDA weight = 0.6*0.075 + 0.4*0.09 = 0.081
-    assert "8.10%" in result.output
-
-
-def test_compare_bad_alloc_exit_2():
-    assert runner.invoke(cli.app, ["compare", "VOO", "QQQ", "--alloc", "60"]).exit_code == 2
-    assert runner.invoke(cli.app, ["compare", "VOO"]).exit_code == 2
-
-
-def test_aliases_toml_applied_and_flagged(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "aliases.toml").write_text('"2330.TW" = "MSFT"\n')
-    result = runner.invoke(cli.app, ["main", "VOO"])
-    assert result.exit_code == 0
-    assert "aliased" in result.output                  # flag rendered
+    def test_invalid_top_exit_one(self, fake_provider, capsys):
+        assert cli.main(["QQQ", "--top", "0", "--delay", "0"]) == 1
+        assert "--top" in capsys.readouterr().err

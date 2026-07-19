@@ -1,0 +1,282 @@
+"""Rendering and export: plain-text table, JSON, and CSV.
+
+Pure presentation — consumes a :class:`~fund_analyzer.core.FundReport`,
+performs no network I/O, and imports nothing provider-specific.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .core import (
+    FLAG_FEW_ANALYSTS,
+    FLAG_SUSPECT,
+    SANITY_RATIO_MAX,
+    SANITY_RATIO_MIN,
+    FundReport,
+    HoldingRow,
+)
+
+#: Fixed staleness note used when the provider exposes no as-of date.
+STALENESS_NOTE = (
+    "Holdings are as reported by the data provider and may lag by weeks or months."
+)
+
+DISCLAIMER = (
+    "Upside is blended sell-side analyst consensus (~12-month horizon). "
+    "It is a screening signal, not a valuation and not investment advice."
+)
+
+FOOTNOTE_FEW_ANALYSTS = "† fewer than 3 analysts — low-confidence target"
+FOOTNOTE_SUSPECT = (
+    f"! target/price ratio outside [{SANITY_RATIO_MIN}, {SANITY_RATIO_MAX}] — "
+    "suspect data (stale split/bad feed), excluded from the blend"
+)
+
+_HEADERS = ("Symbol", "Weight %", "Price", "Target", "Upside %", "Flags")
+
+
+def _row_flags(row: HoldingRow) -> str:
+    """Display markers for one row: ``†`` low coverage, ``!`` suspect."""
+    marks = ""
+    if FLAG_FEW_ANALYSTS in row.quote.flags:
+        marks += "†"
+    if FLAG_SUSPECT in row.quote.flags:
+        marks += "!"
+    return marks
+
+
+def _row_reason(row: HoldingRow) -> str:
+    """Short human reason shown for rows with no usable upside."""
+    quote = row.quote
+    if quote.error is not None:
+        return "fetch failed"
+    if quote.quote_type is None:
+        return "unresolved"
+    if quote.quote_type != "EQUITY":
+        return f"non-equity ({quote.quote_type.lower()})"
+    if quote.price is None:
+        return "no price"
+    if quote.target is None:
+        return "no target"
+    return ""
+
+
+def _fmt_money(value: float | None) -> str:
+    return f"{value:,.2f}" if value is not None else "—"
+
+
+def _fmt_upside(value: float | None) -> str:
+    return f"{value * 100.0:+.1f}%" if value is not None else "n/a"
+
+
+def _fmt_pct(fraction: float) -> str:
+    return f"{fraction * 100.0:.1f}%"
+
+
+def render_table(report: FundReport) -> str:
+    """Render the per-holding table, sorted by weight descending."""
+    rows = sorted(report.rows, key=lambda r: r.holding.weight, reverse=True)
+    body: list[tuple[str, ...]] = []
+    for row in rows:
+        flags = _row_flags(row)
+        reason = "" if row.quote.upside is not None else _row_reason(row)
+        body.append(
+            (
+                row.holding.symbol or "(blank)",
+                _fmt_pct(row.holding.weight),
+                _fmt_money(row.quote.price),
+                _fmt_money(row.quote.target),
+                _fmt_upside(row.quote.upside),
+                " ".join(part for part in (flags, reason) if part),
+            )
+        )
+    widths = [
+        max(len(_HEADERS[i]), *(len(r[i]) for r in body)) if body else len(_HEADERS[i])
+        for i in range(len(_HEADERS))
+    ]
+
+    def fmt_line(cells: tuple[str, ...]) -> str:
+        # Symbol and Flags left-justified, numeric columns right-justified.
+        parts = [cells[0].ljust(widths[0])]
+        parts.extend(cells[i].rjust(widths[i]) for i in range(1, len(cells) - 1))
+        parts.append(cells[-1].ljust(widths[-1]))
+        return "  ".join(parts).rstrip()
+
+    lines = [fmt_line(_HEADERS), fmt_line(tuple("-" * w for w in widths))]
+    lines.extend(fmt_line(r) for r in body)
+    return "\n".join(lines)
+
+
+def _stat_line(report: FundReport) -> str:
+    """Which target statistic(s) produced the report's targets."""
+    stats = report.target_stats_used
+    if not stats:
+        return "Target statistic: none available."
+    if stats == ["median"]:
+        return "Target statistic: median analyst price target."
+    if stats == ["mean"]:
+        return "Target statistic: mean analyst price target (median unavailable)."
+    return "Target statistic: median where available, mean otherwise."
+
+
+def render_report(report: FundReport) -> str:
+    """Render the full plain-text report: table, blend, coverage, caveats."""
+    lines: list[str] = []
+    fund_kind = f" ({report.fund_quote_type})" if report.fund_quote_type else ""
+    lines.append(
+        f"{report.fund}{fund_kind} — top {len(report.rows)} holdings, "
+        "analyst-target upside"
+    )
+    lines.append("")
+
+    for warning in report.warnings:
+        lines.append(f"⚠  {warning}")
+    if report.warnings:
+        lines.append("")
+
+    lines.append(render_table(report))
+    lines.append("")
+
+    lines.append(
+        "Blended upside (weight-rescaled over covered holdings): "
+        f"{_fmt_upside(report.blended_upside)}"
+    )
+    if report.blended_low is not None and report.blended_high is not None:
+        range_note = ""
+        if report.range_weight < report.covered_weight:
+            range_note = (
+                f" (over {_fmt_pct(report.range_weight)} of the fund with "
+                "low/high targets)"
+            )
+        lines.append(
+            "Blended analyst range (low … high): "
+            f"{_fmt_upside(report.blended_low)} … {_fmt_upside(report.blended_high)}"
+            f"{range_note}"
+        )
+    lines.append("")
+
+    lines.append("Coverage:")
+    lines.append(
+        f"  Top {len(report.rows)} holdings represent "
+        f"{_fmt_pct(report.top_n_weight)} of {report.fund}; the remaining "
+        f"{_fmt_pct(max(0.0, 1.0 - report.top_n_weight))} of the fund is not "
+        "analyzed."
+    )
+    coverage = report.coverage_of_top_n
+    lines.append(
+        "  Holdings with usable targets cover "
+        f"{_fmt_pct(report.covered_weight)} of the fund = "
+        f"{_fmt_pct(coverage) if coverage is not None else 'n/a'} of top-"
+        f"{len(report.rows)} weight."
+    )
+    lines.append("")
+
+    footnotes = []
+    if any(FLAG_FEW_ANALYSTS in r.quote.flags for r in report.rows):
+        footnotes.append(f"  {FOOTNOTE_FEW_ANALYSTS}")
+    if any(FLAG_SUSPECT in r.quote.flags for r in report.rows):
+        footnotes.append(f"  {FOOTNOTE_SUSPECT}")
+    if footnotes:
+        lines.append("Flags:")
+        lines.extend(footnotes)
+        lines.append("")
+
+    lines.append("Caveats:")
+    lines.append(f"  • {DISCLAIMER}")
+    if report.holdings_as_of:
+        lines.append(f"  • Holdings as of {report.holdings_as_of}.")
+    else:
+        lines.append(f"  • {STALENESS_NOTE}")
+    lines.append(f"  • {_stat_line(report)}")
+    return "\n".join(lines)
+
+
+# --- Export ----------------------------------------------------------------
+
+
+def to_dict(report: FundReport) -> dict[str, Any]:
+    """Full report as a JSON-serializable dict (used by ``--json``)."""
+    return {
+        "fund": report.fund,
+        "fund_quote_type": report.fund_quote_type,
+        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "requested_top": report.requested_top,
+        "holdings_analyzed": len(report.rows),
+        "blended_upside": report.blended_upside,
+        "blended_low": report.blended_low,
+        "blended_high": report.blended_high,
+        "top_n_weight": report.top_n_weight,
+        "covered_weight": report.covered_weight,
+        "coverage_of_top_n": report.coverage_of_top_n,
+        "range_weight": report.range_weight,
+        "low_coverage": report.low_coverage,
+        "target_stats_used": report.target_stats_used,
+        "warnings": report.warnings,
+        "holdings_as_of": report.holdings_as_of,
+        "caveats": [DISCLAIMER, STALENESS_NOTE],
+        "holdings": [
+            {
+                "symbol": r.holding.symbol,
+                "name": r.holding.name,
+                "weight": r.holding.weight,
+                "resolved_symbol": r.quote.resolved_symbol,
+                "quote_type": r.quote.quote_type,
+                "price": r.quote.price,
+                "currency": r.quote.currency,
+                "target": r.quote.target,
+                "target_stat": r.quote.target_stat,
+                "target_low": r.quote.target_low,
+                "target_high": r.quote.target_high,
+                "upside": r.quote.upside,
+                "n_analysts": r.quote.n_analysts,
+                "flags": r.quote.flags,
+                "in_blend": r.in_blend,
+                "error": r.quote.error,
+            }
+            for r in report.rows
+        ],
+    }
+
+
+def write_json(report: FundReport, path: str | Path) -> None:
+    """Write the full report dict to ``path`` as pretty-printed JSON."""
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(to_dict(report), fh, indent=2)
+        fh.write("\n")
+
+
+_CSV_FIELDS = (
+    "symbol",
+    "name",
+    "weight",
+    "resolved_symbol",
+    "quote_type",
+    "price",
+    "currency",
+    "target",
+    "target_stat",
+    "target_low",
+    "target_high",
+    "upside",
+    "n_analysts",
+    "flags",
+    "in_blend",
+    "error",
+)
+
+
+def write_csv(report: FundReport, path: str | Path) -> None:
+    """Write one row per holding to ``path`` as CSV (flags joined with ``|``)."""
+    holdings = to_dict(report)["holdings"]
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_CSV_FIELDS)
+        writer.writeheader()
+        for entry in holdings:
+            entry = dict(entry)
+            entry["flags"] = "|".join(entry["flags"])
+            writer.writerow(entry)

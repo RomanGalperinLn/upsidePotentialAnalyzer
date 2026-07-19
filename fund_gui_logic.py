@@ -1,0 +1,293 @@
+"""Pure presentation logic for the Fund Upside Analyzer GUI.
+
+This module holds every decision the window delegates to — input
+normalization, number formatting, the coverage-percentage conversion, the
+low-coverage threshold, the worker-message/run-id protocol, and CSV export.
+It imports **only** the Python standard library: no tkinter, no
+customtkinter, no matplotlib, no engine, no yfinance. That is deliberate — it
+lets the mandated offline tests exercise all of this with no display and no
+heavy GUI dependency, and keeps ``fund_gui.py`` a thin widget shell.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from collections import namedtuple
+from typing import Any, Callable, Protocol
+
+# --- Verbatim user-facing text --------------------------------------------
+
+CAVEAT_FOOTER = (
+    "Upside = blended sell-side analyst consensus (~12-month horizon). "
+    "Screening signal only — not a valuation, not investment advice. "
+    "Holdings are as reported by the data provider and may lag by weeks or "
+    "months."
+)
+
+LOW_COVERAGE_WARNING = "⚠ Low target coverage — the blended figure is unreliable."
+
+NOT_A_FUND_MESSAGE = "Enter a ticker, not a fund name."
+
+RATE_LIMIT_HINT = "Yahoo may be rate-limiting — wait a minute and retry."
+
+NO_TARGETS_MESSAGE = "No analyst targets found"
+
+#: B (covered weight as a share of top-N weight) below this shows the amber
+#: warning. Exactly 60% does NOT warn (the boundary is inclusive-safe).
+LOW_COVERAGE_THRESHOLD = 0.60
+
+#: Placeholder marker shown when a holding has no usable upside.
+NO_TARGET_MARKER = "•"
+
+
+# --- Input normalization (§6) ---------------------------------------------
+
+
+def normalize_input(raw: str) -> tuple[str | None, str | None]:
+    """Normalize a raw ticker entry into ``(ticker, error)``.
+
+    Strips whitespace, drops leading ``$``, uppercases. Returns:
+      * ``(None, None)`` for empty input — the click should be ignored;
+      * ``(None, message)`` when the input contains an internal space — it is
+        a fund name, not a ticker, and no run should start;
+      * ``(ticker, None)`` for a clean ticker.
+    """
+    ticker = raw.strip().lstrip("$").strip().upper()
+    if not ticker:
+        return None, None
+    if " " in ticker:
+        return None, NOT_A_FUND_MESSAGE
+    return ticker, None
+
+
+# --- Number formatting (§5) -----------------------------------------------
+
+
+def fmt_weight(weight: float | None) -> str:
+    """Weight as ``x.xx%`` (two decimals); ``—`` if missing."""
+    if weight is None:
+        return "—"
+    return f"{weight * 100.0:.2f}%"
+
+
+def fmt_money(value: float | None) -> str:
+    """Price/target as ``1,234.56``; ``—`` if missing."""
+    if value is None:
+        return "—"
+    return f"{value:,.2f}"
+
+
+def fmt_upside(upside: float | None) -> str:
+    """Upside as ``+x.x%`` (signed, one decimal); ``n/a`` if missing."""
+    if upside is None:
+        return "n/a"
+    return f"{upside * 100.0:+.1f}%"
+
+
+def row_marker(upside: float | None) -> str:
+    """Marker-column glyph: ``•`` when the row has no upside, else empty."""
+    return NO_TARGET_MARKER if upside is None else ""
+
+
+# --- Coverage math (§3) ----------------------------------------------------
+
+
+def coverage_of_top_n(coverage: float, top_n_weight: float) -> float | None:
+    """Convert the engine's fund-fraction coverage into a share of top-N weight.
+
+    ``B = coverage / top_n_weight``. Returns ``None`` when ``top_n_weight`` is
+    zero (or non-positive) — there is no top-N weight to be a fraction of, so
+    the ratio is undefined rather than infinite.
+    """
+    if top_n_weight <= 0:
+        return None
+    return coverage / top_n_weight
+
+
+def is_low_coverage(b: float | None) -> bool:
+    """True when the amber unreliability warning should show.
+
+    ``b`` is coverage-of-top-N as a fraction. Below 60% warns; exactly 60% or
+    above does not. ``None`` (no top-N weight at all) does not warn — the
+    summary already reads ``n/a`` and a warning would be redundant noise.
+    """
+    if b is None:
+        return False
+    return b < LOW_COVERAGE_THRESHOLD
+
+
+# --- Summary / coverage / status strings ----------------------------------
+
+
+def summary_line(fund: str, blended_upside: float | None) -> str:
+    """Bold summary: ``{FUND} · blended upside {+X.X%}`` (or ``n/a``)."""
+    return f"{fund} · blended upside {fmt_upside(blended_upside)}"
+
+
+def coverage_line(n: int, top_n_weight: float, b: float | None) -> str:
+    """Coverage disclosure line.
+
+    ``A`` = top-N weight as % of the whole fund; ``B`` = covered weight as %
+    of top-N weight (``n/a`` when undefined). ``n`` is the actual holding
+    count, substituted for the spec's ``N`` placeholder.
+    """
+    a_pct = f"{top_n_weight * 100.0:.1f}%"
+    b_pct = "n/a" if b is None else f"{b * 100.0:.1f}%"
+    return (
+        f"Top {n} holdings = {a_pct} of fund · "
+        f"analyst targets cover {b_pct} of top-{n} weight · "
+        f"{NO_TARGET_MARKER} = no target (excluded from blend)"
+    )
+
+
+def status_fetching(i: int, n: int, symbol: str) -> str:
+    """Progress status text: ``Fetching {symbol} ({i}/{n})…``."""
+    return f"Fetching {symbol} ({i}/{n})…"
+
+
+# --- Error-text handling (§6) ---------------------------------------------
+
+#: Status codes matched as whole tokens — a 404 whose URL embeds a numeric
+#: symbol (``4013.T`` contains ``401``) must not read as a rate-limit block.
+_BLOCK_CODE_RE = re.compile(r"\b(?:401|403|429)\b")
+_BLOCK_PHRASES = ("rate limit", "rate-limit", "too many requests")
+
+
+def looks_rate_limited(text: str) -> bool:
+    """True if an error message smells like a Yahoo 401/403/429 block."""
+    if _BLOCK_CODE_RE.search(text):
+        return True
+    lowered = text.lower()
+    return any(phrase in lowered for phrase in _BLOCK_PHRASES)
+
+
+def augment_error(text: str) -> str:
+    """Return the error text, appending the rate-limit hint when it applies."""
+    text = (text or "").strip() or "Something went wrong."
+    if looks_rate_limited(text) and RATE_LIMIT_HINT not in text:
+        return f"{text}  {RATE_LIMIT_HINT}"
+    return text
+
+
+# --- Chart data prep (§5) --------------------------------------------------
+
+
+def chart_series(
+    rows: list[tuple[Any, ...]],
+) -> tuple[list[str], list[float], list[float]]:
+    """Build parallel (labels, upside%, weight%) lists for the bar chart.
+
+    Keeps only rows that have an upside, and returns them in *plot* order —
+    reversed from the delivered weight-descending order so that, with
+    matplotlib's bottom-origin ``barh``, the heaviest holding lands at the
+    top. Returned upsides and weights are in percent.
+    """
+    kept = [r for r in rows if r[4] is not None]
+    kept.reverse()  # delivered heaviest-first -> plot so heaviest is on top
+    labels = [str(r[0]) for r in kept]
+    upsides = [r[4] * 100.0 for r in kept]
+    weights = [r[1] * 100.0 for r in kept]
+    return labels, upsides, weights
+
+
+# --- CSV export (§8) -------------------------------------------------------
+
+
+def build_csv_text(result: dict[str, Any]) -> str:
+    """Serialize a result dict to the exact export CSV layout.
+
+    Header ``symbol,weight,price,target,upside``; one raw-valued row per
+    holding (``None`` → empty field); a blank line; then metadata rows
+    ``blended_upside``, ``coverage_of_fund``, ``top_n_weight_of_fund``.
+    """
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["symbol", "weight", "price", "target", "upside"])
+    for symbol, weight, price, target, upside in result["rows"]:
+        writer.writerow(
+            [
+                symbol,
+                _csv_num(weight),
+                _csv_num(price),
+                _csv_num(target),
+                _csv_num(upside),
+            ]
+        )
+    writer.writerow([])  # blank separator line
+    writer.writerow(["blended_upside", _csv_num(result.get("blended_upside"))])
+    writer.writerow(["coverage_of_fund", _csv_num(result.get("coverage"))])
+    writer.writerow(["top_n_weight_of_fund", _csv_num(result.get("top_n_weight"))])
+    return buffer.getvalue()
+
+
+def write_result_csv(result: dict[str, Any], path: str) -> None:
+    """Write :func:`build_csv_text` to ``path`` (UTF-8)."""
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(build_csv_text(result))
+
+
+def default_export_name(fund: str) -> str:
+    """Default save-dialog filename: ``{FUND}_upside.csv``."""
+    return f"{fund}_upside.csv"
+
+
+def _csv_num(value: float | None) -> str:
+    """Raw numeric value as a string; empty string for ``None``."""
+    return "" if value is None else repr(value) if isinstance(value, float) else str(value)
+
+
+# --- Worker → UI message protocol (§4) ------------------------------------
+
+#: A message from the worker thread to the UI thread, tagged with the run it
+#: belongs to. ``kind`` is "progress" | "done" | "error".
+Message = namedtuple("Message", ["run_id", "kind", "payload"])
+
+
+def progress_message(run_id: int, i: int, n: int, symbol: str) -> Message:
+    """Build a progress message ``payload=(i, n, symbol)``."""
+    return Message(run_id, "progress", (i, n, symbol))
+
+
+def done_message(run_id: int, result: dict[str, Any]) -> Message:
+    """Build a done message carrying the result dict."""
+    return Message(run_id, "done", result)
+
+
+def error_message(run_id: int, text: str) -> Message:
+    """Build an error message carrying the (augmented) error text."""
+    return Message(run_id, "error", text)
+
+
+class UISink(Protocol):
+    """What :func:`drain_queue` needs from the UI (a real window or a fake)."""
+
+    def on_progress(self, i: int, n: int, symbol: str) -> None: ...
+    def on_done(self, result: dict[str, Any]) -> None: ...
+    def on_error(self, message: str) -> None: ...
+
+
+def drain_queue(get_nowait: Callable[[], Message], sink: UISink, current_run_id: int) -> None:
+    """Drain all pending worker messages into ``sink``, dropping stale ones.
+
+    ``get_nowait`` is a zero-arg callable returning the next message or
+    raising to signal empty (``queue.Queue.get_nowait`` or any stand-in that
+    raises when exhausted). Messages whose ``run_id`` differs from
+    ``current_run_id`` are discarded — a superseded slow run can never repaint
+    over a newer one. Dispatch order preserves queue order.
+    """
+    while True:
+        try:
+            msg = get_nowait()
+        except Exception:
+            break  # queue empty (queue.Empty) — nothing more to drain
+        if msg.run_id != current_run_id:
+            continue  # stale: belongs to a superseded run
+        if msg.kind == "progress":
+            i, n, symbol = msg.payload
+            sink.on_progress(i, n, symbol)
+        elif msg.kind == "done":
+            sink.on_done(msg.payload)
+        elif msg.kind == "error":
+            sink.on_error(msg.payload)
