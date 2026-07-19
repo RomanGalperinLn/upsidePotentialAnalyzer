@@ -378,6 +378,69 @@ def drain_scoped(
         _dispatch(msg, sink)
 
 
+# --- Upside modes (§5) --------------------------------------------------------
+
+#: Segmented-control label ↔ mode key. Modes are never averaged; the chart,
+#: summary, and caveat all follow the active key.
+MODE_LABELS: dict[str, str] = {
+    "Analyst": "analyst",
+    "Valuation": "valuation",
+    "Implied ±": "implied_move",
+}
+
+#: The always-present holdings-staleness sentence (mode caveats replace only
+#: the methodology sentence, never the staleness disclosure).
+STALENESS_SENTENCE = (
+    "Holdings are as reported by the data provider and may lag by weeks or "
+    "months."
+)
+
+
+def mode_caveat_text(mode: dict[str, Any] | None) -> str:
+    """Footer text for the active mode: its caveat verbatim + staleness note."""
+    if not mode:
+        return CAVEAT_FOOTER
+    if mode.get("key") == "analyst":
+        return CAVEAT_FOOTER  # v1 verbatim text
+    return f"{mode.get('caveat', '')}  {STALENESS_SENTENCE}"
+
+
+def mode_summary_line(
+    fund: str, mode: dict[str, Any] | None, fund_implied: dict[str, Any] | None
+) -> str:
+    """Bold summary line following the active mode."""
+    if not mode or mode.get("key") == "analyst":
+        blended = mode.get("blended") if mode else None
+        return summary_line(fund, blended)
+    blended = mode.get("blended")
+    if mode.get("key") == "valuation":
+        rendered = fmt_upside(blended)
+        return f"{fund} · sector-relative valuation {rendered} (cheap > 0, rich < 0)"
+    # implied_move — a magnitude, never signed
+    rendered = "n/a" if blended is None else f"±{blended * 100.0:.1f}%"
+    text = f"{fund} · holdings-weighted implied move {rendered}"
+    if fund_implied and fund_implied.get("move") is not None:
+        text += (
+            f" · fund's own options imply ±{fund_implied['move'] * 100.0:.1f}% "
+            f"by {fund_implied.get('expiry')}"
+        )
+    return text
+
+
+def mode_chart_series(
+    rows: list[tuple[Any, ...]], per_holding: dict[str, float | None]
+) -> tuple[list[str], list[float]]:
+    """(labels, value %) for a mode chart, heaviest holding on top.
+
+    Rows arrive weight-descending; rows without a value for this mode are
+    dropped; the list is reversed for bottom-origin ``barh``.
+    """
+    kept = [(str(r[0]), per_holding.get(str(r[0]))) for r in rows]
+    kept = [(symbol, value) for symbol, value in kept if value is not None]
+    kept.reverse()
+    return [s for s, _ in kept], [v * 100.0 for _, v in kept]
+
+
 # --- Compare tab (§2.4) ------------------------------------------------------
 
 

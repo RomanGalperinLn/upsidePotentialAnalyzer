@@ -132,8 +132,53 @@ def _stat_line(report: FundReport) -> str:
     return "Target statistic: median where available, mean otherwise."
 
 
-def render_report(report: FundReport) -> str:
-    """Render the full plain-text report: table, blend, coverage, caveats."""
+def render_mode_block(report: FundReport, mode_key: str) -> list[str]:
+    """Extra section for a non-analyst mode: per-holding values + blend."""
+    mode = report.modes.get(mode_key)
+    if mode is None:
+        return [f"Mode '{mode_key}' unavailable for this run."]
+    titles = {
+        "valuation": "Valuation vs sector peers (cheap > 0, rich < 0)",
+        "implied_move": "Options-implied expected move (±, magnitude only)",
+    }
+    lines = [f"{titles.get(mode_key, mode_key)}:"]
+    rows = sorted(report.rows, key=lambda r: r.holding.weight, reverse=True)
+    for row in rows:
+        value = mode.per_holding.get(row.holding.symbol)
+        if value is None:
+            rendered = "n/a"
+        elif mode.directional:
+            rendered = f"{value * 100.0:+.1f}%"
+        else:
+            rendered = f"±{value * 100.0:.1f}%"
+            expiry = (mode.extra.get("horizons") or {}).get(row.holding.symbol)
+            if expiry:
+                rendered += f" by {expiry}"
+        lines.append(f"  {row.holding.symbol:<8} {_fmt_pct(row.holding.weight):>7}  {rendered}")
+    if mode.blended is not None:
+        blended = (
+            f"{mode.blended * 100.0:+.1f}%" if mode.directional else f"±{mode.blended * 100.0:.1f}%"
+        )
+        lines.append(
+            f"  Blended ({_fmt_pct(mode.covered_weight)} of fund covered): {blended}"
+        )
+    else:
+        lines.append("  Blended: n/a (no covered holdings for this mode)")
+    if mode_key == "implied_move" and report.fund_implied_move is not None:
+        move, expiry = report.fund_implied_move
+        lines.append(
+            f"  Fund's own options imply ±{move * 100.0:.1f}% by {expiry}; "
+            "the gap vs the holdings-weighted figure reflects correlation < 1."
+        )
+    return lines
+
+
+def render_report(report: FundReport, mode: str = "analyst") -> str:
+    """Render the full plain-text report: table, blend, coverage, caveats.
+
+    ``mode`` selects the §5 upside mode surfaced beyond the analyst table;
+    the active mode's caveat text is carried verbatim into the footer.
+    """
     lines: list[str] = []
     fund_kind = f" ({report.fund_quote_type})" if report.fund_quote_type else ""
     lines.append(
@@ -167,6 +212,10 @@ def render_report(report: FundReport) -> str:
             f"{range_note}"
         )
     lines.append("")
+
+    if mode != "analyst":
+        lines.extend(render_mode_block(report, mode))
+        lines.append("")
 
     lines.append("Holdings source:")
     source_bits = [report.holdings_source]
@@ -216,6 +265,9 @@ def render_report(report: FundReport) -> str:
         lines.append("")
 
     lines.append("Caveats:")
+    active = report.modes.get(mode)
+    if active is not None and mode != "analyst":
+        lines.append(f"  • {active.caveat}")
     lines.append(f"  • {DISCLAIMER}")
     if report.holdings_as_of:
         lines.append(f"  • Holdings as of {report.holdings_as_of}.")

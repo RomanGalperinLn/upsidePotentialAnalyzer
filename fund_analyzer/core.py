@@ -180,6 +180,8 @@ class FundReport:
     depth_desc: str = ""  # human description of the analyzed slice
     hhi: float | None = None  # Σw² over analyzed positive weights
     effective_n: float | None = None  # (Σw)²/Σw² — generalized, labeled basis
+    modes: dict[str, "ModeResult"] = field(default_factory=dict)
+    fund_implied_move: tuple[float, str] | None = None  # (±fraction, expiry)
 
     @property
     def effective_n_basis(self) -> str:
@@ -651,6 +653,230 @@ def resolve_holdings(
     )
 
 
+# --- Upside modes (§5): pluggable metric strategies --------------------------
+
+MODE_ANALYST = "analyst"
+MODE_VALUATION = "valuation"
+MODE_IMPLIED = "implied_move"
+
+CAVEAT_ANALYST = (
+    "Upside is blended sell-side analyst consensus (~12-month horizon). It is "
+    "a screening signal, not a valuation and not investment advice."
+)
+CAVEAT_VALUATION = (
+    "Valuation mode compares each holding's earnings multiple to sector peers "
+    "inside this fund only. It is a relative-cheapness screen, not a price "
+    "forecast."
+)
+CAVEAT_IMPLIED = (
+    "Implied move is the option market's expected magnitude of movement, not "
+    "a direction. It is not comparable to analyst upside."
+)
+
+#: A sector needs at least this many peers with a usable multiple before a
+#: "median of peers" means anything (no median of one).
+MIN_SECTOR_PEERS = 3
+
+
+@dataclass
+class ModeResult:
+    """One mode's per-holding values and blend. Modes are NEVER averaged
+    together; each carries its own caveat verbatim into every surface."""
+
+    key: str
+    directional: bool
+    per_holding: dict[str, float | None]  # symbol → mode value (fraction)
+    blended: float | None
+    covered_weight: float
+    caveat: str
+    extra: dict[str, Any] = field(default_factory=dict)
+
+
+class UpsideMode(Protocol):
+    """Strategy over analyzed holdings (§5). ``directional=False`` means the
+    values are magnitudes (±X%), not signed upside."""
+
+    key: str
+    directional: bool
+    caveat: str
+
+    def compute(self, rows: Sequence[HoldingRow]) -> ModeResult:
+        """Produce per-holding values and the coverage-rescaled blend."""
+        ...  # pragma: no cover
+
+
+def _blend_values(
+    rows: Sequence[HoldingRow], values: dict[str, float | None]
+) -> tuple[float | None, float]:
+    """Coverage-rescaled blend of per-holding mode values (same math as §5.1)."""
+    covered = [
+        (r.holding.weight, values[r.holding.symbol])
+        for r in rows
+        if values.get(r.holding.symbol) is not None and r.holding.weight > 0
+    ]
+    weight = sum(w for w, _v in covered)
+    if weight <= 0:
+        return None, 0.0
+    return sum(w * v for w, v in covered) / weight, weight  # type: ignore[operator]
+
+
+class AnalystMode:
+    """Mode A — the v1 behavior, extracted unchanged: analyst-target upside."""
+
+    key = MODE_ANALYST
+    directional = True
+    caveat = CAVEAT_ANALYST
+
+    def compute(self, rows: Sequence[HoldingRow]) -> ModeResult:
+        values = {
+            r.holding.symbol: (r.quote.upside if r.in_blend else None) for r in rows
+        }
+        blended, weight = _blend_values(rows, values)
+        return ModeResult(
+            key=self.key,
+            directional=True,
+            per_holding=values,
+            blended=blended,
+            covered_weight=weight,
+            caveat=self.caveat,
+        )
+
+
+def effective_pe(quote: UpsideQuote) -> float | None:
+    """Usable earnings multiple: trailing PE, falling back to forward PE.
+
+    Negative or absent earnings make a PE meaningless → None (row is n/a for
+    valuation mode). Provider-level guards already dropped non-positive
+    values, but re-check defensively for fake providers.
+    """
+    for pe in (quote.trailing_pe, quote.forward_pe):
+        if pe is not None and pe > 0:
+            return pe
+    return None
+
+
+class ValuationMode:
+    """Mode B — cross-sectional valuation vs sector peers WITHIN this fund.
+
+    With free Yahoo data there is no usable multiple *history*, so v1 is
+    honest about what it computes: each holding's PE against the median PE
+    of its sector peers in the same analyzed set. Financials' structurally
+    different multiples are handled by construction (they are only compared
+    to other financials in the fund). Seam for real historical percentiles:
+    ``Provider.get_multiples`` (an FMP-style fundamentals provider plugs in
+    there; not built now).
+    """
+
+    key = MODE_VALUATION
+    directional = True
+    caveat = CAVEAT_VALUATION
+
+    def compute(self, rows: Sequence[HoldingRow]) -> ModeResult:
+        # Group usable multiples by sector (issuer-file sector wins).
+        by_sector: dict[str, list[float]] = {}
+        row_pe: dict[str, tuple[str, float]] = {}
+        for r in rows:
+            sector = r.holding.sector or r.quote.sector
+            pe = effective_pe(r.quote)
+            if sector and pe is not None and FLAG_NON_EQUITY not in r.quote.flags:
+                by_sector.setdefault(sector, []).append(pe)
+                row_pe[r.holding.symbol] = (sector, pe)
+
+        medians = {
+            sector: _median(pes)
+            for sector, pes in by_sector.items()
+            if len(pes) >= MIN_SECTOR_PEERS  # no median of one (or two)
+        }
+        values: dict[str, float | None] = {}
+        for r in rows:
+            entry = row_pe.get(r.holding.symbol)
+            if entry is None:
+                values[r.holding.symbol] = None
+                continue
+            sector, pe = entry
+            median_pe = medians.get(sector)
+            values[r.holding.symbol] = (
+                median_pe / pe - 1.0 if median_pe is not None else None
+            )
+        blended, weight = _blend_values(rows, values)
+        return ModeResult(
+            key=self.key,
+            directional=True,
+            per_holding=values,
+            blended=blended,
+            covered_weight=weight,
+            caveat=self.caveat,
+            extra={"sector_medians": medians},
+        )
+
+
+class ImpliedMoveMode:
+    """Mode C — options-implied expected move (a magnitude, NOT a direction)."""
+
+    key = MODE_IMPLIED
+    directional = False
+    caveat = CAVEAT_IMPLIED
+
+    def compute(self, rows: Sequence[HoldingRow]) -> ModeResult:
+        values = {r.holding.symbol: r.quote.expected_move for r in rows}
+        blended, weight = _blend_values(rows, values)
+        horizons = {
+            r.holding.symbol: r.quote.expected_move_expiry
+            for r in rows
+            if r.quote.expected_move is not None
+        }
+        return ModeResult(
+            key=self.key,
+            directional=False,
+            per_holding=values,
+            blended=blended,
+            covered_weight=weight,
+            caveat=self.caveat,
+            extra={"horizons": horizons},
+        )
+
+
+ALL_MODES: dict[str, UpsideMode] = {
+    MODE_ANALYST: AnalystMode(),
+    MODE_VALUATION: ValuationMode(),
+    MODE_IMPLIED: ImpliedMoveMode(),
+}
+
+
+def _median(values: Sequence[float]) -> float:
+    ordered = sorted(values)
+    n = len(ordered)
+    mid = n // 2
+    if n % 2:
+        return ordered[mid]
+    return (ordered[mid - 1] + ordered[mid]) / 2.0
+
+
+# --- Options straddle arithmetic (§5.2, pure) --------------------------------
+
+
+def option_mid(bid: float | None, ask: float | None, last: float | None) -> float | None:
+    """Usable option price: mid of a live market, else last trade, else None.
+
+    A zero bid means no real market at that strike — the mid would be half
+    the ask, which overstates it — so fall back to ``lastPrice``.
+    """
+    if bid is not None and ask is not None and bid > 0 and ask > 0:
+        return (bid + ask) / 2.0
+    if last is not None and last > 0:
+        return last
+    return None
+
+
+def straddle_expected_move(
+    call_mid: float | None, put_mid: float | None, spot: float | None
+) -> float | None:
+    """ATM-straddle expected move ≈ (call + put) / spot, as a ±fraction."""
+    if call_mid is None or put_mid is None or spot is None or spot <= 0:
+        return None
+    return (call_mid + put_mid) / spot
+
+
 # --- Fund overlap (§2) -------------------------------------------------------
 
 
@@ -837,6 +1063,51 @@ def delta_driver_text(attribution: DeltaAttribution) -> str:
     return "analysts raising targets" if te > 0 else "analysts cutting targets"
 
 
+# --- Implied-move fetching (Mode C only — chains are slow) -------------------
+
+
+def _fetch_implied_moves(
+    ticker: str,
+    rows: Sequence[HoldingRow],
+    provider: "Provider",
+    max_workers: int,
+) -> tuple[float, str] | None:
+    """Fetch options-implied moves for equity rows + the fund's own chain.
+
+    Only runs when Mode C is active. Mutates each row's quote in place with
+    ``expected_move``/``expected_move_expiry``. Providers without
+    ``get_expected_move`` (older fakes) simply yield all-n/a. Returns the
+    fund's own implied move — ETFs are themselves optionable, and the gap
+    between the fund's move and the holdings-weighted move is the insight
+    (index options price in correlation < 1).
+    """
+    getter = getattr(provider, "get_expected_move", None)
+    if getter is None:
+        return None
+
+    def fetch_for(row: HoldingRow) -> tuple[HoldingRow, tuple[float, str] | None]:
+        try:
+            return row, getter(row.quote.resolved_symbol or row.holding.symbol)
+        except Exception:
+            log.debug(
+                "expected-move fetch failed for %s", row.holding.symbol, exc_info=True
+            )
+            return row, None
+
+    eligible = [r for r in rows if FLAG_NON_EQUITY not in r.quote.flags]
+    workers = max(2, max_workers)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for row, move in pool.map(fetch_for, eligible):
+            if move is not None:
+                row.quote.expected_move, row.quote.expected_move_expiry = move
+
+    try:
+        return getter(ticker)
+    except Exception:
+        log.debug("fund expected-move fetch failed for %s", ticker, exc_info=True)
+        return None
+
+
 # --- Orchestration ---------------------------------------------------------
 
 
@@ -872,6 +1143,7 @@ def analyze(
     holdings_chain: Sequence["HoldingsProvider"] | None = None,
     depth: dict[str, Any] | None = None,
     max_workers: int = 1,
+    fetch_implied: bool = False,
 ) -> FundReport:
     """Run the full pipeline for one fund and return a :class:`FundReport`.
 
@@ -920,6 +1192,10 @@ def analyze(
         for holding, quote in zip(analyzed, quotes)
     ]
 
+    fund_implied: tuple[float, str] | None = None
+    if fetch_implied:
+        fund_implied = _fetch_implied_moves(ticker, rows, provider, max_workers)
+
     blend = blend_rows(rows)
     hhi, effective_n = concentration([r.holding.weight for r in rows])
     stats_used = sorted(
@@ -947,7 +1223,15 @@ def analyze(
         depth_desc=depth_desc,
         hhi=hhi,
         effective_n=effective_n,
+        fund_implied_move=fund_implied,
     )
+    # Modes are computed over the SAME rows, never averaged across keys.
+    # Analyst + valuation are free (data already fetched); implied only when
+    # its chains were fetched.
+    report.modes[MODE_ANALYST] = ALL_MODES[MODE_ANALYST].compute(rows)
+    report.modes[MODE_VALUATION] = ALL_MODES[MODE_VALUATION].compute(rows)
+    if fetch_implied:
+        report.modes[MODE_IMPLIED] = ALL_MODES[MODE_IMPLIED].compute(rows)
     if report.low_coverage:
         cov = report.coverage_of_top_n
         pct = f"{cov * 100.0:.0f}%" if cov is not None else "0%"

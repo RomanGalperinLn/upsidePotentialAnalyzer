@@ -64,6 +64,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="skip issuer full-holdings files; use Yahoo top-10 only",
     )
     parser.add_argument(
+        "--mode",
+        choices=["analyst", "valuation", "implied"],
+        default="analyst",
+        help=(
+            "upside mode: analyst targets (default), valuation vs in-fund "
+            "sector peers, or options-implied expected move (slower — "
+            "fetches option chains)"
+        ),
+    )
+    parser.add_argument(
         "--no-cache", action="store_true", help="bypass the on-disk cache entirely"
     )
     parser.add_argument(
@@ -172,6 +182,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_issuer:
             chain.append(IssuerHoldingsProvider(cache=store))
         chain.append(YahooTopHoldingsProvider(provider))
+        mode_key = {"analyst": "analyst", "valuation": "valuation", "implied": "implied_move"}[args.mode]
         result = core.analyze(
             ticker,
             provider=provider,
@@ -180,8 +191,9 @@ def main(argv: list[str] | None = None) -> int:
             holdings_chain=chain,
             depth=_parse_depth(args.depth),
             max_workers=args.workers,
+            fetch_implied=(mode_key == "implied_move"),
         )
-        print(report.render_report(result))
+        print(report.render_report(result, mode=mode_key))
         try:  # §3.3 auto-snapshot; §3.4 delta line. Never breaks the run.
             from . import paths
             from .engine import report_to_result, snapshot_and_delta

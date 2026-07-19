@@ -74,6 +74,7 @@ def analyze_fund(
     holdings_chain: Sequence[HoldingsProvider] | None = None,
     history_db: str | Path | None = None,
     record_history: bool = True,
+    mode: str = "analyst",
 ) -> dict[str, Any]:
     """Analyze one fund and return the flat presentation-layer dict.
 
@@ -103,6 +104,7 @@ def analyze_fund(
             holdings_chain=chain,
             depth=depth,
             max_workers=max_workers,
+            fetch_implied=(mode == "implied_move"),
         )
     except FundAnalyzerError as exc:
         # NotAFundError / HoldingsUnavailableError / YahooBlockedError / …:
@@ -111,6 +113,7 @@ def analyze_fund(
         raise ValueError(str(exc)) from exc
 
     result = report_to_result(report)
+    result["active_mode"] = mode if mode in result["modes"] else "analyst"
     if record_history:
         db = history_db if history_db is not None else paths.history_db_path()
         result["delta"] = snapshot_and_delta(result, db)
@@ -310,4 +313,22 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
         "hhi": report.hhi,
         "effective_n": report.effective_n,
         "effective_n_basis": report.effective_n_basis,
+        # §5: one entry per computed mode — never averaged across keys.
+        "modes": {
+            key: {
+                "key": m.key,
+                "directional": m.directional,
+                "per_holding": dict(m.per_holding),
+                "blended": m.blended,
+                "covered_weight": m.covered_weight,
+                "caveat": m.caveat,
+                "extra": dict(m.extra),
+            }
+            for key, m in report.modes.items()
+        },
+        "fund_implied_move": (
+            {"move": report.fund_implied_move[0], "expiry": report.fund_implied_move[1]}
+            if report.fund_implied_move is not None
+            else None
+        ),
     }
