@@ -125,6 +125,7 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
             "in_blend": r.in_blend,
             "trailing_pe": r.quote.trailing_pe,
             "forward_pe": r.quote.forward_pe,
+            "dispersion": r.quote.dispersion,
             "error": r.quote.error,
         }
         for r in report.rows
@@ -149,4 +150,7 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
         "blended_low": report.blended_low,
         "blended_high": report.blended_high,
         "target_stats_used": list(report.target_stats_used),
+        "hhi": report.hhi,
+        "effective_n": report.effective_n,
+        "effective_n_basis": report.effective_n_basis,
     }

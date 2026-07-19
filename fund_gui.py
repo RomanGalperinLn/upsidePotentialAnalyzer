@@ -45,6 +45,7 @@ from fund_gui_logic import (  # noqa: E402
     default_export_name,
     done_message,
     drain_queue,
+    effective_n_line,
     error_message,
     fmt_money,
     fmt_upside,
@@ -53,8 +54,10 @@ from fund_gui_logic import (  # noqa: E402
     normalize_input,
     progress_message,
     row_marker,
+    row_marker_ext,
     status_fetching,
     summary_line,
+    whisker_series,
     write_result_csv,
 )
 
@@ -429,13 +432,21 @@ class FundAnalyzerApp(ctk.CTk):
     # -- rendering ----------------------------------------------------------
 
     def _render(self, result: dict[str, Any]) -> None:
-        self._fill_table(result["rows"])
+        self._fill_table(result["rows"], result.get("rows_ext"))
         self._draw_chart(result)
         self._fill_summary(result)
 
-    def _fill_table(self, rows: list[tuple[Any, ...]]) -> None:
+    def _fill_table(
+        self,
+        rows: list[tuple[Any, ...]],
+        rows_ext: list[dict[str, Any]] | None = None,
+    ) -> None:
         self._tree.delete(*self._tree.get_children())
-        for symbol, weight, price, target, upside in rows:
+        for i, (symbol, weight, price, target, upside) in enumerate(rows):
+            if rows_ext is not None and i < len(rows_ext):
+                marker = row_marker_ext(upside, rows_ext[i].get("flags"))
+            else:
+                marker = row_marker(upside)
             tags = () if upside is not None else ("notarget",)
             self._tree.insert(
                 "",
@@ -446,7 +457,7 @@ class FundAnalyzerApp(ctk.CTk):
                     fmt_money(price),
                     fmt_money(target),
                     fmt_upside(upside),
-                    row_marker(upside),
+                    marker,
                 ),
                 tags=tags,
             )
@@ -455,7 +466,25 @@ class FundAnalyzerApp(ctk.CTk):
         n = len(result["rows"])
         b = coverage_of_top_n(result["coverage"], result["top_n_weight"])
         self._summary.configure(text=summary_line(result["fund"], result["blended_upside"]))
-        self._coverage.configure(text=coverage_line(n, result["top_n_weight"], b))
+        coverage_text = coverage_line(n, result["top_n_weight"], b)
+        eff_n = effective_n_line(
+            result.get("effective_n"), result.get("effective_n_basis")
+        )
+        if eff_n:
+            coverage_text += f" · {eff_n}"
+        source_bits = [
+            bit
+            for bit in (
+                result.get("holdings_source"),
+                f"as of {result['holdings_as_of']}" if result.get("holdings_as_of") else None,
+            )
+            if bit
+        ]
+        if source_bits:
+            coverage_text += "\n" + " · ".join(source_bits)
+            if result.get("depth_desc"):
+                coverage_text += f" · {result['depth_desc']}"
+        self._coverage.configure(text=coverage_text)
         self._warning.configure(text=LOW_COVERAGE_WARNING if is_low_coverage(b) else "")
 
     def _draw_chart(self, result: dict[str, Any]) -> None:
@@ -463,7 +492,13 @@ class FundAnalyzerApp(ctk.CTk):
         ax.clear()
         self._style_axes()
 
-        labels, upsides, weights = chart_series(result["rows"])
+        rows_ext = result.get("rows_ext")
+        whiskers: list[tuple[float, float] | None]
+        if rows_ext:
+            labels, upsides, weights, whiskers = whisker_series(rows_ext)
+        else:
+            labels, upsides, weights = chart_series(result["rows"])
+            whiskers = [None] * len(labels)
         if not labels:
             ax.text(
                 0.5,
@@ -481,6 +516,12 @@ class FundAnalyzerApp(ctk.CTk):
         y = range(len(labels))
         colors = [GREEN if u >= 0 else RED for u in upsides]
         ax.barh(list(y), upsides, color=colors, height=0.6, zorder=3)
+        # Conviction bands (§4.3): analyst low..high as thin dim whiskers.
+        for yi, band in zip(y, whiskers):
+            if band is not None:
+                ax.plot(band, [yi, yi], color=MUTED_FG, linewidth=1.0, zorder=4)
+                for x in band:
+                    ax.plot([x, x], [yi - 0.14, yi + 0.14], color=MUTED_FG, linewidth=1.0, zorder=4)
         ax.set_yticks(list(y))
         ax.set_yticklabels(labels)
 

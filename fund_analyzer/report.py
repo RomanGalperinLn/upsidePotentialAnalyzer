@@ -13,8 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from .core import (
+    DISPERSION_THRESHOLD,
     FLAG_FEW_ANALYSTS,
     FLAG_SUSPECT,
+    FLAG_WIDE_DISPERSION,
     SANITY_RATIO_MAX,
     SANITY_RATIO_MIN,
     FundReport,
@@ -36,17 +38,23 @@ FOOTNOTE_SUSPECT = (
     f"! target/price ratio outside [{SANITY_RATIO_MIN}, {SANITY_RATIO_MAX}] — "
     "suspect data (stale split/bad feed), excluded from the blend"
 )
+FOOTNOTE_DISPERSION = (
+    f"~ analyst high−low spread > {DISPERSION_THRESHOLD:.0%} of target — "
+    "wide analyst disagreement, low-conviction target"
+)
 
 _HEADERS = ("Symbol", "Weight %", "Price", "Target", "Upside %", "Flags")
 
 
 def _row_flags(row: HoldingRow) -> str:
-    """Display markers for one row: ``†`` low coverage, ``!`` suspect."""
+    """Display markers: ``†`` low coverage, ``!`` suspect, ``~`` dispersion."""
     marks = ""
     if FLAG_FEW_ANALYSTS in row.quote.flags:
         marks += "†"
     if FLAG_SUSPECT in row.quote.flags:
         marks += "!"
+    if FLAG_WIDE_DISPERSION in row.quote.flags:
+        marks += "~"
     return marks
 
 
@@ -188,6 +196,11 @@ def render_report(report: FundReport) -> str:
         f"{_fmt_pct(coverage) if coverage is not None else 'n/a'} of top-"
         f"{len(report.rows)} weight."
     )
+    if report.hhi is not None and report.effective_n is not None:
+        lines.append(
+            f"  Concentration: HHI {report.hhi:.4f} · effective N ≈ "
+            f"{report.effective_n:.1f} ({report.effective_n_basis})."
+        )
     lines.append("")
 
     footnotes = []
@@ -195,6 +208,8 @@ def render_report(report: FundReport) -> str:
         footnotes.append(f"  {FOOTNOTE_FEW_ANALYSTS}")
     if any(FLAG_SUSPECT in r.quote.flags for r in report.rows):
         footnotes.append(f"  {FOOTNOTE_SUSPECT}")
+    if any(FLAG_WIDE_DISPERSION in r.quote.flags for r in report.rows):
+        footnotes.append(f"  {FOOTNOTE_DISPERSION}")
     if footnotes:
         lines.append("Flags:")
         lines.extend(footnotes)
