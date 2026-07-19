@@ -1,83 +1,67 @@
-"""§10: TTL expiry, --refresh semantics (bypass read, still write), --no-cache,
-dataclass round-trips including negative results."""
-from datetime import datetime, timezone
+"""Tests for the on-disk JSON cache (all against a tmp_path directory)."""
 
-from spyglass.cache import Cache, quote_from_dict, target_from_dict, to_jsonable
-from spyglass.models import PriceTarget, Quote
+from __future__ import annotations
 
-NOW = datetime(2026, 7, 17, 12, 0, tzinfo=timezone.utc)
+import json
 
-
-class FakeClock:
-    def __init__(self, t=1000.0):
-        self.t = t
-
-    def __call__(self):
-        return self.t
+from fund_analyzer.cache import Cache, NullCache
 
 
-def mk_cache(tmp_path, **kw):
-    clock = kw.pop("clock", FakeClock())
-    return Cache(root=tmp_path, now=clock, **kw), clock
+class TestCache:
+    def test_roundtrip(self, tmp_path):
+        cache = Cache(tmp_path)
+        cache.set("quote:AAPL", {"price": 100.0})
+        assert cache.get("quote:AAPL", ttl=60) == {"price": 100.0}
+
+    def test_miss_when_absent(self, tmp_path):
+        assert Cache(tmp_path).get("quote:NOPE", ttl=60) is None
+
+    def test_expired_entry_is_a_miss(self, tmp_path):
+        cache = Cache(tmp_path)
+        cache.set("quote:AAPL", {"price": 100.0})
+        path = cache._path("quote:AAPL")
+        entry = json.loads(path.read_text())
+        entry["ts"] -= 10_000  # age the entry far past any TTL we test
+        path.write_text(json.dumps(entry))
+        assert cache.get("quote:AAPL", ttl=60) is None
+
+    def test_fresh_entry_within_ttl(self, tmp_path):
+        cache = Cache(tmp_path)
+        cache.set("holdings:QQQ", [{"symbol": "AAPL", "weight": 0.08}])
+        assert cache.get("holdings:QQQ", ttl=86400) is not None
+
+    def test_corrupt_entry_is_a_miss(self, tmp_path):
+        cache = Cache(tmp_path)
+        cache.set("quote:AAPL", {"price": 1})
+        cache._path("quote:AAPL").write_text("{not json")
+        assert cache.get("quote:AAPL", ttl=60) is None
+
+    def test_key_sanitization(self, tmp_path):
+        cache = Cache(tmp_path)
+        cache.set("quote:BRK.B/odd:chars", 1)
+        assert cache.get("quote:BRK.B/odd:chars", ttl=60) == 1
+        # Everything lives directly inside the cache dir (no path traversal).
+        assert all(p.parent == tmp_path for p in tmp_path.iterdir())
+
+    def test_sanitization_collisions_stay_distinct(self, tmp_path):
+        # "ES=F" and "ES^F" sanitize to the same readable prefix; the digest
+        # suffix must keep them separate entries.
+        cache = Cache(tmp_path)
+        cache.set("quote:ES=F", "futures")
+        cache.set("quote:ES^F", "index")
+        assert cache.get("quote:ES=F", ttl=60) == "futures"
+        assert cache.get("quote:ES^F", ttl=60) == "index"
+
+    def test_write_failure_is_nonfatal(self, tmp_path):
+        target = tmp_path / "not_a_dir"
+        target.write_text("file blocks mkdir")
+        cache = Cache(target)
+        cache.set("quote:AAPL", {"price": 1})  # must not raise
+        assert cache.get("quote:AAPL", ttl=60) is None
 
 
-def test_roundtrip_and_ttl_expiry(tmp_path):
-    cache, clock = mk_cache(tmp_path)
-    cache.put("quote:AAPL", {"v": 1})
-    hit, val = cache.get("quote:AAPL", ttl_s=100)
-    assert hit and val == {"v": 1}
-    clock.t += 101                                      # past TTL
-    hit, _ = cache.get("quote:AAPL", ttl_s=100)
-    assert not hit
-    clock.t -= 50                                       # back within TTL
-    hit, _ = cache.get("quote:AAPL", ttl_s=100)
-    assert hit
-
-
-def test_refresh_bypasses_read_but_still_writes(tmp_path):
-    cache, clock = mk_cache(tmp_path)
-    cache.put("target:MSFT", "old")
-    fresh, _ = mk_cache(tmp_path, refresh=True)
-    fresh._now = clock
-    hit, _ = fresh.get("target:MSFT", ttl_s=1e9)
-    assert not hit                                      # read bypassed
-    fresh.put("target:MSFT", "new")
-    again, _ = mk_cache(tmp_path)
-    again._now = clock
-    hit, val = again.get("target:MSFT", ttl_s=1e9)
-    assert hit and val == "new"                         # write happened
-
-
-def test_no_cache_disables_everything(tmp_path):
-    cache, _ = mk_cache(tmp_path, enabled=False)
-    cache.put("k", 1)
-    hit, _ = cache.get("k", ttl_s=1e9)
-    assert not hit
-    assert list(tmp_path.iterdir()) == []               # nothing written
-
-
-def test_corrupt_file_is_a_miss(tmp_path):
-    cache, _ = mk_cache(tmp_path)
-    cache.put("k", 1)
-    next(tmp_path.iterdir()).write_text("{not json")
-    hit, _ = cache.get("k", ttl_s=1e9)
-    assert not hit
-
-
-def test_dataclass_serde_roundtrip():
-    q = Quote(symbol="AAPL", price=333.26, currency="USD", as_of=NOW)
-    q2 = quote_from_dict(to_jsonable(q))
-    assert q2 == q
-    t = PriceTarget(symbol="AAPL", mean=315.78, median=None, high=400.0, low=215.0,
-                    n_analysts=43, currency=None, provider="yfinance", as_of=NOW)
-    t2 = target_from_dict(to_jsonable(t))
-    assert t2 == t
-    assert quote_from_dict(None) is None                # negative results survive
-    assert target_from_dict(None) is None
-
-
-def test_key_sanitization(tmp_path):
-    cache, _ = mk_cache(tmp_path)
-    cache.put("holdings:BRK.B:10", "x")                 # dots/colons must not break paths
-    hit, val = cache.get("holdings:BRK.B:10", ttl_s=1e9)
-    assert hit and val == "x"
+class TestNullCache:
+    def test_stores_nothing(self):
+        cache = NullCache()
+        cache.set("quote:AAPL", {"price": 100.0})
+        assert cache.get("quote:AAPL", ttl=10**9) is None

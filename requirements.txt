@@ -1,0 +1,15 @@
+# --- Engine -----------------------------------------------------------------
+# yfinance breaks periodically when Yahoo changes endpoints; unpinned installs
+# are the usual cause of sudden failures. Developed and live-schema-verified
+# against exactly this version (2026-07-18).
+yfinance==1.2.0
+
+# --- Desktop GUI ------------------------------------------------------------
+customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
+matplotlib>=3.8        # embedded chart via the TkAgg backend
+
+# --- Test-only (offline suite: `python -m pytest`) --------------------------
+pytest>=8.0
+
+# Build-only (Windows packaging) is installed separately by build.bat / CI:
+#   pip install pyinstaller

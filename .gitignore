@@ -1,4 +1,7 @@
 __pycache__/
-*.egg-info/
+*.py[cod]
 .pytest_cache/
-spyglass_out/
+.coverage
+.venv/
+.DS_Store
+*.egg-info/

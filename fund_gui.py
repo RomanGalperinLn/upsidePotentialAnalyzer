@@ -1,0 +1,546 @@
+"""Fund Upside Analyzer — CustomTkinter desktop front end.
+
+A thin presentation shell over the analysis engine. It imports the engine's
+single ``analyze_fund`` entry point (and nothing else from it — no yfinance,
+no blend math) and delegates every non-widget decision to
+:mod:`fund_gui_logic`. All network work runs on a daemon worker thread that
+talks to the UI exclusively through a :class:`queue.Queue`; the main thread
+drains it on a ``after(100, …)`` poll loop.
+
+Run: ``python fund_gui.py``.
+"""
+
+from __future__ import annotations
+
+# matplotlib backend MUST be selected before any pyplot/backend import, or a
+# frozen build can drag in Qt or fail headless. (Hidden layer §2.)
+import matplotlib
+
+matplotlib.use("TkAgg")
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg  # noqa: E402
+from matplotlib.figure import Figure  # noqa: E402
+
+import logging  # noqa: E402
+import os  # noqa: E402
+import queue  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import tkinter as tk  # noqa: E402
+from logging.handlers import RotatingFileHandler  # noqa: E402
+from pathlib import Path  # noqa: E402
+from tkinter import filedialog, ttk  # noqa: E402
+from typing import Any, Callable  # noqa: E402
+
+import customtkinter as ctk  # noqa: E402
+
+from fund_analyzer import analyze_fund  # engine facade — the only engine import  # noqa: E402
+from fund_gui_logic import (  # noqa: E402
+    CAVEAT_FOOTER,
+    LOW_COVERAGE_WARNING,
+    NO_TARGETS_MESSAGE,
+    augment_error,
+    chart_series,
+    coverage_line,
+    coverage_of_top_n,
+    default_export_name,
+    done_message,
+    drain_queue,
+    error_message,
+    fmt_money,
+    fmt_upside,
+    fmt_weight,
+    is_low_coverage,
+    normalize_input,
+    progress_message,
+    row_marker,
+    status_fetching,
+    summary_line,
+    write_result_csv,
+)
+
+log = logging.getLogger(__name__)
+
+APP_NAME = "FundAnalyzer"
+
+# --- Palette ---------------------------------------------------------------
+
+ACCENT = "#3b8ed0"       # blended-value marker + selection
+GREEN = "#2fbf71"        # upside >= 0
+RED = "#e05252"          # upside < 0
+PANEL_BG = "#2b2b2b"     # table + figure background
+PANEL_FG = "#dce4ee"     # light foreground
+MUTED_FG = "#8a9099"     # dim caveat text
+ERROR_FG = "#e05252"
+HEADING_BG = "#333333"
+WARNING_FG = "#f0a83c"   # amber
+
+
+# --- Environment plumbing (§7, §9) ----------------------------------------
+
+
+def is_frozen() -> bool:
+    """True when running inside a PyInstaller bundle."""
+    return getattr(sys, "frozen", False)
+
+
+def resource_path(relative: str) -> Path:
+    """Resolve a bundled asset, honoring PyInstaller's ``_MEIPASS``."""
+    base = getattr(sys, "_MEIPASS", None)
+    root = Path(base) if base else Path(__file__).resolve().parent
+    return root / relative
+
+
+def app_data_dir() -> Path:
+    """Writable per-user data dir — ``%LOCALAPPDATA%/FundAnalyzer`` on Windows.
+
+    Never next to the exe: a frozen app under Program Files is read-only. Falls
+    back to a home-directory dotfolder on non-Windows dev machines.
+    """
+    base = os.getenv("LOCALAPPDATA")
+    if base:
+        return Path(base) / APP_NAME
+    return Path.home() / f".{APP_NAME.lower()}"
+
+
+def configure_logging() -> Path:
+    """Route logging to a rotating file (``--windowed`` has no stdout, §9)."""
+    log_dir = app_data_dir() / "logs"
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        handler: logging.Handler = RotatingFileHandler(
+            log_dir / "fundanalyzer.log",
+            maxBytes=1_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+    except OSError:
+        # Last-resort: a frozen app must still start even if the log dir is
+        # unwritable. Fall back to stderr (harmless when there's no console).
+        handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    )
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+    # Yahoo/yfinance chatter is handled at the engine layer; keep it quiet.
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+    return log_dir
+
+
+def enable_dpi_awareness() -> None:
+    """Crisp text on scaled (125%/150%) Windows displays (§7)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:  # noqa: BLE001 — never let this stop startup
+            pass
+
+
+# --- The application -------------------------------------------------------
+
+
+class FundAnalyzerApp(ctk.CTk):
+    """The main window. Implements the ``UISink`` protocol for the poll loop."""
+
+    def __init__(
+        self,
+        engine: Callable[..., dict[str, Any]] = analyze_fund,
+        top_n: int = 10,
+        polite_delay: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self._engine = engine
+        self._top_n = top_n
+        self._polite_delay = polite_delay
+
+        self._queue: "queue.Queue" = queue.Queue()
+        self._run_id = 0
+        self._result: dict[str, Any] | None = None
+
+        self.title("Fund Upside Analyzer")
+        self.geometry("1060x680")
+        self.minsize(920, 600)
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
+
+        try:
+            icon = resource_path("assets/icon.ico")
+            if icon.exists() and sys.platform == "win32":
+                self.iconbitmap(str(icon))
+        except Exception:  # noqa: BLE001 — icon is cosmetic
+            log.debug("icon load failed", exc_info=True)
+
+        # Three rows; the middle (table + chart) grows.
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)
+
+        self._build_top_bar()
+        self._build_main_split()
+        self._build_bottom_block()
+
+        # Single figure + canvas, created once and reused every run (§5).
+        self._build_figure()
+
+        self._entry.focus_set()
+        self.after(100, self._poll)
+
+    # -- widget construction ------------------------------------------------
+
+    def _build_top_bar(self) -> None:
+        bar = ctk.CTkFrame(self)
+        bar.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        bar.grid_columnconfigure(3, weight=1)  # status label expands
+
+        self._entry = ctk.CTkEntry(
+            bar, placeholder_text="Fund ticker, e.g. QQQ", width=200
+        )
+        self._entry.grid(row=0, column=0, padx=(10, 6), pady=10)
+        self._entry.bind("<Return>", lambda _e: self._on_analyze())
+
+        self._analyze_btn = ctk.CTkButton(
+            bar, text="Analyze", width=100, command=self._on_analyze
+        )
+        self._analyze_btn.grid(row=0, column=1, padx=6, pady=10)
+
+        self._progress = ctk.CTkProgressBar(bar, width=180, mode="determinate")
+        self._progress.grid(row=0, column=2, padx=6, pady=10)
+        self._progress.set(0)
+
+        self._status = ctk.CTkLabel(bar, text="Enter a fund ticker to begin.", anchor="w")
+        self._status.grid(row=0, column=3, sticky="ew", padx=10, pady=10)
+
+        self._export_btn = ctk.CTkButton(
+            bar,
+            text="Export CSV",
+            width=110,
+            command=self._on_export,
+            state="disabled",
+        )
+        self._export_btn.grid(row=0, column=4, padx=(6, 10), pady=10)
+
+    def _build_main_split(self) -> None:
+        main = ctk.CTkFrame(self, fg_color="transparent")
+        main.grid(row=1, column=0, sticky="nsew", padx=12, pady=6)
+        main.grid_rowconfigure(0, weight=1)
+        main.grid_columnconfigure(0, weight=45)  # table ~45%
+        main.grid_columnconfigure(1, weight=55)  # chart ~55%
+
+        self._build_table(main)
+        self._chart_frame = ctk.CTkFrame(main)
+        self._chart_frame.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        self._chart_frame.grid_rowconfigure(0, weight=1)
+        self._chart_frame.grid_columnconfigure(0, weight=1)
+
+    def _build_table(self, parent: ctk.CTkFrame) -> None:
+        frame = ctk.CTkFrame(parent)
+        frame.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        frame.grid_rowconfigure(0, weight=1)
+        frame.grid_columnconfigure(0, weight=1)
+
+        # ttk.Treeview restyled dark so it doesn't look pasted in from 2005.
+        style = ttk.Style()
+        style.theme_use("clam")
+        style.configure(
+            "Fund.Treeview",
+            background=PANEL_BG,
+            fieldbackground=PANEL_BG,
+            foreground=PANEL_FG,
+            rowheight=26,
+            borderwidth=0,
+        )
+        style.configure(
+            "Fund.Treeview.Heading",
+            background=HEADING_BG,
+            foreground=PANEL_FG,
+            relief="flat",
+            borderwidth=0,
+        )
+        style.map(
+            "Fund.Treeview.Heading",
+            background=[("active", HEADING_BG)],
+        )
+        style.map(
+            "Fund.Treeview",
+            background=[("selected", ACCENT)],
+            foreground=[("selected", "#ffffff")],
+        )
+
+        columns = ("symbol", "weight", "price", "target", "upside", "mark")
+        tree = ttk.Treeview(
+            frame, columns=columns, show="headings", style="Fund.Treeview"
+        )
+        headings = {
+            "symbol": ("Symbol", "w", 80),
+            "weight": ("Weight", "e", 80),
+            "price": ("Price", "e", 90),
+            "target": ("Target", "e", 90),
+            "upside": ("Upside", "e", 80),
+            "mark": ("", "center", 34),
+        }
+        for col, (label, anchor, width) in headings.items():
+            tree.heading(col, text=label, anchor=anchor)
+            tree.column(col, anchor=anchor, width=width, minwidth=width, stretch=True)
+        tree.tag_configure("notarget", foreground=MUTED_FG)
+
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns")
+        self._tree = tree
+
+    def _build_bottom_block(self) -> None:
+        block = ctk.CTkFrame(self)
+        block.grid(row=2, column=0, sticky="ew", padx=12, pady=(6, 12))
+        block.grid_columnconfigure(0, weight=1)
+
+        self._summary = ctk.CTkLabel(
+            block,
+            text="",
+            anchor="w",
+            font=ctk.CTkFont(size=20, weight="bold"),
+        )
+        self._summary.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 2))
+
+        self._coverage = ctk.CTkLabel(block, text="", anchor="w")
+        self._coverage.grid(row=1, column=0, sticky="ew", padx=12, pady=2)
+
+        self._warning = ctk.CTkLabel(
+            block, text="", anchor="w", text_color=WARNING_FG
+        )
+        self._warning.grid(row=2, column=0, sticky="ew", padx=12, pady=2)
+
+        self._caveat = ctk.CTkLabel(
+            block,
+            text=CAVEAT_FOOTER,
+            anchor="w",
+            justify="left",
+            wraplength=1000,
+            text_color=MUTED_FG,
+        )
+        self._caveat.grid(row=3, column=0, sticky="ew", padx=12, pady=(2, 10))
+
+    def _build_figure(self) -> None:
+        self._fig = Figure(figsize=(6.2, 4.2), dpi=100, facecolor=PANEL_BG)
+        self._ax = self._fig.add_subplot(111)
+        self._canvas = FigureCanvasTkAgg(self._fig, master=self._chart_frame)
+        self._canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        self._style_axes()
+        self._ax.text(
+            0.5,
+            0.5,
+            "Run an analysis to see per-holding upside.",
+            ha="center",
+            va="center",
+            color=MUTED_FG,
+            transform=self._ax.transAxes,
+        )
+        self._fig.tight_layout()
+        self._canvas.draw_idle()
+
+    # -- event handlers -----------------------------------------------------
+
+    def _on_analyze(self) -> None:
+        ticker, error = normalize_input(self._entry.get())
+        if error:
+            self._set_status(error, error=True)
+            return
+        if ticker is None:
+            return  # empty input — ignore the click
+        self._start_run(ticker)
+
+    def _start_run(self, ticker: str) -> None:
+        # New run-id supersedes any in-flight run: its late messages are
+        # dropped by the poller, so a slow prior run can't repaint over this.
+        self._run_id += 1
+        run_id = self._run_id
+        self._analyze_btn.configure(state="disabled")
+        self._progress.set(0)
+        self._set_status(f"Analyzing {ticker}…")
+        thread = threading.Thread(
+            target=self._worker, args=(ticker, run_id), daemon=True
+        )
+        thread.start()
+
+    def _worker(self, ticker: str, run_id: int) -> None:
+        """Runs on a daemon thread. Touches NO widgets — only the queue."""
+        def progress(i: int, n: int, symbol: str) -> None:
+            self._queue.put(progress_message(run_id, i, n, symbol))
+
+        try:
+            result = self._engine(
+                ticker,
+                top_n=self._top_n,
+                polite_delay=self._polite_delay,
+                progress=progress,
+            )
+            self._queue.put(done_message(run_id, result))
+        except Exception as exc:  # noqa: BLE001 — every failure must reach the UI
+            log.exception("analysis failed for %s", ticker)
+            self._queue.put(error_message(run_id, augment_error(str(exc))))
+
+    def _on_export(self) -> None:
+        if self._result is None:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            initialfile=default_export_name(self._result["fund"]),
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            write_result_csv(self._result, path)
+        except OSError as exc:
+            self._set_status(f"Export failed: {exc}", error=True)
+            return
+        self._set_status(f"Exported to {path}")
+
+    # -- poll loop + UISink implementation ----------------------------------
+
+    def _poll(self) -> None:
+        try:
+            drain_queue(self._queue.get_nowait, self, self._run_id)
+        finally:
+            # Re-arm unconditionally, or one stray exception kills the UI.
+            self.after(100, self._poll)
+
+    def on_progress(self, i: int, n: int, symbol: str) -> None:
+        self._progress.set(i / n if n else 0.0)
+        self._set_status(status_fetching(i, n, symbol))
+
+    def on_done(self, result: dict[str, Any]) -> None:
+        self._result = result
+        self._render(result)
+        self._progress.set(1.0)
+        self._set_status(f"Done — {result['fund']}.")
+        self._analyze_btn.configure(state="normal")
+        self._export_btn.configure(state="normal")
+
+    def on_error(self, message: str) -> None:
+        self._set_status(message, error=True)
+        self._progress.set(0)
+        self._analyze_btn.configure(state="normal")
+        if self._result is not None:
+            self._export_btn.configure(state="normal")
+
+    # -- rendering ----------------------------------------------------------
+
+    def _render(self, result: dict[str, Any]) -> None:
+        self._fill_table(result["rows"])
+        self._draw_chart(result)
+        self._fill_summary(result)
+
+    def _fill_table(self, rows: list[tuple[Any, ...]]) -> None:
+        self._tree.delete(*self._tree.get_children())
+        for symbol, weight, price, target, upside in rows:
+            tags = () if upside is not None else ("notarget",)
+            self._tree.insert(
+                "",
+                "end",
+                values=(
+                    symbol,
+                    fmt_weight(weight),
+                    fmt_money(price),
+                    fmt_money(target),
+                    fmt_upside(upside),
+                    row_marker(upside),
+                ),
+                tags=tags,
+            )
+
+    def _fill_summary(self, result: dict[str, Any]) -> None:
+        n = len(result["rows"])
+        b = coverage_of_top_n(result["coverage"], result["top_n_weight"])
+        self._summary.configure(text=summary_line(result["fund"], result["blended_upside"]))
+        self._coverage.configure(text=coverage_line(n, result["top_n_weight"], b))
+        self._warning.configure(text=LOW_COVERAGE_WARNING if is_low_coverage(b) else "")
+
+    def _draw_chart(self, result: dict[str, Any]) -> None:
+        ax = self._ax
+        ax.clear()
+        self._style_axes()
+
+        labels, upsides, weights = chart_series(result["rows"])
+        if not labels:
+            ax.text(
+                0.5,
+                0.5,
+                NO_TARGETS_MESSAGE,
+                ha="center",
+                va="center",
+                color=MUTED_FG,
+                transform=ax.transAxes,
+            )
+            self._fig.tight_layout()
+            self._canvas.draw_idle()
+            return
+
+        y = range(len(labels))
+        colors = [GREEN if u >= 0 else RED for u in upsides]
+        ax.barh(list(y), upsides, color=colors, height=0.6, zorder=3)
+        ax.set_yticks(list(y))
+        ax.set_yticklabels(labels)
+
+        span = max(abs(min(upsides)), abs(max(upsides)), 1.0)
+        offset = span * 0.03
+        for yi, u, w in zip(y, upsides, weights):
+            ha = "left" if u >= 0 else "right"
+            ax.text(
+                u + (offset if u >= 0 else -offset),
+                yi,
+                f"{w:.1f}%",
+                va="center",
+                ha=ha,
+                color=MUTED_FG,
+                fontsize=8,
+            )
+
+        ax.axvline(0, color=PANEL_FG, linewidth=0.6, zorder=2)
+        blended = result.get("blended_upside")
+        if blended is not None:
+            ax.axvline(
+                blended * 100.0,
+                color=ACCENT,
+                linestyle="--",
+                linewidth=1.4,
+                zorder=2,
+                label=f"blended {fmt_upside(blended)}",
+            )
+            ax.legend(loc="lower right", fontsize=8, facecolor=PANEL_BG, edgecolor=HEADING_BG, labelcolor=PANEL_FG)
+        ax.set_xlabel("Upside (%)", color=PANEL_FG)
+        ax.margins(x=0.18)
+        self._fig.tight_layout()
+        self._canvas.draw_idle()
+
+    def _style_axes(self) -> None:
+        ax = self._ax
+        ax.set_facecolor(PANEL_BG)
+        for spine in ax.spines.values():
+            spine.set_color(HEADING_BG)
+        ax.tick_params(colors=PANEL_FG, labelsize=8)
+        ax.xaxis.label.set_color(PANEL_FG)
+        ax.yaxis.label.set_color(PANEL_FG)
+
+    # -- status helper ------------------------------------------------------
+
+    def _set_status(self, text: str, *, error: bool = False) -> None:
+        self._status.configure(text=text, text_color=ERROR_FG if error else PANEL_FG)
+
+
+# --- entry point -----------------------------------------------------------
+
+
+def main() -> None:
+    """Configure the environment and run the app."""
+    enable_dpi_awareness()  # must precede window creation
+    log_dir = configure_logging()
+    log.info("%s starting (frozen=%s, logs=%s)", APP_NAME, is_frozen(), log_dir)
+    app = FundAnalyzerApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
