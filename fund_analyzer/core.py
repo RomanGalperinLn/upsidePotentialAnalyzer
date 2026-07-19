@@ -14,12 +14,14 @@ touching the aggregation math below.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Protocol, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Protocol, Sequence
 
 if TYPE_CHECKING:  # pragma: no cover - typing only, avoids a runtime cycle
-    from .providers.base import Provider
+    from .providers.base import HoldingsProvider, HoldingsResult, Provider
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +45,15 @@ MIN_ANALYSTS = 3
 #: If covered weight is below this share of top-N weight, the blended figure
 #: gets a prominent unreliability warning.
 LOW_COVERAGE_THRESHOLD = 0.60
+
+#: Depth defaults for full holdings files: analyze in weight order until this
+#: cumulative fraction of the fund is reached, never more than the cap.
+DEFAULT_COVERAGE_TARGET = 0.90
+DEPTH_CAP = 50
+
+#: Quote-fetch politeness: the worker pool stays small on purpose (Yahoo
+#: tolerance, not throughput). Configurations above this log a warning.
+MAX_POLITE_WORKERS = 6
 
 #: Weights given as percents (e.g. 8.3) rather than fractions (0.083) are
 #: detected by their maximum exceeding this. No real single holding is >150%
@@ -78,15 +89,20 @@ class HoldingsUnavailableError(FundAnalyzerError, ValueError):
 
 @dataclass
 class Holding:
-    """One position in a fund's top-holdings list.
+    """One position in a fund's holdings list.
 
     ``weight`` is ALWAYS a fraction of the whole fund (0.083 == 8.3%),
-    normalized at the provider boundary.
+    normalized at the provider boundary. Issuer full-holdings files also
+    supply ``sector`` and ``asset_class`` (used to classify cash/futures/FX
+    rows without burning a quote lookup); Yahoo top-10 leaves them None.
+    Negative weights (payables/shorts) are carried through, never dropped.
     """
 
     symbol: str
     weight: float
     name: str | None = None
+    sector: str | None = None
+    asset_class: str | None = None
 
 
 @dataclass
@@ -112,6 +128,12 @@ class UpsideQuote:
     currency: str | None = None
     resolved_symbol: str | None = None
     error: str | None = None
+    # v2 additive fields (all optional; absent in old cache entries)
+    sector: str | None = None  # Yahoo sector (issuer-file sector wins if set)
+    trailing_pe: float | None = None
+    forward_pe: float | None = None
+    expected_move: float | None = None  # options-implied ±fraction (Mode C)
+    expected_move_expiry: str | None = None  # expiry date the move refers to
 
 
 @dataclass
@@ -144,6 +166,19 @@ class FundReport:
     target_stats_used: list[str]  # e.g. ["median"] or ["median", "mean"]
     warnings: list[str]
     holdings_as_of: str | None = None  # provider-supplied as-of date, if any
+    # v2: holdings provenance & depth (additive; defaults preserve v1 shape)
+    holdings_source: str = "Yahoo top-10"
+    holdings_full: bool = False
+    total_holdings_count: int = 0  # rows in the source file (0 = unknown/v1)
+    total_weight: float | None = None  # Σ all source-row weights (fund fraction)
+    depth_desc: str = ""  # human description of the analyzed slice
+
+    @property
+    def unanalyzed_tail(self) -> float | None:
+        """Fund weight beyond the analyzed set (None when depth unknown)."""
+        if self.total_weight is None:
+            return None
+        return self.total_weight - self.top_n_weight
 
     @property
     def coverage_of_top_n(self) -> float | None:
@@ -363,6 +398,202 @@ def blend_rows(rows: Sequence[HoldingRow]) -> BlendResult:
     )
 
 
+# --- Depth selection (full holdings files) ---------------------------------
+
+
+def select_analyzed(
+    holdings: Sequence[Holding], depth: dict[str, Any] | None
+) -> tuple[list[Holding], str]:
+    """Choose the analyzed slice of a full holdings list, weight-descending.
+
+    ``depth`` is ``{"top_k": K}`` or ``{"coverage_target": C}`` (cumulative
+    fund fraction, capped at :data:`DEPTH_CAP` names). Weights are NOT
+    renormalized — they stay fractions of the whole fund, so everything
+    beyond the slice is reportable as an explicit unanalyzed tail. Negative
+    rows sort to the end and are naturally never selected.
+    """
+    ordered = sorted(holdings, key=lambda h: h.weight, reverse=True)
+    depth = depth or {"coverage_target": DEFAULT_COVERAGE_TARGET}
+    if "top_k" in depth:
+        k = max(1, int(depth["top_k"]))
+        analyzed = ordered[:k]
+        desc = f"top {len(analyzed)} names by weight"
+    else:
+        target = float(depth.get("coverage_target", DEFAULT_COVERAGE_TARGET))
+        analyzed = []
+        cumulative = 0.0
+        for holding in ordered:
+            if len(analyzed) >= DEPTH_CAP or cumulative >= target:
+                break
+            analyzed.append(holding)
+            if holding.weight > 0:
+                cumulative += holding.weight
+        desc = (
+            f"top {len(analyzed)} names = {cumulative * 100.0:.1f}% of fund "
+            f"(target {target * 100.0:.0f}%, cap {DEPTH_CAP})"
+        )
+    return analyzed, desc
+
+
+def _is_equity_holding(holding: Holding) -> bool:
+    """True when the row deserves a quote lookup (per its asset class)."""
+    from .providers.issuer_holdings import is_equity_asset_class
+
+    return is_equity_asset_class(holding.asset_class)
+
+
+# --- Quote fetching (sequential or small-pool concurrent) -------------------
+
+
+def _fetch_one(provider: "Provider", holding: Holding) -> UpsideQuote:
+    """Fetch one quote; a failure becomes an error-quote, never an exception."""
+    try:
+        return provider.get_quote(holding.symbol)
+    except Exception as exc:  # one bad holding must never abort the run
+        log.debug("quote fetch failed for %s", holding.symbol, exc_info=True)
+        return UpsideQuote(symbol=holding.symbol, error=str(exc))
+
+
+def fetch_quotes(
+    analyzed: Sequence[Holding],
+    provider: "Provider",
+    max_workers: int = 1,
+    delay: float = 0.0,
+    sleep: Callable[[float], None] = time.sleep,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> list[UpsideQuote]:
+    """Fetch quotes for the analyzed rows, preserving input order.
+
+    Non-equity rows (per issuer asset class) get a synthetic non-equity quote
+    with no network fetch. With ``max_workers == 1`` fetches run sequentially
+    with ``delay`` seconds between them (v1 behavior); above 1 a small
+    ``ThreadPoolExecutor`` runs them concurrently — kept small deliberately as
+    Yahoo politeness, not a throughput knob.
+
+    PROGRESS CONTRACT (changed from v1): ``progress(i, n, symbol)`` fires on
+    COMPLETION of each row, with ``i`` a lock-guarded monotonically increasing
+    count (each value 1..n exactly once) and ``symbol`` the row that just
+    finished. Under concurrency it is invoked from worker threads — callbacks
+    must be thread-safe (the GUI's is: it only does ``queue.put``).
+    """
+    n = len(analyzed)
+    results: list[UpsideQuote | None] = [None] * n
+
+    def note(count: int, symbol: str) -> None:
+        if progress is not None:
+            try:
+                progress(count, n, symbol)
+            except Exception:
+                log.debug("progress callback raised", exc_info=True)
+
+    def synthetic(holding: Holding) -> UpsideQuote:
+        return UpsideQuote(
+            symbol=holding.symbol,
+            quote_type=(holding.asset_class or "NON-EQUITY").upper(),
+        )
+
+    if max_workers <= 1:
+        fetched_any = False
+        for i, holding in enumerate(analyzed):
+            if fetched_any and delay > 0:
+                sleep(delay)
+            if _is_equity_holding(holding):
+                results[i] = _fetch_one(provider, holding)
+                fetched_any = True
+            else:
+                results[i] = synthetic(holding)
+            note(i + 1, holding.symbol)
+        return [q for q in results if q is not None]
+
+    if max_workers > MAX_POLITE_WORKERS:
+        log.warning(
+            "max_workers=%d exceeds the politeness ceiling of %d — expect Yahoo blocks",
+            max_workers,
+            MAX_POLITE_WORKERS,
+        )
+
+    lock = threading.Lock()
+    completed = 0
+
+    def tick(symbol: str) -> None:
+        nonlocal completed
+        with lock:
+            completed += 1
+            count = completed
+        note(count, symbol)
+
+    equity_indices = [i for i, h in enumerate(analyzed) if _is_equity_holding(h)]
+    for i, holding in enumerate(analyzed):
+        if i not in set(equity_indices):
+            results[i] = synthetic(holding)
+            tick(holding.symbol)
+
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futures = {
+            pool.submit(_fetch_one, provider, analyzed[i]): i for i in equity_indices
+        }
+        for future in as_completed(futures):
+            index = futures[future]
+            results[index] = future.result()  # _fetch_one never raises
+            tick(analyzed[index].symbol)
+
+    return [q for q in results if q is not None]  # original order by index
+
+
+# --- Holdings resolution (source chain) -------------------------------------
+
+
+def resolve_holdings(
+    ticker: str,
+    provider: "Provider",
+    holdings_chain: Sequence["HoldingsProvider"] | None,
+    warnings: list[str],
+) -> "HoldingsResult":
+    """Walk the holdings chain; first source that serves wins.
+
+    Sources earlier in the chain that *cover* the ticker but fail add a
+    visible fallback warning. The final source's failure propagates (it
+    carries the human-readable §3.5 message). With no chain, the v1 path
+    (``provider.get_holdings``) is used as-is.
+    """
+    from .providers.base import HoldingsResult
+
+    if holdings_chain:
+        last = len(holdings_chain) - 1
+        for position, source in enumerate(holdings_chain):
+            covers = getattr(source, "covers", None)
+            try:
+                result = source.fetch(ticker)
+            except FundAnalyzerError:
+                if position == last:
+                    raise
+                result = None
+            if result is not None:
+                return result
+            if position < last and callable(covers) and covers(ticker):
+                warnings.append(
+                    f"{source.name} holdings unavailable for '{ticker}' — "
+                    "fell back to the next source."
+                )
+        raise HoldingsUnavailableError(
+            f"No holdings data for '{ticker}' from any configured source."
+        )
+
+    holdings = provider.get_holdings(ticker)
+    if not holdings:
+        raise HoldingsUnavailableError(
+            f"No holdings data for '{ticker}'. The ticker may not exist, or the "
+            "provider may not supply holdings for it (common for non-US funds "
+            "and some mutual funds)."
+        )
+    return HoldingsResult(
+        holdings=holdings,
+        source="Yahoo top-10",
+        full=False,
+        as_of=provider.get_holdings_as_of(ticker),
+    )
+
+
 # --- Orchestration ---------------------------------------------------------
 
 
@@ -395,17 +626,20 @@ def analyze(
     model: UpsideModel | None = None,
     sleep: Callable[[float], None] = time.sleep,
     progress: Callable[[int, int, str], None] | None = None,
+    holdings_chain: Sequence["HoldingsProvider"] | None = None,
+    depth: dict[str, Any] | None = None,
+    max_workers: int = 1,
 ) -> FundReport:
     """Run the full pipeline for one fund and return a :class:`FundReport`.
 
-    ``provider`` supplies all data (injectable: tests use a fake with zero
-    network). ``delay`` seconds are slept between per-holding quote fetches
-    to reduce rate-limit risk; ``sleep`` is injectable for tests. One bad
-    holding never aborts the run — its row is flagged and the loop continues.
-
-    ``progress``, if given, is called ``(i, n, symbol)`` before each holding
-    fetch (1-indexed) — used by the GUI to drive a determinate progress bar.
-    A raising progress callback never aborts the run.
+    ``provider`` supplies quote data (injectable: tests use a fake with zero
+    network). ``holdings_chain`` optionally supplies holdings sources tried
+    in order (issuer full files first, Yahoo top-10 last); without it the v1
+    ``provider.get_holdings`` path is used. Full holdings are cut to
+    ``depth`` (default: 90% cumulative weight, ≤ 50 names); top-10 sources
+    keep the v1 ``top`` semantics. ``max_workers > 1`` fetches quotes
+    concurrently (see :func:`fetch_quotes` for the progress contract). One
+    bad holding never aborts the run.
     """
     if top < 1:
         raise FundAnalyzerError("--top must be at least 1.")
@@ -418,36 +652,30 @@ def analyze(
         warnings.append(type_warning)
         log.warning("%s", type_warning)
 
-    holdings = provider.get_holdings(ticker)
-    if not holdings:
-        # Providers should raise themselves; this is a §3.5 backstop.
-        raise HoldingsUnavailableError(
-            f"No holdings data for '{ticker}'. The ticker may not exist, or the "
-            "provider may not supply holdings for it (common for non-US funds "
-            "and some mutual funds)."
-        )
-    if len(holdings) < top:
-        warnings.append(
-            f"Only {len(holdings)} holdings available (requested top {top})."
-        )
-    holdings = holdings[:top]
+    holdings_result = resolve_holdings(ticker, provider, holdings_chain, warnings)
+    if holdings_result.full:
+        analyzed, depth_desc = select_analyzed(holdings_result.holdings, depth)
+    else:
+        available = holdings_result.holdings
+        if len(available) < top:
+            warnings.append(
+                f"Only {len(available)} holdings available (requested top {top})."
+            )
+        analyzed = list(available[:top])
+        depth_desc = f"top {len(analyzed)} (as reported by {holdings_result.source})"
 
-    rows: list[HoldingRow] = []
-    n = len(holdings)
-    for i, holding in enumerate(holdings):
-        if progress is not None:
-            try:
-                progress(i + 1, n, holding.symbol)
-            except Exception:  # a broken progress callback must not abort
-                log.debug("progress callback raised", exc_info=True)
-        if i > 0 and delay > 0:
-            sleep(delay)
-        try:
-            quote = provider.get_quote(holding.symbol)
-        except Exception as exc:  # one bad holding must never abort the run
-            log.debug("quote fetch failed for %s", holding.symbol, exc_info=True)
-            quote = UpsideQuote(symbol=holding.symbol, error=str(exc))
-        rows.append(HoldingRow(holding=holding, quote=model.evaluate(quote)))
+    quotes = fetch_quotes(
+        analyzed,
+        provider,
+        max_workers=max_workers,
+        delay=delay,
+        sleep=sleep,
+        progress=progress,
+    )
+    rows = [
+        HoldingRow(holding=holding, quote=model.evaluate(quote))
+        for holding, quote in zip(analyzed, quotes)
+    ]
 
     blend = blend_rows(rows)
     stats_used = sorted(
@@ -467,7 +695,12 @@ def analyze(
         range_weight=blend.range_weight,
         target_stats_used=stats_used,
         warnings=warnings,
-        holdings_as_of=provider.get_holdings_as_of(ticker),
+        holdings_as_of=holdings_result.as_of,
+        holdings_source=holdings_result.source,
+        holdings_full=holdings_result.full,
+        total_holdings_count=len(holdings_result.holdings),
+        total_weight=holdings_result.total_weight,
+        depth_desc=depth_desc,
     )
     if report.low_coverage:
         cov = report.coverage_of_top_n

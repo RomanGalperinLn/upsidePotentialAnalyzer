@@ -34,6 +34,7 @@ from ..core import (
     UpsideQuote,
     normalize_weights,
 )
+from .base import HoldingsResult
 
 log = logging.getLogger(__name__)
 
@@ -390,6 +391,10 @@ class YahooProvider:
         if not isinstance(currency, str) or not currency:
             currency = None
 
+        sector = info.get("sector")
+        if not isinstance(sector, str) or not sector:
+            sector = None
+
         return UpsideQuote(
             symbol=symbol,
             price=price,
@@ -401,4 +406,37 @@ class YahooProvider:
             target_high=high,
             currency=currency,
             resolved_symbol=symbol,
+            sector=sector,
+            trailing_pe=_positive_number(info.get("trailingPE")),
+            forward_pe=_positive_number(info.get("forwardPE")),
+        )
+
+
+class YahooTopHoldingsProvider:
+    """`HoldingsProvider` adapter over :class:`YahooProvider` top-10 data.
+
+    The terminal source in the holdings chain: unlike issuer sources it
+    RAISES (with the human-readable §3.5 message) instead of returning None,
+    because there is nothing left to fall back to.
+    """
+
+    name = "yahoo-top10"
+
+    def __init__(self, provider: YahooProvider) -> None:
+        self._provider = provider
+
+    def covers(self, ticker: str) -> bool:
+        """Yahoo nominally covers everything — never triggers a fallback note."""
+        return True
+
+    def fetch(self, ticker: str) -> HoldingsResult | None:
+        """Return top-10 holdings; raises HoldingsUnavailableError on failure."""
+        holdings = self._provider.get_holdings(ticker)
+        if not holdings:
+            raise HoldingsUnavailableError(_unavailable_message(ticker))
+        return HoldingsResult(
+            holdings=holdings,
+            source="Yahoo top-10",
+            full=False,
+            as_of=self._provider.get_holdings_as_of(ticker),
         )

@@ -160,6 +160,20 @@ def render_report(report: FundReport) -> str:
         )
     lines.append("")
 
+    lines.append("Holdings source:")
+    source_bits = [report.holdings_source]
+    if report.holdings_full and report.total_holdings_count:
+        source_bits.append(f"{report.total_holdings_count} positions in file")
+    if report.holdings_as_of:
+        source_bits.append(f"as of {report.holdings_as_of}")
+    lines.append("  " + " · ".join(source_bits))
+    if report.depth_desc:
+        depth_line = f"  Analyzed: {report.depth_desc}"
+        if report.holdings_full and report.unanalyzed_tail is not None:
+            depth_line += f" · unanalyzed tail: {_fmt_pct(report.unanalyzed_tail)} of fund"
+        lines.append(depth_line)
+    lines.append("")
+
     lines.append("Coverage:")
     lines.append(
         f"  Top {len(report.rows)} holdings represent "

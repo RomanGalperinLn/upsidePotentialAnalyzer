@@ -8,9 +8,47 @@ or ``report.py`` changes.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
 from ..core import Holding, UpsideQuote
+
+
+@dataclass
+class HoldingsResult:
+    """Complete output of one holdings source, before any depth cut.
+
+    ``holdings`` is every parsed row (full file for issuer sources, top-10
+    for Yahoo) with weights as fractions of the fund. ``total_weight`` sums
+    all row weights (including rows beyond the analyzed depth and negative
+    rows), so the unanalyzed tail can be reported honestly.
+    """
+
+    holdings: list[Holding]
+    source: str  # human-readable, e.g. "issuer file (ssga)" / "Yahoo top-10"
+    full: bool  # True when this is a complete holdings file
+    as_of: str | None  # parsed as-of date, if the source discloses one
+
+    @property
+    def total_weight(self) -> float:
+        """Sum of every row weight (fraction of fund; negatives included)."""
+        return sum(h.weight for h in self.holdings)
+
+
+@runtime_checkable
+class HoldingsProvider(Protocol):
+    """One source in the holdings chain (issuer files, Yahoo top-10, …).
+
+    ``fetch`` returns None when this source cannot serve the ticker (not in
+    its registry, download failed, parse failed) — the chain then falls
+    through to the next source and the report notes the fallback.
+    """
+
+    name: str
+
+    def fetch(self, ticker: str) -> HoldingsResult | None:
+        """Return the fund's holdings, or None to pass to the next source."""
+        ...  # pragma: no cover
 
 
 @runtime_checkable

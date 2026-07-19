@@ -1,0 +1,12 @@
+Fund Ticker,Security Identifier,Holding Ticker,Shares/Par Value,MarketValue,Weight,Name,Class of Shares,Sector,Date
+QQQ,67066G104,NVDA   ,"296,285,166","60,083,000,000",7.58,NVIDIA Corp,Common Stock,Information Technology,07/17/2026
+QQQ,037833100,AAPL   ,"163,200,000","54,455,000,000",6.66,Apple Inc,Common Stock,Information Technology,07/17/2026
+QQQ,595112103,MU     ,"52,600,000","44,655,000,000",5.63,Micron Technology Inc,Common Stock,Information Technology,07/17/2026
+QQQ,594918104,MSFT   ,"87,300,000","34,405,000,000",4.34,Microsoft Corp,Common Stock,Information Technology,07/17/2026
+QQQ,007903107,AMD    ,"65,500,000","32,470,000,000",4.10,Advanced Micro Devices Inc,Common Stock,Information Technology,07/17/2026
+QQQ,023135106,AMZN   ,"128,900,000","31,860,000,000",4.01,Amazon.com Inc,Common Stock,Consumer Discretionary,07/17/2026
+QQQ,88160R101,TSLA   ,"68,500,000","26,090,000,000",3.29,Tesla Inc,Common Stock,Consumer Discretionary,07/17/2026
+QQQ,02079K305,GOOGL  ,"74,500,000","25,835,000,000",3.26,Alphabet Inc Class A,Common Stock,Communication Services,07/17/2026
+QQQ,458140100,INTC   ,"253,000,000","24,045,000,000",3.03,Intel Corp,Common Stock,Information Technology,07/17/2026
+QQQ,02079K107,GOOG   ,"69,200,000","23,935,000,000",3.02,Alphabet Inc Class C,Common Stock,Communication Services,07/17/2026
+QQQ,CASHUSD00,,0,"1,050,000,000",0.13,Invesco Government & Agency Money Market,Money Market,Cash,07/17/2026
