@@ -26,13 +26,25 @@ exceptions propagate for the caller's broad handler.
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any, Callable, Sequence
 
+from . import history, paths
 from .cache import Cache
-from .core import FundAnalyzerError, FundReport, analyze, normalize_ticker
+from .core import (
+    FundAnalyzerError,
+    FundReport,
+    analyze,
+    attribute_change,
+    delta_driver_text,
+    normalize_ticker,
+)
 from .providers.base import HoldingsProvider
 from .providers.issuer_holdings import IssuerHoldingsProvider
 from .providers.yahoo import YahooProvider, YahooTopHoldingsProvider
+
+log = logging.getLogger(__name__)
 
 #: Default quote-fetch pool (Yahoo politeness; see core.MAX_POLITE_WORKERS).
 DEFAULT_MAX_WORKERS = 4
@@ -56,6 +68,8 @@ def analyze_fund(
     depth: dict[str, Any] | None = None,
     max_workers: int = DEFAULT_MAX_WORKERS,
     holdings_chain: Sequence[HoldingsProvider] | None = None,
+    history_db: str | Path | None = None,
+    record_history: bool = True,
 ) -> dict[str, Any]:
     """Analyze one fund and return the flat presentation-layer dict.
 
@@ -92,7 +106,84 @@ def analyze_fund(
         # the documented ValueError so callers have one thing to catch.
         raise ValueError(str(exc)) from exc
 
-    return report_to_result(report)
+    result = report_to_result(report)
+    if record_history:
+        db = history_db if history_db is not None else paths.history_db_path()
+        result["delta"] = snapshot_and_delta(result, db)
+    else:
+        result["delta"] = None
+    return result
+
+
+def list_history_funds(db: str | Path | None = None) -> list[str]:
+    """Funds with stored snapshots (GUI History tab; engine-only import rule)."""
+    return history.list_funds(db if db is not None else paths.history_db_path())
+
+
+def history_runs(fund: str, db: str | Path | None = None) -> list[dict[str, Any]]:
+    """All snapshots for one fund as plain dicts, oldest first."""
+    runs = history.runs_for_fund(
+        db if db is not None else paths.history_db_path(), fund
+    )
+    return [
+        {
+            "id": r.id,
+            "ts_utc": r.ts_utc,
+            "blended_upside": r.blended_upside,
+            "coverage": r.coverage,
+            "top_n_weight": r.top_n_weight,
+            "depth_desc": r.depth_desc,
+            "holdings_as_of": r.holdings_as_of,
+            "hhi": r.hhi,
+            "effective_n": r.effective_n,
+        }
+        for r in runs
+    ]
+
+
+def snapshot_and_delta(
+    result: dict[str, Any], db: str | Path
+) -> dict[str, Any] | None:
+    """Compare against the prior snapshot, then record this run (§3.3/§3.4).
+
+    Runs inside whichever thread performed the analysis (the GUI worker or
+    the CLI main thread) — :mod:`fund_analyzer.history` opens per-thread
+    connections. Never raises; history problems reduce to a logged warning.
+    Returns the delta dict (or None when there is no comparable prior run).
+    """
+    delta: dict[str, Any] | None = None
+    try:
+        prev = history.latest_run(db, result["fund"])
+        if prev is not None:
+            prev_holdings = history.run_holdings(db, prev.id)
+            attribution = attribute_change(
+                [(h["symbol"], h["weight"], h["price"], h["target"]) for h in prev_holdings],
+                [
+                    (r["symbol"], r["weight"], r["price"], r["target"])
+                    for r in result.get("rows_ext", [])
+                ],
+            )
+            delta = {
+                "prev_ts": prev.ts_utc,
+                "prev_blended": prev.blended_upside,
+                "curr_blended": result.get("blended_upside"),
+            }
+            if attribution is not None:
+                delta.update(
+                    {
+                        "total": attribution.total,
+                        "target_effect": attribution.target_effect,
+                        "price_effect": attribution.price_effect,
+                        "residual": attribution.residual,
+                        "n_common": attribution.n_common,
+                        "driver": delta_driver_text(attribution),
+                    }
+                )
+    except Exception:
+        log.warning("delta computation failed", exc_info=True)
+        delta = None
+    history.record_run(db, result)  # never raises
+    return delta
 
 
 def report_to_result(report: FundReport) -> dict[str, Any]:

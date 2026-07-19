@@ -148,6 +148,16 @@ def main(argv: list[str] | None = None) -> int:
             max_workers=args.workers,
         )
         print(report.render_report(result))
+        try:  # §3.3 auto-snapshot; §3.4 delta line. Never breaks the run.
+            from . import paths
+            from .engine import report_to_result, snapshot_and_delta
+
+            delta = snapshot_and_delta(report_to_result(result), paths.history_db_path())
+            line = report.render_delta_line(delta)
+            if line:
+                print(f"\n{line}")
+        except Exception:
+            log.debug("history snapshot failed", exc_info=True)
         if args.json:
             report.write_json(result, args.json)
             print(f"\nJSON written to {args.json}")

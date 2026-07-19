@@ -651,6 +651,93 @@ def resolve_holdings(
     )
 
 
+# --- Run-over-run delta attribution (§3.4) ----------------------------------
+
+
+@dataclass
+class DeltaAttribution:
+    """Decomposition of the blend change between two runs of the same fund.
+
+    Computed over holdings present in BOTH runs with full price/target data
+    (the "common set"), weight-blended with current-run weights and rescaled
+    like the blend. ``total == target_effect + price_effect + residual``
+    exactly (per-symbol algebra guarantees it); the two runs' *published*
+    blends may differ slightly from ``total`` because their covered sets can
+    differ — this is the documented approximation.
+    """
+
+    total: float
+    target_effect: float  # Δtarget at old price: (t₁ − t₀) / p₀
+    price_effect: float  # Δprice at old target: t₀/p₁ − t₀/p₀
+    residual: float
+    common_weight: float
+    n_common: int
+
+
+def attribute_change(
+    prev_rows: Sequence[tuple[str, float | None, float | None, float | None]],
+    curr_rows: Sequence[tuple[str, float | None, float | None, float | None]],
+) -> DeltaAttribution | None:
+    """Attribute the blended-upside change to target moves vs price moves.
+
+    Rows are ``(symbol, weight, price, target)``. Returns None when no
+    holding appears in both runs with complete positive data.
+    """
+    prev_map = {
+        s: (p, t)
+        for s, _w, p, t in prev_rows
+        if p is not None and t is not None and p > 0 and t > 0
+    }
+    common: list[tuple[float, float, float, float, float]] = []  # w, p0, t0, p1, t1
+    for symbol, weight, p1, t1 in curr_rows:
+        if weight is None or weight <= 0 or p1 is None or t1 is None or p1 <= 0 or t1 <= 0:
+            continue
+        if symbol in prev_map:
+            p0, t0 = prev_map[symbol]
+            common.append((weight, p0, t0, p1, t1))
+    if not common:
+        return None
+
+    weight_sum = sum(w for w, *_ in common)
+    if weight_sum <= 0:
+        return None
+
+    def blend(values: Sequence[float]) -> float:
+        return sum(w * v for (w, *_), v in zip(common, values)) / weight_sum
+
+    deltas = [t1 / p1 - t0 / p0 for _w, p0, t0, p1, t1 in common]
+    target_effects = [(t1 - t0) / p0 for _w, p0, t0, p1, t1 in common]
+    price_effects = [t0 / p1 - t0 / p0 for _w, p0, t0, p1, t1 in common]
+    residuals = [
+        d - te - pe for d, te, pe in zip(deltas, target_effects, price_effects)
+    ]
+    return DeltaAttribution(
+        total=blend(deltas),
+        target_effect=blend(target_effects),
+        price_effect=blend(price_effects),
+        residual=blend(residuals),
+        common_weight=weight_sum,
+        n_common=len(common),
+    )
+
+
+def delta_driver_text(attribution: DeltaAttribution) -> str:
+    """One-phrase cause: which effect dominated the change.
+
+    Signs: prices RISING pushes upside DOWN (price_effect < 0); analysts
+    RAISING targets pushes upside UP (target_effect > 0). When neither
+    effect clearly dominates (within 25% of each other) it is "a mix".
+    """
+    te, pe = attribution.target_effect, attribution.price_effect
+    if abs(te) < 1e-12 and abs(pe) < 1e-12:
+        return "little change in prices or targets"
+    if abs(te) >= 1e-12 and abs(pe) >= 1e-12 and abs(abs(te) - abs(pe)) <= 0.25 * max(abs(te), abs(pe)):
+        return "a mix of price moves and target changes"
+    if abs(pe) > abs(te):
+        return "rising prices" if pe < 0 else "falling prices"
+    return "analysts raising targets" if te > 0 else "analysts cutting targets"
+
+
 # --- Orchestration ---------------------------------------------------------
 
 

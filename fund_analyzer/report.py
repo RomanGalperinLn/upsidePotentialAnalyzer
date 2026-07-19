@@ -225,6 +225,22 @@ def render_report(report: FundReport) -> str:
     return "\n".join(lines)
 
 
+def render_delta_line(delta: dict[str, Any] | None) -> str:
+    """Run-over-run delta line for the CLI (mirrors the GUI's wording)."""
+    if not delta:
+        return ""
+    prev_ts = str(delta.get("prev_ts") or "")[:10] or "earlier"
+    prev = delta.get("prev_blended")
+    curr = delta.get("curr_blended")
+    text = (
+        f"vs last run ({prev_ts}): {_fmt_upside(prev)} → {_fmt_upside(curr)}"
+    )
+    driver = delta.get("driver")
+    if driver:
+        text += f" — driven mainly by {driver}"
+    return text
+
+
 # --- Export ----------------------------------------------------------------
 
 
