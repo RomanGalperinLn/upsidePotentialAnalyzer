@@ -8,6 +8,9 @@ yfinance==1.2.0
 customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
 matplotlib>=3.8        # embedded chart via the TkAgg backend
 
+# --- v2: issuer full-holdings files ------------------------------------------
+openpyxl>=3.1          # SSGA/SPDR publish holdings as XLSX (also in the spec)
+
 # --- Test-only (offline suite: `python -m pytest`) --------------------------
 pytest>=8.0
 

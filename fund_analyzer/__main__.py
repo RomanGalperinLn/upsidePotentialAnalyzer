@@ -54,9 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--workers",
         type=int,
-        default=1,
+        default=None,
         metavar="N",
-        help="concurrent quote fetches (default 1 = sequential; keep ≤4 for Yahoo politeness)",
+        help=(
+            "concurrent quote fetches (default from config.json, 4; keep ≤4 "
+            "for Yahoo politeness; 1 = sequential with --delay pauses)"
+        ),
     )
     parser.add_argument(
         "--no-issuer",
@@ -182,6 +185,9 @@ def main(argv: list[str] | None = None) -> int:
         if not args.no_issuer:
             chain.append(IssuerHoldingsProvider(cache=store))
         chain.append(YahooTopHoldingsProvider(provider))
+        from .engine import get_config
+
+        config = get_config()  # applies §8 thresholds; CLI flags override values
         mode_key = {"analyst": "analyst", "valuation": "valuation", "implied": "implied_move"}[args.mode]
         result = core.analyze(
             ticker,
@@ -189,8 +195,8 @@ def main(argv: list[str] | None = None) -> int:
             top=args.top,
             delay=args.delay,
             holdings_chain=chain,
-            depth=_parse_depth(args.depth),
-            max_workers=args.workers,
+            depth=_parse_depth(args.depth) or (config.depth if not args.no_issuer else None),
+            max_workers=args.workers if args.workers is not None else config.max_workers,
             fetch_implied=(mode_key == "implied_move"),
         )
         print(report.render_report(result, mode=mode_key))

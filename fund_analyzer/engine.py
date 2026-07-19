@@ -32,6 +32,7 @@ from typing import Any, Callable, Sequence
 
 from . import history, paths
 from .cache import Cache
+from .config import Config, load_config
 from .core import (
     FundAnalyzerError,
     FundReport,
@@ -53,15 +54,41 @@ log = logging.getLogger(__name__)
 #: Default quote-fetch pool (Yahoo politeness; see core.MAX_POLITE_WORKERS).
 DEFAULT_MAX_WORKERS = 4
 
+_config: Config | None = None
+
+
+def get_config() -> Config:
+    """Load config.json once per process; §8 thresholds applied on first load."""
+    global _config
+    if _config is None:
+        _config = load_config()
+        from .core import apply_config_thresholds
+
+        apply_config_thresholds(
+            _config.low_coverage_threshold, _config.dispersion_flag_threshold
+        )
+    return _config
+
 
 def build_holdings_chain(
-    provider: YahooProvider, cache: Cache | None = None
+    provider: YahooProvider,
+    cache: Cache | None = None,
+    provider_names: Sequence[str] | None = None,
 ) -> list[HoldingsProvider]:
-    """Default holdings chain: issuer full files first, Yahoo top-10 last."""
-    return [
-        IssuerHoldingsProvider(cache=cache if cache is not None else Cache()),
-        YahooTopHoldingsProvider(provider),
-    ]
+    """Holdings chain per config: issuer full files first, Yahoo top-10 last."""
+    names = list(provider_names) if provider_names else ["issuer", "yahoo"]
+    chain: list[HoldingsProvider] = []
+    store = cache if cache is not None else Cache()
+    for name in names:
+        if name == "issuer":
+            chain.append(IssuerHoldingsProvider(cache=store))
+        elif name == "yahoo":
+            chain.append(YahooTopHoldingsProvider(provider))
+        else:
+            log.warning("unknown holdings provider %r in config — skipped", name)
+    if not any(isinstance(p, YahooTopHoldingsProvider) for p in chain):
+        chain.append(YahooTopHoldingsProvider(provider))  # always a terminal source
+    return chain
 
 
 def analyze_fund(
@@ -70,7 +97,7 @@ def analyze_fund(
     polite_delay: float = 0.0,
     progress: Callable[[int, int, str], None] | None = None,
     depth: dict[str, Any] | None = None,
-    max_workers: int = DEFAULT_MAX_WORKERS,
+    max_workers: int | None = None,
     holdings_chain: Sequence[HoldingsProvider] | None = None,
     history_db: str | Path | None = None,
     record_history: bool = True,
@@ -87,13 +114,14 @@ def analyze_fund(
     as :class:`ValueError` with a user-safe message.
     """
     try:
+        config = get_config()
         ticker = normalize_ticker(fund_ticker)
         cache = Cache()
         provider = YahooProvider(cache=cache)
         chain = (
             list(holdings_chain)
             if holdings_chain is not None
-            else build_holdings_chain(provider, cache)
+            else build_holdings_chain(provider, cache, config.holdings_providers)
         )
         report = analyze(
             ticker,
@@ -102,8 +130,8 @@ def analyze_fund(
             delay=polite_delay,
             progress=progress,
             holdings_chain=chain,
-            depth=depth,
-            max_workers=max_workers,
+            depth=depth if depth is not None else config.depth,
+            max_workers=max_workers if max_workers is not None else config.max_workers,
             fetch_implied=(mode == "implied_move"),
         )
     except FundAnalyzerError as exc:
@@ -182,6 +210,10 @@ def compare_funds(
             "unification is not attempted."
         ),
     }
+
+
+# Re-exported for the GUI (engine-only import rule): HTML report writer.
+from .htmlreport import default_report_name, write_html_report  # noqa: E402
 
 
 def list_history_funds(db: str | Path | None = None) -> list[str]:
