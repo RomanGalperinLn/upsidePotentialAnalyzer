@@ -16,6 +16,7 @@ from .core import (
     DISPERSION_THRESHOLD,
     FLAG_FEW_ANALYSTS,
     FLAG_SUSPECT,
+    FLAG_TARGETS_DISAGREE,
     FLAG_WIDE_DISPERSION,
     SANITY_RATIO_MAX,
     SANITY_RATIO_MIN,
@@ -42,12 +43,17 @@ FOOTNOTE_DISPERSION = (
     f"~ analyst high−low spread > {DISPERSION_THRESHOLD:.0%} of target — "
     "wide analyst disagreement, low-conviction target"
 )
+FOOTNOTE_TARGETS_DISAGREE = (
+    "‡ FMP and Yahoo consensus targets diverge by more than 10% of price — "
+    "data sources disagree; treat this target with caution"
+)
 
 _HEADERS = ("Symbol", "Weight %", "Price", "Target", "Upside %", "Flags")
 
 
 def _row_flags(row: HoldingRow) -> str:
-    """Display markers: ``†`` low coverage, ``!`` suspect, ``~`` dispersion."""
+    """Display markers: ``†`` low coverage, ``!`` suspect, ``~`` dispersion,
+    ``‡`` cross-source target disagreement."""
     marks = ""
     if FLAG_FEW_ANALYSTS in row.quote.flags:
         marks += "†"
@@ -55,6 +61,8 @@ def _row_flags(row: HoldingRow) -> str:
         marks += "!"
     if FLAG_WIDE_DISPERSION in row.quote.flags:
         marks += "~"
+    if FLAG_TARGETS_DISAGREE in row.quote.flags:
+        marks += "‡"
     return marks
 
 
@@ -259,6 +267,8 @@ def render_report(report: FundReport, mode: str = "analyst") -> str:
         footnotes.append(f"  {FOOTNOTE_SUSPECT}")
     if any(FLAG_WIDE_DISPERSION in r.quote.flags for r in report.rows):
         footnotes.append(f"  {FOOTNOTE_DISPERSION}")
+    if any(FLAG_TARGETS_DISAGREE in r.quote.flags for r in report.rows):
+        footnotes.append(f"  {FOOTNOTE_TARGETS_DISAGREE}")
     if footnotes:
         lines.append("Flags:")
         lines.extend(footnotes)

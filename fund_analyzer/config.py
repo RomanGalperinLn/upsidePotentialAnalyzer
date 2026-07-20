@@ -33,6 +33,32 @@ class Config:
     dispersion_flag_threshold: float = 0.60
     holdings_ttl_hours: float = 24.0
     quote_ttl_minutes: float = 15.0
+    # --- v3: FMP-powered signals -------------------------------------------
+    fmp_api_key: str = ""  # or env FMP_API_KEY; never logged/exported
+    fmp_rate_limit: int = 30  # calls per minute (conservative default)
+    fmp_call_budget: int = 250  # screener runs above this require confirmation
+    #: Composite weights — fully user-visible/editable (§1.1). Renormalized
+    #: over AVAILABLE components per holding (§1.4).
+    signal_weights: dict[str, Any] = field(
+        default_factory=lambda: {
+            "analyst": 1.0,
+            "insider": 1.0,
+            "institutional": 1.0,
+            "fundamentals": 1.0,
+            "momentum": 1.0,
+        }
+    )
+    enable_momentum: bool = True
+    saved_screens: list[Any] = field(default_factory=list)
+    #: Signal cache TTLs (hours): grades 6h, insider 12h, 13F 24h, funds 24h.
+    signal_ttls_hours: dict[str, Any] = field(
+        default_factory=lambda: {
+            "grades": 6.0,
+            "insider": 12.0,
+            "institutional": 24.0,
+            "fundamentals": 24.0,
+        }
+    )
 
 
 _RAW_KEYS = {
@@ -44,6 +70,13 @@ _RAW_KEYS = {
     "dispersion_flag_threshold",
     "holdings_ttl_hours",
     "quote_ttl_minutes",
+    "fmp_api_key",
+    "fmp_rate_limit",
+    "fmp_call_budget",
+    "signal_weights",
+    "enable_momentum",
+    "saved_screens",
+    "signal_ttls_hours",
 }
 
 
@@ -70,8 +103,24 @@ def load_config(path: str | Path | None = None) -> Config:
     for key in _RAW_KEYS & raw.keys():
         default_value = getattr(defaults, key)
         value = raw[key]
-        if isinstance(default_value, list) and isinstance(value, list):
-            setattr(config, key, [str(v) for v in value])
+        if isinstance(default_value, bool):  # bool BEFORE int (bool ⊂ int)
+            if isinstance(value, bool):
+                setattr(config, key, value)
+            else:
+                log.warning("config key %r wants a bool, got %r — default kept", key, value)
+        elif isinstance(default_value, str):
+            if isinstance(value, str):
+                setattr(config, key, value)
+            else:
+                log.warning("config key %r wants a string — default kept", key)
+        elif isinstance(default_value, list) and isinstance(value, list):
+            # saved_screens holds dicts; provider chains hold strings — keep
+            # dict entries as-is, coerce everything else to str.
+            setattr(
+                config,
+                key,
+                [v if isinstance(v, dict) else str(v) for v in value],
+            )
         elif isinstance(default_value, dict) and isinstance(value, dict):
             setattr(config, key, dict(value))
         elif isinstance(default_value, (int, float)) and isinstance(
