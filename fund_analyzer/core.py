@@ -895,6 +895,337 @@ def straddle_expected_move(
     return (call_mid + put_mid) / spot
 
 
+# --- v3 signal scoring (pure; §3–§4) -----------------------------------------
+#
+# Honesty constraints enforced here (v3 §1):
+#   * every sub-score exposes its raw inputs and documented formula — the
+#     composite is reconstructable by hand from the breakdown;
+#   * missing data is `available=False`, NEVER imputed as neutral (§1.4);
+#     composite weights renormalize over what is present;
+#   * the headline number is a percentile WITHIN the fund's analyzed set,
+#     not an absolute calibration (§1.2);
+#   * every surface carries SIGNALS_CAVEAT verbatim (§1.3).
+
+SIGNALS_CAVEAT = (
+    "This is a factor screen ranking holdings by signal strength, not a "
+    "prediction of returns. Signals are lagged (insider/13F filings) and "
+    "reflect past positioning."
+)
+
+INSIDER_NOTE = (
+    "Insider selling is noisy (diversification, taxes, option exercises) — "
+    "weighted lightly."
+)
+INSTITUTIONAL_NOTE = "13F data is quarterly and lagged ~45 days."
+
+#: Upside saturating the analyst sub-score's target component (±50%).
+ANALYST_UPSIDE_SATURATION = 0.50
+#: Rating-mix vs target-upside blend inside the analyst sub-score.
+ANALYST_MIX_WEIGHT = 0.60
+#: QoQ institutional holder-count change saturating at ±5%.
+INSTITUTIONAL_SATURATION = 0.05
+#: Price vs 200-day average saturating at ±25%.
+MOMENTUM_SATURATION = 0.25
+
+#: Fundamentals metrics: key → higher_is_better.
+FUNDAMENTAL_METRICS: dict[str, bool] = {
+    "gross_margin": True,
+    "net_margin": True,
+    "roe": True,
+    "revenue_growth": True,
+    "peg": False,
+    "debt_equity": False,
+}
+
+
+@dataclass
+class SubScore:
+    """One signal component: normalized score, raw inputs, availability."""
+
+    key: str
+    score: float | None  # in [-1, 1] when available
+    available: bool
+    raw: dict[str, Any] = field(default_factory=dict)
+    note: str = ""
+
+
+def _clamp(value: float, lo: float = -1.0, hi: float = 1.0) -> float:
+    return max(lo, min(hi, value))
+
+
+def analyst_subscore(
+    grades: dict[str, Any] | None, upside: float | None
+) -> SubScore:
+    """Bullishness from the buy/hold/sell mix blended with target upside.
+
+    ``rating = (2·SB + B − S − 2·SS) / (2·total)`` ∈ [-1, 1]; the upside
+    component saturates at ±ANALYST_UPSIDE_SATURATION. With both present the
+    blend is MIX_WEIGHT·rating + (1−MIX_WEIGHT)·upside; with one, that one
+    alone. TipRanks-sourced fields (if FMP supplies them) ride along in raw,
+    labeled — never fabricated (§1.5).
+    """
+    raw: dict[str, Any] = {"upside": upside}
+    rating: float | None = None
+    if grades:
+        counts = {
+            k: int(grades.get(k) or 0)
+            for k in ("strong_buy", "buy", "hold", "sell", "strong_sell")
+        }
+        raw.update(counts)
+        raw["consensus"] = grades.get("consensus")
+        for key, value in grades.items():
+            if str(key).startswith("tipranks_"):
+                raw[key] = value  # labeled TipRanks-partnership field
+        total = sum(counts.values())
+        if total > 0:
+            rating = (
+                2 * counts["strong_buy"]
+                + counts["buy"]
+                - counts["sell"]
+                - 2 * counts["strong_sell"]
+            ) / (2.0 * total)
+            raw["rating_component"] = rating
+    upside_component: float | None = None
+    if upside is not None:
+        upside_component = _clamp(upside / ANALYST_UPSIDE_SATURATION)
+        raw["upside_component"] = upside_component
+    if rating is not None and upside_component is not None:
+        score = ANALYST_MIX_WEIGHT * rating + (1 - ANALYST_MIX_WEIGHT) * upside_component
+    elif rating is not None:
+        score = rating
+    elif upside_component is not None:
+        score = upside_component
+    else:
+        return SubScore("analyst", None, False, raw)
+    return SubScore("analyst", score, True, raw)
+
+
+def insider_subscore(stats: dict[str, Any] | None) -> SubScore:
+    """Net insider activity ∈ [-1, 1]: ``(buys − sells)/(buys + sells)``.
+
+    Uses volumes (shares or USD, whatever the source supplied) when non-zero,
+    else transaction counts. All-buying → +1, all-selling → −1, none → n/a.
+    """
+    if not stats:
+        return SubScore("insider", None, False, {}, INSIDER_NOTE)
+    raw = dict(stats)
+    buy_volume = float(stats.get("buy_volume") or 0.0)
+    sell_volume = float(stats.get("sell_volume") or 0.0)
+    buy_count = int(stats.get("buy_count") or 0)
+    sell_count = int(stats.get("sell_count") or 0)
+    if buy_volume + sell_volume > 0:
+        score = (buy_volume - sell_volume) / (buy_volume + sell_volume)
+        raw["basis"] = "volume"
+    elif buy_count + sell_count > 0:
+        score = (buy_count - sell_count) / (buy_count + sell_count)
+        raw["basis"] = "count"
+    else:
+        return SubScore("insider", None, False, raw, INSIDER_NOTE)
+    return SubScore("insider", _clamp(score), True, raw, INSIDER_NOTE)
+
+
+def institutional_subscore(inst: dict[str, Any] | None) -> SubScore:
+    """QoQ change in 13F holder count, saturating at ±5%; as-of carried."""
+    if not inst:
+        return SubScore("institutional", None, False, {}, INSTITUTIONAL_NOTE)
+    raw = dict(inst)
+    investors = inst.get("investors")
+    prev = inst.get("investors_prev")
+    if not investors or not prev or prev <= 0:
+        return SubScore("institutional", None, False, raw, INSTITUTIONAL_NOTE)
+    qoq = (investors - prev) / prev
+    raw["qoq_change"] = qoq
+    return SubScore(
+        "institutional",
+        _clamp(qoq / INSTITUTIONAL_SATURATION),
+        True,
+        raw,
+        INSTITUTIONAL_NOTE,
+    )
+
+
+def percentile_of(values: Sequence[float], x: float) -> float:
+    """Percentile of ``x`` within ``values`` (which should include x).
+
+    Tie handling: ``100·(strictly_below + 0.5·equal)/n`` — tied values share
+    one percentile; a lone median lands at 50.
+    """
+    n = len(values)
+    if n == 0:
+        return 50.0
+    below = sum(1 for v in values if v < x)
+    equal = sum(1 for v in values if v == x)
+    return 100.0 * (below + 0.5 * max(1, equal)) / n
+
+
+def fundamentals_subscore(
+    own: dict[str, Any] | None, peers: Sequence[dict[str, Any]]
+) -> SubScore:
+    """Cross-sectional fundamentals WITHIN the fund's analyzed set (§3.4).
+
+    Each metric in FUNDAMENTAL_METRICS with a value for this holding and ≥3
+    peer observations becomes a percentile among peers (inverted for
+    lower-is-better), mapped to [-1, 1] via ``2·pct/100 − 1``; the sub-score
+    is the mean over available metrics. "Good fundamentals" therefore means
+    relative to this fund's own holdings — no absolute thresholds.
+    """
+    if not own:
+        return SubScore("fundamentals", None, False, {})
+    raw: dict[str, Any] = {"metrics": {}}
+    parts: list[float] = []
+    for metric, higher_better in FUNDAMENTAL_METRICS.items():
+        value = own.get(metric)
+        if value is None:
+            continue
+        observations = [
+            p[metric] for p in peers if p and p.get(metric) is not None
+        ]
+        if len(observations) < MIN_SECTOR_PEERS:
+            continue
+        pct = percentile_of(observations, value)
+        if not higher_better:
+            pct = 100.0 - pct
+        parts.append(2.0 * pct / 100.0 - 1.0)
+        raw["metrics"][metric] = {"value": value, "percentile": pct}
+    if not parts:
+        return SubScore("fundamentals", None, False, raw)
+    return SubScore("fundamentals", sum(parts) / len(parts), True, raw)
+
+
+def momentum_subscore(
+    price: float | None, price_avg_200: float | None
+) -> SubScore:
+    """Transparent trend measure: price vs 200-day average, saturating ±25%.
+
+    Deliberately the least "proprietary" component; weighted lightly and
+    skippable via config (§3.5).
+    """
+    raw = {"price": price, "price_avg_200": price_avg_200}
+    if not price or not price_avg_200 or price_avg_200 <= 0:
+        return SubScore("momentum", None, False, raw)
+    ratio = price / price_avg_200 - 1.0
+    raw["vs_200d"] = ratio
+    return SubScore("momentum", _clamp(ratio / MOMENTUM_SATURATION), True, raw)
+
+
+# --- Composite & fund roll-up (§4) -------------------------------------------
+
+
+@dataclass
+class HoldingScore:
+    """Composite for one holding — fully reconstructable from components."""
+
+    symbol: str
+    composite: float | None  # weighted mean of available sub-scores, [-1, 1]
+    percentile: float | None  # within the fund's analyzed set (the headline)
+    components: list[SubScore]
+    weights_used: dict[str, float]  # renormalized over available components
+    weights_configured: dict[str, float]  # the user-visible full vector
+
+
+def composite_score(
+    symbol: str,
+    subscores: Sequence[SubScore],
+    weights: dict[str, float],
+) -> HoldingScore:
+    """Weighted mean over AVAILABLE components, weights renormalized (§1.4).
+
+    Unavailable components stay in the breakdown with ``available=False`` so
+    the missingness is visible, never hidden as a middling score.
+    """
+    configured = {s.key: float(weights.get(s.key, 0.0)) for s in subscores}
+    usable = [
+        s for s in subscores if s.available and s.score is not None and configured[s.key] > 0
+    ]
+    total_weight = sum(configured[s.key] for s in usable)
+    if total_weight <= 0:
+        return HoldingScore(symbol, None, None, list(subscores), {}, configured)
+    weights_used = {s.key: configured[s.key] / total_weight for s in usable}
+    composite = sum(weights_used[s.key] * s.score for s in usable)  # type: ignore[operator]
+    return HoldingScore(symbol, composite, None, list(subscores), weights_used, configured)
+
+
+@dataclass
+class SignalRollup:
+    """Fund-level aggregation (§4.2): descriptive, not predictive."""
+
+    avg_percentile: float | None  # portfolio-weighted, coverage-rescaled
+    avg_composite: float | None
+    covered_weight: float
+    n_scored: int
+    insider_buying_count: int  # tallies that need no trust in the composite
+    institutional_rising_count: int
+    bullish_consensus_count: int
+    caveat: str = SIGNALS_CAVEAT
+
+
+def score_holdings(
+    rows: Sequence[dict[str, Any]],
+    weights: dict[str, float],
+    enable_momentum: bool = True,
+) -> tuple[dict[str, HoldingScore], SignalRollup]:
+    """Score every holding and roll up (§4). Pure — data arrives prepared.
+
+    Each row: ``{symbol, weight, upside, price, price_avg_200, grades,
+    insider, institutional, fundamentals}`` (signal entries may be None).
+    Percentiles are assigned within this set only (§1.2).
+    """
+    fundamentals_peers = [r.get("fundamentals") for r in rows if r.get("fundamentals")]
+    scores: dict[str, HoldingScore] = {}
+    for row in rows:
+        subscores = [
+            analyst_subscore(row.get("grades"), row.get("upside")),
+            insider_subscore(row.get("insider")),
+            institutional_subscore(row.get("institutional")),
+            fundamentals_subscore(row.get("fundamentals"), fundamentals_peers),
+        ]
+        if enable_momentum:
+            subscores.append(
+                momentum_subscore(row.get("price"), row.get("price_avg_200"))
+            )
+        scores[row["symbol"]] = composite_score(row["symbol"], subscores, weights)
+
+    composites = [s.composite for s in scores.values() if s.composite is not None]
+    for score in scores.values():
+        if score.composite is not None:
+            score.percentile = percentile_of(composites, score.composite)
+
+    weight_by_symbol = {r["symbol"]: float(r.get("weight") or 0.0) for r in rows}
+    covered = [
+        (weight_by_symbol.get(s.symbol, 0.0), s)
+        for s in scores.values()
+        if s.composite is not None and weight_by_symbol.get(s.symbol, 0.0) > 0
+    ]
+    covered_weight = sum(w for w, _s in covered)
+
+    def tally(key: str, predicate: Callable[[SubScore], bool]) -> int:
+        count = 0
+        for s in scores.values():
+            component = next((c for c in s.components if c.key == key), None)
+            if component is not None and component.available and predicate(component):
+                count += 1
+        return count
+
+    rollup = SignalRollup(
+        avg_percentile=(
+            sum(w * s.percentile for w, s in covered) / covered_weight  # type: ignore[operator]
+            if covered_weight > 0
+            else None
+        ),
+        avg_composite=(
+            sum(w * s.composite for w, s in covered) / covered_weight  # type: ignore[operator]
+            if covered_weight > 0
+            else None
+        ),
+        covered_weight=covered_weight,
+        n_scored=len(composites),
+        insider_buying_count=tally("insider", lambda c: (c.score or 0) > 0),
+        institutional_rising_count=tally("institutional", lambda c: (c.score or 0) > 0),
+        bullish_consensus_count=tally("analyst", lambda c: (c.score or 0) > 0),
+    )
+    return scores, rollup
+
+
 # --- Fund overlap (§2) -------------------------------------------------------
 
 
