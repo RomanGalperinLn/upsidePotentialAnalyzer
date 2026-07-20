@@ -334,10 +334,66 @@ def _invesco_asset_class(symbol: str, name: str | None, share_class: str | None)
     return share_class or "Equity"
 
 
+def parse_ark_csv(text: str) -> tuple[list[Holding], str | None]:
+    """Parse an ARK daily-holdings CSV (validated live 2026-07-20).
+
+    Layout: header on the first line (``date, fund, company, ticker, cusip,
+    shares, market value ($), weight (%)``), data rows with percent-string
+    weights (``10.40%``), a per-row ``date`` column carrying the as-of date,
+    money-market/cash rows and foreign/warrant lines with an EMPTY ticker
+    (kept — they are real positions), then a quoted disclaimer footer line.
+    No sector column — valuation mode falls back to Yahoo's sector.
+    """
+    rows = list(csv.reader(io.StringIO(text)))
+    header = _find_header(rows, required=("ticker", "weight"))
+    if header is None:
+        raise ValueError("ARK CSV: no header row containing ticker/weight found")
+    header_idx, colmap = header
+    idx_ticker = _column(colmap, "ticker")
+    idx_weight = _column(colmap, "weight")
+    idx_name = _column(colmap, "company", "name")
+    idx_date = _column(colmap, "date")
+
+    holdings: list[Holding] = []
+    as_of: str | None = None
+    for row in rows[header_idx + 1 :]:
+        symbol = _clean_symbol(_cell(row, idx_ticker))
+        weight = _parse_weight_percent(_cell(row, idx_weight))
+        name_cell = _cell(row, idx_name)
+        name = str(name_cell).strip() if name_cell else None
+        if weight is None or (not symbol and not name):
+            break  # disclaimer footer (single quoted cell) reached
+        if as_of is None:
+            date_cell = _cell(row, idx_date)
+            if date_cell is not None and str(date_cell).strip():
+                as_of = str(date_cell).strip()
+        holdings.append(
+            Holding(
+                symbol=symbol,
+                weight=weight,
+                name=name,
+                sector=None,
+                asset_class=_ark_asset_class(name),
+            )
+        )
+    if not holdings:
+        raise ValueError("ARK CSV: header found but no data rows parsed")
+    return holdings, as_of
+
+
+def _ark_asset_class(name: str | None) -> str | None:
+    """ARK files have no asset-class column — classify cash-like rows by name."""
+    haystack = (name or "").upper()
+    if any(m in haystack for m in ("TRSY", "TREASURY", "MONEY MARKET", "GOVT OBLIG", "CASH")):
+        return "Cash"
+    return "Equity"
+
+
 PARSERS: dict[str, Callable[..., tuple[list[Holding], str | None]]] = {
     "ishares_csv": parse_ishares_csv,
     "ssga_xlsx": parse_ssga_xlsx,
     "invesco_csv": parse_invesco_csv,
+    "ark_csv": parse_ark_csv,
 }
 
 #: Formats whose payload is binary (base64-encoded in the cache).

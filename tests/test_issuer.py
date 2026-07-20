@@ -14,6 +14,8 @@ from fund_analyzer.core import (
 from fund_analyzer.providers.issuer_holdings import (
     IssuerHoldingsProvider,
     is_equity_asset_class,
+    load_registry,
+    parse_ark_csv,
     parse_invesco_csv,
     parse_ishares_csv,
     parse_ssga_xlsx,
@@ -155,6 +157,62 @@ class TestInvescoParser:
     def test_weights_fractions(self, parsed):
         holdings, _ = parsed
         assert holdings[0].weight == pytest.approx(0.0758)
+
+
+# --- ARK CSV ----------------------------------------------------------------
+
+
+class TestArkParser:
+    @pytest.fixture(scope="class")
+    def parsed(self):
+        return parse_ark_csv((DATA / "ark_sample.csv").read_text())
+
+    def test_rows_stop_at_disclaimer_footer(self, parsed):
+        holdings, _ = parsed
+        assert len(holdings) == 8
+
+    def test_as_of_from_date_column(self, parsed):
+        assert parsed[1] == "07/17/2026"
+
+    def test_percent_string_weights_to_fractions(self, parsed):
+        holdings, _ = parsed
+        assert holdings[0].symbol == "TSLA"
+        assert holdings[0].weight == pytest.approx(0.1040)
+
+    def test_money_market_row_classified_cash(self, parsed):
+        holdings, _ = parsed
+        goldman = next(h for h in holdings if "GOLDMAN" in (h.name or ""))
+        assert goldman.asset_class == "Cash"
+        assert goldman.symbol == ""  # empty ticker preserved
+        assert not is_equity_asset_class(goldman.asset_class)
+
+    def test_empty_ticker_equity_rows_kept(self, parsed):
+        # Foreign lines/warrants have a name but no US ticker — real
+        # positions, kept visible; their quote lookup degrades to n/a.
+        holdings, _ = parsed
+        brera = next(h for h in holdings if "BRERA" in (h.name or ""))
+        assert brera.weight == pytest.approx(0.0003)
+        assert is_equity_asset_class(brera.asset_class)
+
+    def test_no_sector_column_yields_none(self, parsed):
+        holdings, _ = parsed
+        assert all(h.sector is None for h in holdings)
+
+    def test_headerless_garbage_raises(self):
+        with pytest.raises(ValueError, match="no header row"):
+            parse_ark_csv("nothing,to,see\nhere,at,all\n")
+
+
+def test_shipped_registry_loads_and_covers_new_funds():
+    registry = load_registry()
+    for ticker in ("SPY", "QQQ", "DIA", "XLU", "ARKK", "ARKQ"):
+        assert ticker in registry, f"{ticker} missing from shipped registry"
+    assert registry["ARKK"]["format"] == "ark_csv"
+    assert registry["DIA"]["format"] == "ssga_xlsx"
+    # Every shipped entry must reference an implemented parser.
+    from fund_analyzer.providers.issuer_holdings import PARSERS
+
+    assert all(entry["format"] in PARSERS for entry in registry.values())
 
 
 # --- Provider: registry, cache, fallback ------------------------------------

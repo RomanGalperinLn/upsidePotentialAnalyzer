@@ -54,5 +54,65 @@
     "issuer": "invesco",
     "format": "invesco_csv",
     "url": "https://www.invesco.com/us/financial-products/etfs/holdings/main/holdings/0?audienceType=Investor&action=download&ticker={ticker}"
+  },
+  "DIA": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "MDY": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLC": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLU": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLP": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLB": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "XLRE": {
+    "issuer": "ssga",
+    "format": "ssga_xlsx",
+    "url": "https://www.ssga.com/us/en/intermediary/library-content/products/fund-data/etfs/us/holdings-daily-us-en-{ticker_lower}.xlsx"
+  },
+  "ARKK": {
+    "issuer": "ark",
+    "format": "ark_csv",
+    "url": "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_INNOVATION_ETF_ARKK_HOLDINGS.csv"
+  },
+  "ARKW": {
+    "issuer": "ark",
+    "format": "ark_csv",
+    "url": "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_NEXT_GENERATION_INTERNET_ETF_ARKW_HOLDINGS.csv"
+  },
+  "ARKF": {
+    "issuer": "ark",
+    "format": "ark_csv",
+    "url": "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_FINTECH_INNOVATION_ETF_ARKF_HOLDINGS.csv"
+  },
+  "ARKG": {
+    "issuer": "ark",
+    "format": "ark_csv",
+    "url": "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_GENOMIC_REVOLUTION_ETF_ARKG_HOLDINGS.csv"
+  },
+  "ARKQ": {
+    "issuer": "ark",
+    "format": "ark_csv",
+    "url": "https://assets.ark-funds.com/fund-documents/funds-etf-csv/ARK_AUTONOMOUS_TECH._%26_ROBOTICS_ETF_ARKQ_HOLDINGS.csv"
   }
 }
