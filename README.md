@@ -206,6 +206,61 @@ CustomTkinter.
 
 Prebuilt Windows executable: see [Building the Windows app](#building-the-windows-app).
 
+## v3: Signal scoring & cross-fund screener (FMP-powered)
+
+TipRanks-style signals with the black box removed. Requires a
+[Financial Modeling Prep](https://site.financialmodelingprep.com/) API key:
+put it in `config.json` as `"fmp_api_key"` or set `FMP_API_KEY`. **Without a
+key every v3 feature degrades to "unavailable — add an FMP key" and v1/v2
+behavior is untouched.**
+
+**Honesty constraints (enforced in code, not decoration):** every composite
+is reconstructable by hand from its shown components, raw inputs, and weight
+vector; the headline number is each holding's **percentile within its own
+fund**, never an absolute rating; missing data shows as **n/a with weights
+renormalized over what's present** — never imputed as neutral; every surface
+carries: *"This is a factor screen ranking holdings by signal strength, not a
+prediction of returns. Signals are lagged (insider/13F filings) and reflect
+past positioning."* TipRanks-partnership fields from FMP are labeled as
+sourced; we never invent analyst accuracy numbers.
+
+**Signals** (Analyze tab → "Signals ▸" → Fetch): analyst consensus
+(buy/hold/sell mix + target upside), insider Form-4 activity (noisy, lightly
+weighted), institutional 13F QoQ direction (quarterly, ~45-day lag, as-of
+shown), fundamentals ranked within the fund's own holdings, and optional
+price-vs-200-day momentum. Fetched lazily and concurrently, cached
+(grades 6h / insider 12h / 13F+fundamentals 24h), cost-governed by
+`fmp_call_budget`, and persisted to the history DB (schema v2 migration is
+automatic and preserves old runs). FMP is also selectable as a **targets
+provider** (`"targets_providers": ["fmp", "yahoo"]`) — listing both enables a
+`‡` flag when the two sources' consensus targets diverge >10% of price.
+
+**Screener** (Screener tab, or CLI): screens the deduped union of *your
+funds'* holdings with fund-membership context:
+
+```bash
+python -m fund_analyzer screen --funds QQQ VUG --insider-buying \
+    --inst rising --upside-min 0.10 --sort composite --save my-screen
+python -m fund_analyzer screen --funds QQQ VUG --load my-screen --yes
+```
+
+n/a values never pass a threshold silently (`--include-na` opts them in);
+estimated FMP call cost is shown and requires confirmation past the budget;
+screens save/load by name into `config.json` (`saved_screens`).
+
+**Endpoint verification note:** FMP rejects unauthenticated requests before
+routing (probed 2026-07-20 — a deliberately fake path returns the same 401
+as real ones), so exact paths could not be individually confirmed without a
+key. All paths live in one editable table (`ENDPOINTS` in
+`fund_analyzer/providers/fmp.py`), follow FMP's published `/stable` docs, and
+plan-gated endpoints disable themselves gracefully at runtime.
+
+**v3 config keys:** `fmp_api_key` (str), `fmp_rate_limit` (calls/min, 30),
+`fmp_call_budget` (250), `signal_weights` (per-component, renormalized over
+available), `enable_momentum` (bool), `signal_ttls_hours`
+(grades/insider/institutional/fundamentals), `saved_screens`
+(`[{name, match: all|any, sort, criteria: [{field, op, value, include_na}]}]`).
+
 ## Sample report shape
 
 ```
