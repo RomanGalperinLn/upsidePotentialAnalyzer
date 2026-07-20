@@ -441,6 +441,133 @@ def mode_chart_series(
     return [s for s, _ in kept], [v * 100.0 for _, v in kept]
 
 
+# --- v3 Signals panel (§4.3) --------------------------------------------------
+
+#: Verbatim §1.3 caveat — must appear on every signal surface.
+SIGNALS_CAVEAT = (
+    "This is a factor screen ranking holdings by signal strength, not a "
+    "prediction of returns. Signals are lagged (insider/13F filings) and "
+    "reflect past positioning."
+)
+
+SIGNAL_COMPONENT_LABELS = {
+    "analyst": "Analyst consensus",
+    "insider": "Insider activity",
+    "institutional": "Institutional (13F)",
+    "fundamentals": "Fundamentals (vs fund peers)",
+    "momentum": "Momentum (vs 200d)",
+}
+
+
+def _ordinal(n: int) -> str:
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix}"
+
+
+def signals_rollup_line(rollup: dict[str, Any] | None) -> str:
+    """Fund roll-up headline (§4.2) — descriptive, percentile-based."""
+    if not rollup or rollup.get("avg_percentile") is None:
+        return "No holdings could be scored."
+    pct = _ordinal(round(rollup["avg_percentile"]))
+    return (
+        f"This fund's holdings screen, on average, in the {pct} percentile "
+        f"on these signals ({fmt_weight(rollup.get('covered_weight'))} of the "
+        f"fund scored, {rollup.get('n_scored', 0)} holdings)."
+    )
+
+
+def signals_tally_line(rollup: dict[str, Any] | None) -> str:
+    """Plain tallies that need no trust in the composite (§4.2)."""
+    if not rollup:
+        return ""
+    return (
+        f"{rollup.get('insider_buying_count', 0)} with net insider buying · "
+        f"{rollup.get('institutional_rising_count', 0)} with rising institutional "
+        f"ownership · {rollup.get('bullish_consensus_count', 0)} with bullish consensus"
+    )
+
+
+def signal_score_cell(score: dict[str, Any] | None) -> str:
+    """Score-column cell: within-fund percentile (the §1.2 headline)."""
+    if not score or score.get("percentile") is None:
+        return "n/a"
+    return f"{score['percentile']:.0f}"
+
+
+def signal_holding_row(score: dict[str, Any]) -> tuple[str, str, str]:
+    """Parent tree row: (symbol, percentile, composite)."""
+    composite = score.get("composite")
+    return (
+        str(score.get("symbol", "")),
+        signal_score_cell(score),
+        f"{composite:+.2f}" if composite is not None else "n/a",
+    )
+
+
+def _raw_summary(key: str, raw: dict[str, Any]) -> str:
+    """Compact raw-inputs string so the breakdown is hand-checkable (§1.1)."""
+    if not raw:
+        return "no data"
+    if key == "analyst":
+        parts = []
+        counts = [raw.get(k) for k in ("strong_buy", "buy", "hold", "sell", "strong_sell")]
+        if any(c is not None for c in counts):
+            parts.append("SB/B/H/S/SS " + "/".join(str(c or 0) for c in counts))
+        if raw.get("upside") is not None:
+            parts.append(f"upside {raw['upside'] * 100.0:+.1f}%")
+        tipranks = [k for k in raw if str(k).startswith("tipranks_")]
+        if tipranks:
+            parts.append("TipRanks-sourced: " + ", ".join(f"{k[9:]}={raw[k]}" for k in tipranks))
+        return " · ".join(parts) or "no data"
+    if key == "insider":
+        return (
+            f"buys {raw.get('buy_count', 0)} / sells {raw.get('sell_count', 0)} "
+            f"over {raw.get('window_months', '?')}mo ({raw.get('basis', 'n/a')} basis)"
+        )
+    if key == "institutional":
+        return (
+            f"holders {raw.get('investors', '?')} vs {raw.get('investors_prev', '?')} "
+            f"prev qtr · as of {raw.get('as_of', 'unknown')}"
+        )
+    if key == "fundamentals":
+        metrics = raw.get("metrics") or {}
+        return " · ".join(
+            f"{name} p{int(round(data.get('percentile', 0)))}" for name, data in metrics.items()
+        ) or "no metrics"
+    if key == "momentum":
+        vs = raw.get("vs_200d")
+        return f"price vs 200d {vs * 100.0:+.1f}%" if vs is not None else "no data"
+    return str(raw)
+
+
+def signal_component_rows(score: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """Child rows: (component label + raw summary, score, weight used).
+
+    Includes UNAVAILABLE components ("n/a") so missingness stays visible
+    (§1.4), and the weight column shows the renormalized weight in use
+    alongside the configured weight (§1.1).
+    """
+    rows: list[tuple[str, str, str]] = []
+    weights_used = score.get("weights_used") or {}
+    configured = score.get("weights_configured") or {}
+    for component in score.get("components") or []:
+        key = component.get("key", "?")
+        label = SIGNAL_COMPONENT_LABELS.get(key, key)
+        if component.get("available") and component.get("score") is not None:
+            value = f"{component['score']:+.2f}"
+            weight = (
+                f"{weights_used.get(key, 0.0):.0%} (cfg {configured.get(key, 0.0):g})"
+            )
+        else:
+            value = "n/a"
+            weight = f"— (cfg {configured.get(key, 0.0):g})"
+        rows.append((f"{label} — {_raw_summary(key, component.get('raw') or {})}", value, weight))
+    return rows
+
+
 # --- Compare tab (§2.4) ------------------------------------------------------
 
 

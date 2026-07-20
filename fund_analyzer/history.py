@@ -25,10 +25,18 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
 MIGRATIONS: dict[int, list[str]] = {
+    2: [
+        # v3 signals (§4.4): per-holding composite + component breakdown and
+        # the fund roll-up, attached after the (optional) signal fetch.
+        "ALTER TABLE run_holdings ADD COLUMN composite REAL",
+        "ALTER TABLE run_holdings ADD COLUMN composite_pct REAL",
+        "ALTER TABLE run_holdings ADD COLUMN signals_json TEXT",
+        "ALTER TABLE runs ADD COLUMN rollup_json TEXT",
+    ],
     1: [
         """
         CREATE TABLE IF NOT EXISTS runs (
@@ -95,6 +103,55 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.commit()
         log.info("history DB migrated to schema version %d", nxt)
         current = nxt
+
+
+def attach_signals(
+    path: str | Path,
+    run_id: int | None,
+    scores: dict[str, dict[str, Any]],
+    rollup: dict[str, Any],
+) -> bool:
+    """Attach per-holding signal scores + fund roll-up to a stored run (§4.4).
+
+    Same degradation contract as :func:`record_run`: never raises, opens its
+    own connection (safe from the worker thread), returns success.
+    """
+    if run_id is None:
+        return False
+    try:
+        conn = connect(path)
+    except Exception:
+        log.warning("history DB unavailable — signals not persisted", exc_info=True)
+        return False
+    try:
+        import json as _json
+
+        with conn:
+            conn.execute(
+                "UPDATE runs SET rollup_json = ? WHERE id = ?",
+                (_json.dumps(rollup), run_id),
+            )
+            for symbol, score in scores.items():
+                conn.execute(
+                    """
+                    UPDATE run_holdings
+                    SET composite = ?, composite_pct = ?, signals_json = ?
+                    WHERE run_id = ? AND symbol = ?
+                    """,
+                    (
+                        score.get("composite"),
+                        score.get("percentile"),
+                        _json.dumps(score),
+                        run_id,
+                        symbol,
+                    ),
+                )
+        return True
+    except Exception:
+        log.warning("signal persistence failed for run %s", run_id, exc_info=True)
+        return False
+    finally:
+        conn.close()
 
 
 def utc_now_iso() -> str:
