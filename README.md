@@ -89,11 +89,12 @@ through with their sign and never join a blend.
 
 **Issuer holdings registry** (`fund_analyzer/data/issuer_registry.json`):
 maps `TICKER → {issuer, format, url}`. Formats: `ishares_csv`, `ssga_xlsx`,
-`invesco_csv`. Add your own entries; `{ticker}`/`{ticker_lower}` substitute
-into the URL. Shipped registry covers IVV, IWM, EFA (iShares), SPY + XL*
-sector funds (SSGA), QQQ (Invesco). Vanguard is deliberately absent — their
-disclosure pipeline is hostile to automated fetching; the registry seam is
-where such a source would plug in.
+`invesco_csv`, `ark_csv`. Add your own entries; `{ticker}`/`{ticker_lower}`
+substitute into the URL. Shipped registry covers IVV, IWM, EFA (iShares),
+SPY, DIA, MDY + all nine XL* sector funds (SSGA), QQQ (Invesco), and ARKK,
+ARKW, ARKF, ARKG, ARKQ (ARK — validated live). Vanguard is deliberately
+absent — their disclosure pipeline is hostile to automated fetching; the
+registry seam is where such a source would plug in.
 
 ### Concurrent fetching
 
