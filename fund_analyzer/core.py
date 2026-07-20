@@ -68,6 +68,7 @@ FLAG_SUSPECT = "suspect"
 FLAG_FEW_ANALYSTS = "few-analysts"
 FLAG_ERROR = "error"
 FLAG_WIDE_DISPERSION = "wide-dispersion"
+FLAG_TARGETS_DISAGREE = "targets-disagree"  # FMP vs Yahoo consensus diverge
 
 #: (high − low) / target above this marks "wide analyst disagreement" —
 #: strictly greater; exactly 0.6 does not flag.
