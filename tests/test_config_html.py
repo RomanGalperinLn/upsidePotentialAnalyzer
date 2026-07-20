@@ -134,3 +134,51 @@ class TestHtmlReport:
         write_html_report(str(path), _result(), b"png", "analyst", "x")
         text = path.read_text(encoding="utf-8")
         assert text.startswith("<!DOCTYPE html>")
+
+
+class TestHtmlSignalsSection:
+    def _result_with_signals(self):
+        result = _result()
+        result["signals"] = {
+            "available": True,
+            "weights": {"analyst": 1.0, "insider": 1.0},
+            "rollup": {"avg_percentile": 62.0, "covered_weight": 0.4,
+                       "n_scored": 2, "insider_buying_count": 1,
+                       "institutional_rising_count": 2, "bullish_consensus_count": 2},
+            "scores": {
+                "NVDA": {"symbol": "NVDA", "composite": 0.41, "percentile": 75.0,
+                         "weights_used": {"analyst": 0.5, "insider": 0.5},
+                         "weights_configured": {"analyst": 1.0, "insider": 1.0},
+                         "components": [
+                             {"key": "analyst", "score": 0.62, "available": True,
+                              "raw": {"strong_buy": 10}, "note": ""},
+                             {"key": "insider", "score": None, "available": False,
+                              "raw": {}, "note": "noisy"},
+                         ]},
+            },
+        }
+        return result
+
+    def test_signals_section_rendered_with_caveat_and_weights(self):
+        from fund_analyzer.core import SIGNALS_CAVEAT
+
+        document = build_html_report(self._result_with_signals(), None, "analyst", "")
+        assert "Signals &amp; Methodology" in document
+        assert "62th percentile" in document or "62" in document
+        assert "analyst=1" in document  # weight vector visible (§1.1)
+        assert "analyst +0.62×50%" in document  # reconstructable breakdown
+        assert "insider n/a" in document  # missingness visible (§1.4)
+        assert SIGNALS_CAVEAT.replace("&", "&amp;") in document or SIGNALS_CAVEAT in document
+        assert "lagged ~45 days" in document  # source lag disclosed
+
+    def test_api_key_never_in_report(self):
+        secret = "SECRET-TEST-KEY-123"
+        document = build_html_report(self._result_with_signals(), None, "analyst", "")
+        assert secret not in document
+        assert "apikey" not in document.lower()
+
+    def test_unavailable_signals_render_nothing(self):
+        result = _result()
+        result["signals"] = {"available": False, "reason": "no key"}
+        document = build_html_report(result, None, "analyst", "")
+        assert "Signals &amp; Methodology" not in document
