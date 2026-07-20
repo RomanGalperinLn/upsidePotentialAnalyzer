@@ -282,6 +282,67 @@ available), `enable_momentum` (bool), `signal_ttls_hours`
 (grades/insider/institutional/fundamentals), `saved_screens`
 (`[{name, match: all|any, sort, criteria: [{field, op, value, include_na}]}]`).
 
+## v4: Full research report
+
+A single self-contained HTML document you save, open offline, print to PDF,
+and forward — inline CSS, charts embedded as base64 PNG, **zero external
+requests**.
+
+```bash
+python3 -m fund_analyzer report XLK                      # → XLK_2026-07-20_report.html
+python3 -m fund_analyzer report QQQ --benchmarks SPY IWM --window 3Y --open
+python3 -m fund_analyzer report SPY --depth top25 --appendix --yes
+```
+
+In the GUI: analyze a fund, then **Export Full Report** (runs off-thread with
+progress, confirms if the data cost is large, opens the file when done).
+
+**Contents:** executive dashboard → performance → risk & sensitivity →
+holdings detail → fundamentals → dividends → technicals → signals →
+conclusion → sources & methodology, with a clickable table of contents and
+nine charts interleaved with their sections.
+
+**What it computes.** Total-return (dividend-adjusted) performance rebased to
+100 against auto-selected benchmarks; a return table with active return per
+period; beta, annualized alpha and **R²** against each benchmark (R² always
+shown beside beta — a beta whose benchmark explains little is not a reliable
+number); **per-holding beta** to both the benchmark and the fund, with
+short-history names flagged rather than guessed; an index-sensitivity grid
+(−20%…+20%) labeled a first-order linear approximation, never a forecast;
+volatility, Sharpe, Sortino, tracking error, information ratio, max drawdown
+with dates, up/down capture, and VaR at 95/99 both historical and parametric
+(the normal figure understates fat tails, which is why both appear);
+a holdings correlation heatmap; weighted fundamentals where **P/E-type ratios
+use the weighted harmonic mean** (an arithmetic mean lets one 300× multiple
+dominate a portfolio); ROE, ROA and equity/assets with negative-equity names
+excluded and named; indicated ("expected") dividends distinguishing the
+fund's own distribution yield from the gross holdings-weighted yield; and
+RSI/SMA/MACD/52-week/12-1 technicals.
+
+**Benchmarks** are auto-selected from the fund's category and sector mix, and
+the report always prints which were used and why. Analyzing SPY against SPY
+is detected and substituted (beta 1.0 / R² 1.0 against oneself is not
+insight). Override with `"benchmarks"` in config, globally or per fund.
+
+**Compliance.** The report is descriptive and never advisory. The conclusion
+is assembled deterministically from computed numbers by templated rules in
+`report/narrative.py`; every sentence is tagged with the metric that produced
+it, and a banned-phrase guard (buy/sell/hold/should/undervalued/…) is enforced
+in code and asserted in tests, so a careless edit fails loudly rather than
+shipping advice. Analyst targets are labeled third-party opinion, indicated
+dividends "not guaranteed", technicals "the least predictive content", and
+the standing disclaimer appears in the header, conclusion and footer.
+
+**Print to PDF:** open the file and press Ctrl/Cmd-P. The `@media print` rules
+avoid splitting rows or charts across pages and repeat table headers. A PDF
+*engine* is deliberately not bundled.
+
+**v4 config keys:** `benchmarks`, `perf_window` (3M/6M/YTD/1Y/3Y/5Y),
+`return_frequency` (daily/weekly/monthly), `risk_free_annual` (default 0.04 —
+a documented constant; update it periodically), `var_horizon_days`,
+`enable_factor_model`, `enable_stress_episodes`, `report_sections` (toggle any
+section off), `chart_dpi`.
+
 ## Sample report shape
 
 ```
