@@ -1226,6 +1226,171 @@ def score_holdings(
     return scores, rollup
 
 
+# --- v3 cross-fund screener (pure; §5) ---------------------------------------
+
+
+@dataclass
+class UniverseRow:
+    """One deduplicated symbol across the selected funds' holdings."""
+
+    symbol: str
+    memberships: list[tuple[str, float]]  # (fund, weight in that fund)
+    data: dict[str, Any] = field(default_factory=dict)  # signal/metric fields
+
+    @property
+    def aggregate_weight(self) -> float:
+        """Sum of weights across the selected funds (shorts subtract)."""
+        return sum(w for _f, w in self.memberships)
+
+
+def build_universe(
+    fund_holdings: dict[str, Sequence[Holding]]
+) -> list[UniverseRow]:
+    """Union of holdings across funds, deduped by canonical symbol (§5.1).
+
+    Every row is annotated with which funds hold it and at what weight —
+    the fund-membership context is the differentiator vs market screeners.
+    """
+    rows: dict[str, UniverseRow] = {}
+    for fund, holdings in fund_holdings.items():
+        for holding in holdings:
+            key = canonical_symbol(holding.symbol)
+            if not key:
+                continue
+            row = rows.get(key)
+            if row is None:
+                row = rows[key] = UniverseRow(symbol=key, memberships=[])
+            row.memberships.append((fund, holding.weight))
+    ordered = sorted(rows.values(), key=lambda r: r.aggregate_weight, reverse=True)
+    return ordered
+
+
+#: Fields a criterion may reference (validated so typos fail loudly).
+SCREEN_FIELDS = frozenset(
+    {
+        "upside", "composite", "percentile", "analyst", "insider",
+        "institutional", "fundamentals", "momentum", "dispersion",
+        "sector", "market_cap", "aggregate_weight", "n_funds",
+    }
+)
+
+_OPS: dict[str, Callable[[Any, Any], bool]] = {
+    ">": lambda a, b: a > b,
+    ">=": lambda a, b: a >= b,
+    "<": lambda a, b: a < b,
+    "<=": lambda a, b: a <= b,
+    "==": lambda a, b: a == b,
+    "!=": lambda a, b: a != b,
+    "contains": lambda a, b: str(b).lower() in str(a).lower(),
+}
+
+
+@dataclass
+class Criterion:
+    """One explicit predicate: field, operator, threshold, n/a policy.
+
+    ``include_na=False`` (default) means a missing value FAILS the predicate
+    — n/a must never silently pass a ``>`` threshold as if it were zero
+    (§5.4). ``include_na=True`` lets missing-data rows through explicitly.
+    """
+
+    field: str
+    op: str
+    value: Any
+    include_na: bool = False
+
+    def __post_init__(self) -> None:
+        if self.field not in SCREEN_FIELDS:
+            raise FundAnalyzerError(
+                f"Unknown screen field '{self.field}' — valid: "
+                f"{', '.join(sorted(SCREEN_FIELDS))}"
+            )
+        if self.op not in _OPS:
+            raise FundAnalyzerError(
+                f"Unknown operator '{self.op}' — valid: {', '.join(_OPS)}"
+            )
+
+    def matches(self, data: dict[str, Any]) -> bool:
+        value = data.get(self.field)
+        if value is None:
+            return self.include_na
+        try:
+            return _OPS[self.op](value, self.value)
+        except TypeError:
+            return self.include_na
+
+
+def apply_screen(
+    rows: Sequence[UniverseRow],
+    criteria: Sequence[Criterion],
+    match: str = "all",
+) -> list[UniverseRow]:
+    """Filter the universe; ``match`` combines criteria with AND ("all") or
+    OR ("any"). No criteria → everything passes."""
+    if not criteria:
+        return list(rows)
+    combine = all if match != "any" else any
+    return [
+        row
+        for row in rows
+        if combine(criterion.matches(_row_data(row)) for criterion in criteria)
+    ]
+
+
+def _row_data(row: UniverseRow) -> dict[str, Any]:
+    data = dict(row.data)
+    data.setdefault("aggregate_weight", row.aggregate_weight)
+    data.setdefault("n_funds", len(row.memberships))
+    return data
+
+
+def sort_universe(
+    rows: Sequence[UniverseRow], key: str, descending: bool = True
+) -> list[UniverseRow]:
+    """Sort by any screen field; rows missing the field always sort LAST."""
+    def sort_key(row: UniverseRow):
+        value = _row_data(row).get(key)
+        missing = value is None
+        if isinstance(value, str):
+            return (missing, value if not descending else "")
+        rank = -(value or 0) if descending else (value or 0)
+        return (missing, rank)
+
+    return sorted(rows, key=sort_key)
+
+
+def screen_to_dict(name: str, criteria: Sequence[Criterion], match: str, sort: str) -> dict[str, Any]:
+    """Serialize a named screen for config.json saved_screens (§5.3)."""
+    return {
+        "name": name,
+        "match": match,
+        "sort": sort,
+        "criteria": [
+            {"field": c.field, "op": c.op, "value": c.value, "include_na": c.include_na}
+            for c in criteria
+        ],
+    }
+
+
+def screen_from_dict(raw: dict[str, Any]) -> tuple[str, list[Criterion], str, str]:
+    """Deserialize a saved screen; malformed entries raise FundAnalyzerError."""
+    criteria = [
+        Criterion(
+            field=str(c.get("field")),
+            op=str(c.get("op")),
+            value=c.get("value"),
+            include_na=bool(c.get("include_na", False)),
+        )
+        for c in raw.get("criteria", [])
+    ]
+    return (
+        str(raw.get("name", "unnamed")),
+        criteria,
+        str(raw.get("match", "all")),
+        str(raw.get("sort", "composite")),
+    )
+
+
 # --- Fund overlap (§2) -------------------------------------------------------
 
 

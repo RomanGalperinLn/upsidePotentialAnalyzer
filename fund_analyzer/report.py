@@ -322,6 +322,38 @@ def render_overlap(overlap: dict[str, Any], max_rows: int = 25) -> str:
     return "\n".join(lines)
 
 
+def render_screen(outcome: dict[str, Any], limit: int = 40) -> str:
+    """Plain-text screener output (§5.5) — same content as the tab."""
+    from .core import SIGNALS_CAVEAT
+
+    lines = [
+        f"Screened {outcome['universe_size']} unique holdings across "
+        f"{', '.join(outcome['funds'])} — {outcome['matched']} match.",
+        "",
+        f"{'Symbol':<8} {'Funds':<14} {'AggWt':>7} {'Upside':>8} {'Pctile':>7} "
+        f"{'Insider':>8} {'Inst':>6} {'Sector':<22}",
+        "-" * 84,
+    ]
+    for row in outcome["rows"][:limit]:
+        def fmt(value: float | None, spec: str = "+.2f") -> str:
+            return format(value, spec) if value is not None else "n/a"
+
+        lines.append(
+            f"{row['symbol']:<8} {'+'.join(row['funds'])[:14]:<14} "
+            f"{row['aggregate_weight'] * 100.0:>6.2f}% "
+            f"{fmt(row.get('upside'), '+.1%'):>8} "
+            f"{fmt(row.get('percentile'), '.0f'):>7} "
+            f"{fmt(row.get('insider')):>8} {fmt(row.get('institutional')):>6} "
+            f"{str(row.get('sector') or '—')[:22]:<22}"
+        )
+    if outcome["matched"] > limit:
+        lines.append(f"… {outcome['matched'] - limit} more rows (raise --limit)")
+    for warning in outcome.get("warnings") or []:
+        lines.append(f"⚠  {warning}")
+    lines += ["", f"Note: {SIGNALS_CAVEAT}"]
+    return "\n".join(lines)
+
+
 def render_delta_line(delta: dict[str, Any] | None) -> str:
     """Run-over-run delta line for the CLI (mirrors the GUI's wording)."""
     if not delta:

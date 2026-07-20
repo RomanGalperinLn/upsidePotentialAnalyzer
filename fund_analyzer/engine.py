@@ -297,6 +297,254 @@ def estimate_signal_calls(n_symbols: int, enable_momentum: bool) -> int:
     return n_symbols * per
 
 
+def _fetch_signal_bundles(
+    rows_meta: list[dict[str, Any]],
+    client: Any,
+    config: Config,
+    progress: Callable[[int, int, str], None] | None,
+    include_quote: bool,
+) -> tuple[list[dict[str, Any]], list[Exception]]:
+    """Shared per-symbol FMP fetch (Signals panel + screener). Thread-safe."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading as _threading
+
+    from .providers.fmp import FmpAuthError, FmpQuotaError
+
+    lock = _threading.Lock()
+    completed = 0
+    fatal: list[Exception] = []
+
+    def fetch_one(row: dict[str, Any]) -> dict[str, Any]:
+        nonlocal completed
+        symbol = row["symbol"]
+        bundle: dict[str, Any] = {
+            "symbol": symbol,
+            "weight": row.get("weight"),
+            "upside": row.get("upside"),
+            "price": row.get("price"),
+            "price_avg_200": None,
+            "grades": None,
+            "insider": None,
+            "institutional": None,
+            "fundamentals": None,
+            "market_cap": None,
+        }
+        try:
+            bundle["grades"] = client.get_analyst_grades(symbol)
+            bundle["insider"] = client.get_insider_stats(symbol)
+            bundle["institutional"] = client.get_institutional(symbol)
+            bundle["fundamentals"] = client.get_fundamentals(symbol)
+            if include_quote:
+                quote = client.get_quote(symbol)
+                if quote:
+                    bundle["price_avg_200"] = quote.get("price_avg_200")
+                    bundle["market_cap"] = quote.get("market_cap")
+                    if bundle["price"] is None:
+                        bundle["price"] = quote.get("price")
+                    if bundle["upside"] is None:
+                        price = bundle["price"]
+                        target = quote.get("target_median") or quote.get("target_mean")
+                        if price and target and price > 0:
+                            bundle["upside"] = target / price - 1.0
+        except (FmpAuthError, FmpQuotaError) as exc:
+            with lock:
+                fatal.append(exc)
+        except Exception:  # per-symbol trouble → n/a components (§1.4)
+            log.debug("signal fetch failed for %s", symbol, exc_info=True)
+        with lock:
+            completed += 1
+            count = completed
+        if progress is not None:
+            try:
+                progress(count, len(rows_meta), symbol)
+            except Exception:
+                log.debug("progress callback raised", exc_info=True)
+        return bundle
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, config.max_workers))) as pool:
+        bundles = list(pool.map(fetch_one, rows_meta))
+    return bundles, fatal
+
+
+def run_screen(
+    funds: Sequence[str],
+    criteria: Sequence[Any],
+    match: str = "all",
+    sort: str = "composite",
+    progress: Callable[[int, int, str], None] | None = None,
+    confirm_over_budget: bool = False,
+    client: Any | None = None,
+    holdings_chain: Sequence[HoldingsProvider] | None = None,
+) -> dict[str, Any]:
+    """Cross-fund screener (§5): deduped union, signals, predicates, sort.
+
+    Universe = union of the selected funds' holdings (full issuer files where
+    available), deduped by canonical symbol with fund-membership annotation.
+    The cost governor estimates FMP calls BEFORE fetching and requires
+    confirmation past ``fmp_call_budget``. Expected failures → ValueError.
+    """
+    from .core import (
+        SIGNALS_CAVEAT,
+        apply_screen,
+        build_universe,
+        normalize_ticker,
+        resolve_holdings,
+        score_holdings,
+        sort_universe,
+    )
+
+    config = get_config()
+    if client is None:
+        client = build_fmp_client(config)
+    if client is None or not client.available():
+        raise ValueError(SIGNALS_UNAVAILABLE_NO_KEY)
+
+    try:
+        tickers = [normalize_ticker(f) for f in funds]
+        if len(tickers) < 1:
+            raise FundAnalyzerError("Select at least one fund to screen.")
+        cache = Cache()
+        provider = YahooProvider(cache=cache)
+        chain = (
+            list(holdings_chain)
+            if holdings_chain is not None
+            else build_holdings_chain(provider, cache, config.holdings_providers)
+        )
+        warnings: list[str] = []
+        fund_holdings = {
+            t: resolve_holdings(t, provider, chain, warnings).holdings for t in tickers
+        }
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    universe = build_universe(fund_holdings)
+    estimate = estimate_signal_calls(len(universe), enable_momentum=True)
+    if estimate > config.fmp_call_budget and not confirm_over_budget:
+        return {
+            "available": False,
+            "over_budget": True,
+            "estimated_calls": estimate,
+            "budget": config.fmp_call_budget,
+            "universe_size": len(universe),
+            "reason": (
+                f"Screening {len(universe)} unique holdings ≈ {estimate} FMP "
+                f"calls, above the budget of {config.fmp_call_budget} — confirm "
+                "to proceed (cache hits will reduce the real count)."
+            ),
+        }
+
+    rows_meta = [
+        {"symbol": r.symbol, "weight": r.aggregate_weight} for r in universe
+    ]
+    bundles, fatal = _fetch_signal_bundles(
+        rows_meta, client, config, progress, include_quote=True
+    )
+    if fatal:
+        return {"available": False, "reason": str(fatal[0])}
+
+    scores, _rollup = score_holdings(
+        bundles, config.signal_weights, config.enable_momentum
+    )
+    bundle_by_symbol = {b["symbol"]: b for b in bundles}
+    for row in universe:
+        bundle = bundle_by_symbol.get(row.symbol, {})
+        score = scores.get(row.symbol)
+        components = {c.key: c.score for c in score.components} if score else {}
+        fundamentals_score = components.get("fundamentals")
+        row.data = {
+            "upside": bundle.get("upside"),
+            "composite": score.composite if score else None,
+            "percentile": score.percentile if score else None,
+            "analyst": components.get("analyst"),
+            "insider": components.get("insider"),
+            "institutional": components.get("institutional"),
+            "fundamentals": fundamentals_score,
+            "momentum": components.get("momentum"),
+            "sector": (bundle.get("fundamentals") or {}).get("sector"),
+            "market_cap": bundle.get("market_cap"),
+            "dispersion": None,  # populated only for analyzed funds (v2 data)
+        }
+
+    filtered = apply_screen(universe, criteria, match)
+    ordered = sort_universe(filtered, sort)
+    return {
+        "available": True,
+        "funds": tickers,
+        "universe_size": len(universe),
+        "matched": len(ordered),
+        "warnings": warnings,
+        "caveat": SIGNALS_CAVEAT,
+        "weights": dict(config.signal_weights),
+        "actual_calls": client.call_count,
+        "rows": [
+            {
+                "symbol": r.symbol,
+                "funds": [f for f, _w in r.memberships],
+                "memberships": list(r.memberships),
+                "aggregate_weight": r.aggregate_weight,
+                **r.data,
+                "breakdown": (
+                    {
+                        "weights_used": scores[r.symbol].weights_used,
+                        "components": [
+                            {"key": c.key, "score": c.score, "available": c.available}
+                            for c in scores[r.symbol].components
+                        ],
+                    }
+                    if r.symbol in scores
+                    else None
+                ),
+            }
+            for r in ordered
+        ],
+    }
+
+
+def screen_criteria_from_simple(
+    insider_buying: bool = False,
+    inst_rising: bool = False,
+    upside_min_pct: str | float | None = None,
+    percentile_min: str | float | None = None,
+    include_na: bool = False,
+) -> list[Any]:
+    """Build Criterion objects from the GUI's simple controls (§5.2)."""
+    from .core import Criterion
+
+    criteria: list[Any] = []
+    if insider_buying:
+        criteria.append(Criterion("insider", ">", 0.0, include_na))
+    if inst_rising:
+        criteria.append(Criterion("institutional", ">", 0.0, include_na))
+    if upside_min_pct not in (None, ""):
+        criteria.append(
+            Criterion("upside", ">=", float(upside_min_pct) / 100.0, include_na)
+        )
+    if percentile_min not in (None, ""):
+        criteria.append(
+            Criterion("percentile", ">=", float(percentile_min), include_na)
+        )
+    return criteria
+
+
+def save_screen(screen: dict[str, Any]) -> None:
+    """Persist a named screen into config.json saved_screens (§5.3)."""
+    from .config import save_saved_screens
+
+    config = get_config()
+    screens = [s for s in config.saved_screens if s.get("name") != screen.get("name")]
+    screens.append(screen)
+    config.saved_screens = screens
+    save_saved_screens(screens)
+
+
+def load_screen(name: str) -> dict[str, Any] | None:
+    """Fetch a saved screen by name (None when absent)."""
+    for screen in get_config().saved_screens:
+        if isinstance(screen, dict) and screen.get("name") == name:
+            return screen
+    return None
+
+
 def fetch_signals(
     result: dict[str, Any],
     progress: Callable[[int, int, str], None] | None = None,
@@ -312,11 +560,7 @@ def fetch_signals(
     auth/quota-blocked; v1/v2 results are never touched (§9.7). Concurrent
     over the bounded pool; every symbol failure degrades to n/a (§1.4).
     """
-    from concurrent.futures import ThreadPoolExecutor
-    import threading as _threading
-
     from .core import SIGNALS_CAVEAT, score_holdings
-    from .providers.fmp import FmpAuthError, FmpError, FmpQuotaError
 
     config = get_config()
     if client is None:
@@ -327,10 +571,9 @@ def fetch_signals(
     rows_ext = [
         r
         for r in result.get("rows_ext", [])
-        if "non-equity" not in (r.get("flags") or [])
+        if "non-equity" not in (r.get("flags") or []) and r.get("symbol")
     ]
-    symbols = [r["symbol"] for r in rows_ext if r.get("symbol")]
-    estimate = estimate_signal_calls(len(symbols), config.enable_momentum)
+    estimate = estimate_signal_calls(len(rows_ext), config.enable_momentum)
     if estimate > config.fmp_call_budget and not confirm_over_budget:
         return {
             "available": False,
@@ -344,52 +587,9 @@ def fetch_signals(
             ),
         }
 
-    lock = _threading.Lock()
-    completed = 0
-    fatal: list[FmpError] = []
-
-    def fetch_one(row: dict[str, Any]) -> dict[str, Any]:
-        nonlocal completed
-        symbol = row["symbol"]
-        bundle: dict[str, Any] = {
-            "symbol": symbol,
-            "weight": row.get("weight"),
-            "upside": row.get("upside"),
-            "price": row.get("price"),
-            "price_avg_200": None,
-            "grades": None,
-            "insider": None,
-            "institutional": None,
-            "fundamentals": None,
-        }
-        try:
-            bundle["grades"] = client.get_analyst_grades(symbol)
-            bundle["insider"] = client.get_insider_stats(symbol)
-            bundle["institutional"] = client.get_institutional(symbol)
-            bundle["fundamentals"] = client.get_fundamentals(symbol)
-            if config.enable_momentum:
-                quote = client.get_quote(symbol)
-                if quote:
-                    bundle["price_avg_200"] = quote.get("price_avg_200")
-                    if bundle["price"] is None:
-                        bundle["price"] = quote.get("price")
-        except (FmpAuthError, FmpQuotaError) as exc:
-            with lock:
-                fatal.append(exc)
-        except Exception:  # per-symbol trouble → n/a components (§1.4)
-            log.debug("signal fetch failed for %s", symbol, exc_info=True)
-        with lock:
-            completed += 1
-            count = completed
-        if progress is not None:
-            try:
-                progress(count, len(rows_ext), symbol)
-            except Exception:
-                log.debug("signals progress callback raised", exc_info=True)
-        return bundle
-
-    with ThreadPoolExecutor(max_workers=max(1, min(4, config.max_workers))) as pool:
-        bundles = list(pool.map(fetch_one, rows_ext))
+    bundles, fatal = _fetch_signal_bundles(
+        rows_ext, client, config, progress, include_quote=config.enable_momentum
+    )
     if fatal:
         return {"available": False, "reason": str(fatal[0])}
 
