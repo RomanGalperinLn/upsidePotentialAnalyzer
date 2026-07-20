@@ -53,6 +53,70 @@ def _esc(text: Any) -> str:
     return html.escape(str(text))
 
 
+def _signals_section(signals: dict[str, Any]) -> list[str]:
+    """Signals & Methodology (§6): roll-up, weights, reconstructable rows."""
+    from .core import SIGNALS_CAVEAT  # verbatim caveat, single source
+
+    parts: list[str] = ['<div class="foot"><b>Signals &amp; Methodology</b><br>']
+    rollup = signals.get("rollup") or {}
+    if rollup.get("avg_percentile") is not None:
+        parts.append(
+            f"Fund roll-up: holdings screen on average in the "
+            f"{rollup['avg_percentile']:.0f}th percentile on these signals "
+            f"({_fmt(rollup.get('covered_weight'), 'pct')} of fund scored). "
+        )
+    parts.append(
+        f"Tallies: {rollup.get('insider_buying_count', 0)} net insider buying · "
+        f"{rollup.get('institutional_rising_count', 0)} rising institutional · "
+        f"{rollup.get('bullish_consensus_count', 0)} bullish consensus.<br>"
+    )
+    weights = signals.get("weights") or {}
+    parts.append(
+        "Weight vector (config-editable): "
+        + ", ".join(f"{k}={v:g}" for k, v in weights.items())
+        + ".<br>"
+    )
+    parts.append(
+        "Sources: analyst/insider/institutional/fundamentals via Financial "
+        "Modeling Prep (TipRanks-partnership fields labeled inline); insider "
+        "is Form-4 lagged; 13F is quarterly, lagged ~45 days (as-of dates in "
+        "each row). Composite = renormalized weighted mean of AVAILABLE "
+        "components; missing data shows as n/a, never imputed. Headline is "
+        "each holding's percentile within this fund.<br>"
+    )
+    parts.append("</div><table><thead><tr>")
+    for heading in ("Symbol", "Percentile (in fund)", "Composite", "Components (score × weight — raw inputs)"):
+        parts.append(f"<th>{heading}</th>")
+    parts.append("</tr></thead><tbody>")
+    scores = signals.get("scores") or {}
+    ordered = sorted(
+        scores.values(),
+        key=lambda s: (s.get("percentile") is None, -(s.get("percentile") or 0)),
+    )
+    for score in ordered:
+        composite = score.get("composite")
+        percentile = score.get("percentile")
+        weights_used = score.get("weights_used") or {}
+        component_bits = []
+        for component in score.get("components") or []:
+            key = component.get("key")
+            if component.get("available") and component.get("score") is not None:
+                component_bits.append(
+                    f"{_esc(key)} {component['score']:+.2f}×{weights_used.get(key, 0):.0%}"
+                )
+            else:
+                component_bits.append(f"{_esc(key)} n/a")
+        pct_cell = f"<td>{percentile:.0f}</td>" if percentile is not None else '<td class="na">n/a</td>'
+        comp_cell = f"<td>{composite:+.3f}</td>" if composite is not None else '<td class="na">n/a</td>'
+        parts.append(
+            f"<tr><td>{_esc(score.get('symbol'))}</td>{pct_cell}{comp_cell}"
+            f"<td>{' · '.join(component_bits)}</td></tr>"
+        )
+    parts.append("</tbody></table>")
+    parts.append(f'<div class="legend">{_esc(SIGNALS_CAVEAT)}</div>')
+    return parts
+
+
 def build_html_report(
     result: dict[str, Any],
     chart_png: bytes | None,
@@ -150,6 +214,10 @@ def build_html_report(
         parts.append(
             f'<img class="chart" alt="chart" src="data:image/png;base64,{encoded}">'
         )
+
+    signals = result.get("signals")
+    if signals and signals.get("available"):
+        parts.extend(_signals_section(signals))
 
     parts.append('<div class="foot"><b>Methodology &amp; caveats</b><br>')
     if mode.get("caveat"):
