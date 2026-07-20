@@ -277,6 +277,167 @@ def compare_funds(
 # Re-exported for the GUI (engine-only import rule): HTML report writer.
 from .htmlreport import default_report_name, write_html_report  # noqa: E402
 
+# --- v3 signals orchestration (§4) ------------------------------------------
+
+#: Endpoint calls per symbol for a full signal fetch (upper bound; cache hits
+#: reduce the real count). grades + insider + institutional + fundamentals(3)
+#: + quote-for-momentum.
+CALLS_PER_SYMBOL_BASE = 6
+CALLS_PER_SYMBOL_MOMENTUM = 2  # quote + price-target ride on one method
+
+SIGNALS_UNAVAILABLE_NO_KEY = (
+    "Signals unavailable — add an FMP key (fmp_api_key in config.json or "
+    "the FMP_API_KEY environment variable)."
+)
+
+
+def estimate_signal_calls(n_symbols: int, enable_momentum: bool) -> int:
+    """Upper-bound FMP call count for a signal fetch (§ cost governor)."""
+    per = CALLS_PER_SYMBOL_BASE + (CALLS_PER_SYMBOL_MOMENTUM if enable_momentum else 0)
+    return n_symbols * per
+
+
+def fetch_signals(
+    result: dict[str, Any],
+    progress: Callable[[int, int, str], None] | None = None,
+    history_db: str | Path | None = None,
+    confirm_over_budget: bool = False,
+    client: Any | None = None,
+) -> dict[str, Any]:
+    """Fetch FMP signals for an analysis result and score them (§4).
+
+    Lazy by design — only called when the Signals panel / screener asks.
+    Returns a dict with ``available`` False and a human ``reason`` when FMP
+    is unconfigured, over budget (without ``confirm_over_budget``), or
+    auth/quota-blocked; v1/v2 results are never touched (§9.7). Concurrent
+    over the bounded pool; every symbol failure degrades to n/a (§1.4).
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    import threading as _threading
+
+    from .core import SIGNALS_CAVEAT, score_holdings
+    from .providers.fmp import FmpAuthError, FmpError, FmpQuotaError
+
+    config = get_config()
+    if client is None:
+        client = build_fmp_client(config)
+    if client is None or not client.available():
+        return {"available": False, "reason": SIGNALS_UNAVAILABLE_NO_KEY}
+
+    rows_ext = [
+        r
+        for r in result.get("rows_ext", [])
+        if "non-equity" not in (r.get("flags") or [])
+    ]
+    symbols = [r["symbol"] for r in rows_ext if r.get("symbol")]
+    estimate = estimate_signal_calls(len(symbols), config.enable_momentum)
+    if estimate > config.fmp_call_budget and not confirm_over_budget:
+        return {
+            "available": False,
+            "over_budget": True,
+            "estimated_calls": estimate,
+            "budget": config.fmp_call_budget,
+            "reason": (
+                f"Estimated {estimate} FMP calls exceeds the budget of "
+                f"{config.fmp_call_budget} (fmp_call_budget in config.json) — "
+                "confirm to proceed."
+            ),
+        }
+
+    lock = _threading.Lock()
+    completed = 0
+    fatal: list[FmpError] = []
+
+    def fetch_one(row: dict[str, Any]) -> dict[str, Any]:
+        nonlocal completed
+        symbol = row["symbol"]
+        bundle: dict[str, Any] = {
+            "symbol": symbol,
+            "weight": row.get("weight"),
+            "upside": row.get("upside"),
+            "price": row.get("price"),
+            "price_avg_200": None,
+            "grades": None,
+            "insider": None,
+            "institutional": None,
+            "fundamentals": None,
+        }
+        try:
+            bundle["grades"] = client.get_analyst_grades(symbol)
+            bundle["insider"] = client.get_insider_stats(symbol)
+            bundle["institutional"] = client.get_institutional(symbol)
+            bundle["fundamentals"] = client.get_fundamentals(symbol)
+            if config.enable_momentum:
+                quote = client.get_quote(symbol)
+                if quote:
+                    bundle["price_avg_200"] = quote.get("price_avg_200")
+                    if bundle["price"] is None:
+                        bundle["price"] = quote.get("price")
+        except (FmpAuthError, FmpQuotaError) as exc:
+            with lock:
+                fatal.append(exc)
+        except Exception:  # per-symbol trouble → n/a components (§1.4)
+            log.debug("signal fetch failed for %s", symbol, exc_info=True)
+        with lock:
+            completed += 1
+            count = completed
+        if progress is not None:
+            try:
+                progress(count, len(rows_ext), symbol)
+            except Exception:
+                log.debug("signals progress callback raised", exc_info=True)
+        return bundle
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, config.max_workers))) as pool:
+        bundles = list(pool.map(fetch_one, rows_ext))
+    if fatal:
+        return {"available": False, "reason": str(fatal[0])}
+
+    scores, rollup = score_holdings(
+        bundles, config.signal_weights, config.enable_momentum
+    )
+    scores_dict = {
+        symbol: {
+            "symbol": symbol,
+            "composite": s.composite,
+            "percentile": s.percentile,
+            "weights_used": s.weights_used,
+            "weights_configured": s.weights_configured,
+            "components": [
+                {
+                    "key": c.key,
+                    "score": c.score,
+                    "available": c.available,
+                    "raw": c.raw,
+                    "note": c.note,
+                }
+                for c in s.components
+            ],
+        }
+        for symbol, s in scores.items()
+    }
+    rollup_dict = {
+        "avg_percentile": rollup.avg_percentile,
+        "avg_composite": rollup.avg_composite,
+        "covered_weight": rollup.covered_weight,
+        "n_scored": rollup.n_scored,
+        "insider_buying_count": rollup.insider_buying_count,
+        "institutional_rising_count": rollup.institutional_rising_count,
+        "bullish_consensus_count": rollup.bullish_consensus_count,
+        "caveat": rollup.caveat,
+    }
+    db = history_db if history_db is not None else paths.history_db_path()
+    history.attach_signals(db, result.get("run_id"), scores_dict, rollup_dict)
+    return {
+        "available": True,
+        "scores": scores_dict,
+        "rollup": rollup_dict,
+        "caveat": SIGNALS_CAVEAT,
+        "weights": dict(config.signal_weights),
+        "momentum_enabled": config.enable_momentum,
+        "actual_calls": client.call_count,
+    }
+
 
 def list_history_funds(db: str | Path | None = None) -> list[str]:
     """Funds with stored snapshots (GUI History tab; engine-only import rule)."""
@@ -315,6 +476,7 @@ def snapshot_and_delta(
     Returns the delta dict (or None when there is no comparable prior run).
     """
     delta: dict[str, Any] | None = None
+    result["run_id"] = None  # filled below; lets signals attach later (§4.4)
     try:
         prev = history.latest_run(db, result["fund"])
         if prev is not None:
@@ -345,7 +507,7 @@ def snapshot_and_delta(
     except Exception:
         log.warning("delta computation failed", exc_info=True)
         delta = None
-    history.record_run(db, result)  # never raises
+    result["run_id"] = history.record_run(db, result)  # never raises
     return delta
 
 

@@ -39,6 +39,7 @@ from fund_analyzer import analyze_fund  # noqa: E402
 from fund_analyzer.engine import (  # noqa: E402
     compare_funds,
     default_report_name,
+    fetch_signals,
     history_runs,
     list_history_funds,
     write_html_report,
@@ -73,6 +74,12 @@ from fund_gui_logic import (  # noqa: E402
     progress_message,
     row_marker,
     row_marker_ext,
+    signal_component_rows,
+    signal_holding_row,
+    signal_score_cell,
+    signals_rollup_line,
+    signals_tally_line,
+    SIGNALS_CAVEAT,
     status_fetching,
     summary_line,
     whisker_series,
@@ -160,6 +167,22 @@ def enable_dpi_awareness() -> None:
             pass
 
 
+class _SignalsSink:
+    """UISink adapter routing 'signals'-scope messages to the Signals panel."""
+
+    def __init__(self, app: "FundAnalyzerApp") -> None:
+        self._app = app
+
+    def on_progress(self, i: int, n: int, symbol: str) -> None:
+        self._app._on_signals_progress(i, n, symbol)
+
+    def on_done(self, payload: dict) -> None:
+        self._app._on_signals_done(payload)
+
+    def on_error(self, message: str) -> None:
+        self._app._on_signals_error(message)
+
+
 class _CompareSink:
     """UISink adapter routing 'compare'-scope messages to the Compare tab."""
 
@@ -225,11 +248,15 @@ class FundAnalyzerApp(ctk.CTk):
         self._compare_run_id = 0  # independent guard for the Compare tab
         self._compare_result: dict[str, Any] | None = None
 
-        # Analyze tab keeps the v1 three-row layout (middle row grows).
+        # Analyze tab keeps the v1 three-row layout (middle row grows);
+        # row 2 is the collapsible v3 Signals panel, bottom block moves to 3.
         analyze_tab.grid_columnconfigure(0, weight=1)
         analyze_tab.grid_rowconfigure(1, weight=1)
+        self._signals_run_id = 0
+        self._signals_confirm_pending = False
         self._build_top_bar(analyze_tab)
         self._build_main_split(analyze_tab)
+        self._build_signals_panel(analyze_tab)
         self._build_bottom_block(analyze_tab)
 
         # Single figure + canvas, created once and reused every run (§5).
@@ -338,7 +365,9 @@ class FundAnalyzerApp(ctk.CTk):
             foreground=[("selected", "#ffffff")],
         )
 
-        columns = ("symbol", "weight", "price", "target", "upside", "mark")
+        # "score" (v3 signals percentile) stays LAST so earlier value indices
+        # remain stable; blank until signals are fetched.
+        columns = ("symbol", "weight", "price", "target", "upside", "mark", "score")
         tree = ttk.Treeview(
             frame, columns=columns, show="headings", style="Fund.Treeview"
         )
@@ -349,6 +378,7 @@ class FundAnalyzerApp(ctk.CTk):
             "target": ("Target", "e", 90),
             "upside": ("Upside", "e", 80),
             "mark": ("", "center", 34),
+            "score": ("Score", "e", 52),
         }
         for col, (label, anchor, width) in headings.items():
             tree.heading(col, text=label, anchor=anchor)
@@ -361,10 +391,86 @@ class FundAnalyzerApp(ctk.CTk):
         scroll.grid(row=0, column=1, sticky="ns")
         self._tree = tree
 
+    def _build_signals_panel(self, parent: Any) -> None:
+        """Collapsible v3 Signals panel (§4.3) — hidden until toggled open.
+
+        Separate from the upside surfaces on purpose: users who only want
+        the blend never see it, and its FMP calls only happen on demand.
+        """
+        self._signals_frame = ctk.CTkFrame(parent)
+        self._signals_parent_row = 2  # gridded on toggle
+        self._signals_frame.grid_columnconfigure(1, weight=1)
+
+        self._signals_fetch_btn = ctk.CTkButton(
+            self._signals_frame, text="Fetch signals", width=110,
+            command=self._on_fetch_signals, state="disabled",
+        )
+        self._signals_fetch_btn.grid(row=0, column=0, padx=(10, 6), pady=(8, 2))
+        self._signals_status = ctk.CTkLabel(self._signals_frame, text="", anchor="w")
+        self._signals_status.grid(row=0, column=1, sticky="ew", padx=6, pady=(8, 2))
+        self._about_btn = ctk.CTkButton(
+            self._signals_frame, text="About these signals", width=140,
+            fg_color="transparent", border_width=1,
+            command=self._show_signals_about,
+        )
+        self._about_btn.grid(row=0, column=2, padx=(6, 10), pady=(8, 2))
+
+        self._signals_rollup = ctk.CTkLabel(
+            self._signals_frame, text="", anchor="w",
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self._signals_rollup.grid(row=1, column=0, columnspan=3, sticky="ew", padx=10)
+        self._signals_tallies = ctk.CTkLabel(self._signals_frame, text="", anchor="w")
+        self._signals_tallies.grid(row=2, column=0, columnspan=3, sticky="ew", padx=10)
+
+        columns = ("what", "score", "weight")
+        self._signals_tree = ttk.Treeview(
+            self._signals_frame, columns=columns, show="tree headings",
+            style="Fund.Treeview", height=8,
+        )
+        self._signals_tree.heading("#0", text="Holding", anchor="w")
+        self._signals_tree.column("#0", width=110, stretch=False)
+        for col, (label, width) in {
+            "what": ("Component — raw inputs (hand-checkable)", 520),
+            "score": ("Score", 70),
+            "weight": ("Weight", 120),
+        }.items():
+            self._signals_tree.heading(col, text=label, anchor="w")
+            self._signals_tree.column(col, width=width, stretch=(col == "what"))
+        signals_scroll = ttk.Scrollbar(
+            self._signals_frame, orient="vertical", command=self._signals_tree.yview
+        )
+        self._signals_tree.configure(yscrollcommand=signals_scroll.set)
+        self._signals_tree.grid(row=3, column=0, columnspan=3, sticky="nsew", padx=(10, 0), pady=4)
+        signals_scroll.grid(row=3, column=3, sticky="ns", padx=(0, 10))
+
+        self._signals_caveat = ctk.CTkLabel(
+            self._signals_frame, text=SIGNALS_CAVEAT, anchor="w",
+            justify="left", wraplength=1000, text_color=MUTED_FG,
+        )
+        self._signals_caveat.grid(
+            row=4, column=0, columnspan=3, sticky="ew", padx=10, pady=(2, 8)
+        )
+
+    def _toggle_signals_panel(self) -> None:
+        if self._signals_frame.winfo_ismapped():
+            self._signals_frame.grid_forget()
+            self._signals_toggle.configure(text="Signals ▸")
+        else:
+            self._signals_frame.grid(
+                row=self._signals_parent_row, column=0, sticky="ew", padx=12, pady=(6, 0)
+            )
+            self._signals_toggle.configure(text="Signals ▾")
+
     def _build_bottom_block(self, parent: Any) -> None:
         block = ctk.CTkFrame(parent)
-        block.grid(row=2, column=0, sticky="ew", padx=12, pady=(6, 12))
+        block.grid(row=3, column=0, sticky="ew", padx=12, pady=(6, 12))
         block.grid_columnconfigure(0, weight=1)
+        self._signals_toggle = ctk.CTkButton(
+            block, text="Signals ▸", width=90, fg_color="transparent",
+            border_width=1, command=self._toggle_signals_panel,
+        )
+        self._signals_toggle.grid(row=0, column=1, padx=(6, 12), pady=(10, 2), sticky="e")
 
         self._summary = ctk.CTkLabel(
             block,
@@ -835,16 +941,140 @@ class FundAnalyzerApp(ctk.CTk):
             return
         self._set_status(f"Report written to {path}")
 
+    # -- v3 Signals behavior -------------------------------------------------
+
+    def _show_signals_about(self) -> None:
+        """Non-modal 'About these signals' window (§6) — inline, never blocking."""
+        try:
+            window = ctk.CTkToplevel(self)
+            window.title("About these signals")
+            window.geometry("640x420")
+            text = (
+                "WHAT EACH SIGNAL IS AND WHERE IT COMES FROM\n\n"
+                "• Analyst consensus — buy/hold/sell mix and consensus targets "
+                "from Financial Modeling Prep (FMP). Fields from FMP's TipRanks "
+                "partnership are labeled 'TipRanks-sourced'; we never invent "
+                "analyst accuracy numbers of our own.\n\n"
+                "• Insider activity — SEC Form 4 aggregates via FMP. Lagged by "
+                "filing dates. Insider selling is noisy (diversification, taxes, "
+                "option exercises) and is weighted lightly.\n\n"
+                "• Institutional (13F) — quarterly filings via FMP, lagged ~45 "
+                "days after quarter end. The as-of quarter is shown wherever the "
+                "signal appears.\n\n"
+                "• Fundamentals — margins, PEG, leverage, growth, ROE ranked "
+                "WITHIN this fund's own holdings (percentile among peers), not "
+                "against absolute thresholds.\n\n"
+                "• Momentum — price vs its 200-day average. Deliberately simple "
+                "and lightly weighted; can be disabled in config.\n\n"
+                "THE COMPOSITE\n\n"
+                "An equal-weighted (configurable) mean of the available "
+                "components, renormalized when data is missing — missing data "
+                "is shown as n/a, never imputed as a middling score. The "
+                "headline number is each holding's percentile WITHIN this "
+                "fund, not an absolute rating.\n\n"
+                f"{SIGNALS_CAVEAT}"
+            )
+            box = ctk.CTkTextbox(window, wrap="word")
+            box.insert("1.0", text)
+            box.configure(state="disabled")
+            box.pack(fill="both", expand=True, padx=12, pady=12)
+        except Exception:  # noqa: BLE001 — an about box must never crash the app
+            log.debug("about window failed", exc_info=True)
+
+    def _on_fetch_signals(self) -> None:
+        if self._result is None:
+            return
+        self._signals_run_id += 1
+        run_id = self._signals_run_id
+        confirm = self._signals_confirm_pending
+        self._signals_confirm_pending = False
+        self._signals_fetch_btn.configure(state="disabled")
+        self._signals_status.configure(text="Fetching signal data…", text_color=PANEL_FG)
+        threading.Thread(
+            target=self._signals_worker, args=(dict(self._result), run_id, confirm),
+            daemon=True,
+        ).start()
+
+    def _signals_worker(self, result: dict[str, Any], run_id: int, confirm: bool) -> None:
+        """Worker thread (scope 'signals') — queue only, no widgets."""
+        def progress(i: int, n: int, symbol: str) -> None:
+            self._queue.put(progress_message(run_id, i, n, symbol, scope="signals"))
+
+        try:
+            payload = fetch_signals(result, progress=progress, confirm_over_budget=confirm)
+            self._queue.put(done_message(run_id, payload, scope="signals"))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("signals fetch failed")
+            self._queue.put(error_message(run_id, augment_error(str(exc)), scope="signals"))
+
+    def _on_signals_progress(self, i: int, n: int, symbol: str) -> None:
+        self._signals_status.configure(
+            text=f"Signals: {symbol} ({i}/{n})…", text_color=PANEL_FG
+        )
+
+    def _on_signals_done(self, payload: dict[str, Any]) -> None:
+        self._signals_fetch_btn.configure(state="normal")
+        if not payload.get("available"):
+            if payload.get("over_budget"):
+                self._signals_confirm_pending = True
+                self._signals_status.configure(
+                    text=f"{payload.get('reason')}  Click 'Fetch signals' again to confirm.",
+                    text_color=WARNING_FG,
+                )
+            else:
+                self._signals_status.configure(
+                    text=str(payload.get("reason")), text_color=ERROR_FG
+                )
+            return
+        if self._result is not None:
+            self._result["signals"] = payload  # additive key
+        self._render_signals(payload)
+        self._signals_status.configure(text="Signals loaded.", text_color=PANEL_FG)
+
+    def _on_signals_error(self, message: str) -> None:
+        self._signals_fetch_btn.configure(state="normal")
+        self._signals_status.configure(text=message, text_color=ERROR_FG)
+
+    def _render_signals(self, payload: dict[str, Any]) -> None:
+        rollup = payload.get("rollup")
+        self._signals_rollup.configure(text=signals_rollup_line(rollup))
+        self._signals_tallies.configure(text=signals_tally_line(rollup))
+        scores = payload.get("scores") or {}
+        tree = self._signals_tree
+        tree.delete(*tree.get_children())
+        ordered = sorted(
+            scores.values(),
+            key=lambda s: (s.get("percentile") is None, -(s.get("percentile") or 0)),
+        )
+        for score in ordered:
+            symbol, pct, composite = signal_holding_row(score)
+            parent = tree.insert(
+                "", "end", text=symbol, values=("composite (percentile in fund)", pct, composite)
+            )
+            for label, value, weight in signal_component_rows(score):
+                tree.insert(parent, "end", text="", values=(label, value, weight))
+        # Score column in the main holdings table (§4.3).
+        for item in self._tree.get_children():
+            values = list(self._tree.item(item, "values"))
+            symbol = values[0]
+            values[6] = signal_score_cell(scores.get(symbol))
+            self._tree.item(item, values=values)
+
     # -- poll loop + UISink implementation ----------------------------------
 
     def _poll(self) -> None:
         try:
             drain_scoped(
                 self._queue.get_nowait,
-                sinks={"analyze": self, "compare": _CompareSink(self)},
+                sinks={
+                    "analyze": self,
+                    "compare": _CompareSink(self),
+                    "signals": _SignalsSink(self),
+                },
                 current_ids={
                     "analyze": self._run_id,
                     "compare": self._compare_run_id,
+                    "signals": self._signals_run_id,
                 },
             )
         finally:
@@ -872,6 +1102,17 @@ class FundAnalyzerApp(ctk.CTk):
         self._analyze_btn.configure(state="normal")
         self._export_btn.configure(state="normal")
         self._report_btn.configure(state="normal")
+        # Fresh run → fresh signals: previous scores no longer apply.
+        self._signals_fetch_btn.configure(state="normal")
+        self._signals_confirm_pending = False
+        self._signals_run_id += 1  # supersede any in-flight signal fetch
+        self._signals_tree.delete(*self._signals_tree.get_children())
+        self._signals_rollup.configure(text="")
+        self._signals_tallies.configure(text="")
+        self._signals_status.configure(
+            text="Fetch signals to score these holdings (uses FMP credits).",
+            text_color=PANEL_FG,
+        )
         try:
             self._refresh_history()  # keep the History tab's fund list warm
         except Exception:  # noqa: BLE001 — history must never break a run
@@ -965,6 +1206,7 @@ class FundAnalyzerApp(ctk.CTk):
                     fmt_money(target),
                     fmt_upside(upside),
                     marker,
+                    "",  # Score — filled when signals are fetched
                 ),
                 tags=tags,
             )
