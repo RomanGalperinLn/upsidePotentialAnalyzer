@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 import traceback
 
@@ -242,6 +243,78 @@ def _screen_main(argv: list[str]) -> int:
         return 1
 
 
+def _report_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer report QQQ [...]`` — full research report (§14.5)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer report",
+        description="Build a self-contained HTML research report for a fund.",
+    )
+    parser.add_argument("fund", help="fund ticker, e.g. QQQ")
+    parser.add_argument("--benchmarks", nargs="+", metavar="SYM",
+                        help="override benchmark selection (e.g. SPY IWM)")
+    parser.add_argument("--window", default=None,
+                        help="performance window: 3M/6M/YTD/1Y/3Y/5Y (default from config)")
+    parser.add_argument("--out", metavar="PATH", help="output file (default {FUND}_{date}_report.html)")
+    parser.add_argument("--top", type=int, default=10, metavar="N",
+                        help="holdings to analyze when the fund has no full holdings file")
+    parser.add_argument("--depth", metavar="SPEC", help="issuer-holdings depth, e.g. top25 or 0.9")
+    parser.add_argument("--no-signals", action="store_true", help="skip the signals section")
+    parser.add_argument("--appendix", action="store_true",
+                        help="also write a CSV of the holdings table")
+    parser.add_argument("--open", action="store_true", dest="open_after",
+                        help="open the report in your browser when done")
+    parser.add_argument("--yes", action="store_true", help="skip the data-cost confirmation")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import default_report_filename, generate_report
+
+        print(f"Building report for {args.fund.upper()} — this fetches market data…")
+        outcome = generate_report(
+            args.fund,
+            benchmarks=args.benchmarks,
+            window=args.window,
+            include_signals=not args.no_signals,
+            confirm_over_budget=args.yes,
+            top_n=args.top,
+            depth=_parse_depth(args.depth),
+            progress=lambda i, n, label: print(f"  [{i}] {label}", flush=True)
+            if args.verbose else None,
+        )
+        if not outcome.get("available"):
+            print(f"Error: {outcome.get('reason')}", file=sys.stderr)
+            if outcome.get("over_budget"):
+                print("Re-run with --yes to confirm.", file=sys.stderr)
+            return 1
+        path = args.out or default_report_filename(outcome["fund"])
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(outcome["html"])
+        print(f"Report written to {path} ({outcome.get('calls', 0)} data requests)")
+        if args.appendix:
+            csv_path = str(path).rsplit(".", 1)[0] + "_holdings.csv"
+            report.write_csv_from_result(outcome["data"], csv_path)
+            print(f"Appendix written to {csv_path}")
+        if args.open_after:
+            import webbrowser
+
+            webbrowser.open(f"file://{os.path.abspath(path)}")
+        return 0
+    except (ValueError, core.FundAnalyzerError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Unexpected error: {exc} (re-run with --verbose)", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI; returns the process exit code."""
     argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -249,6 +322,8 @@ def main(argv: list[str] | None = None) -> int:
         return _overlap_main(argv[1:])
     if argv and argv[0] == "screen":
         return _screen_main(argv[1:])
+    if argv and argv[0] == "report":
+        return _report_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:

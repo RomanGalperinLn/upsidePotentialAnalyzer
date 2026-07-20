@@ -551,6 +551,205 @@ def run_screen(
     }
 
 
+def estimate_report_calls(n_holdings: int, n_benchmarks: int) -> int:
+    """Upper-bound market-data calls for a full report (§2 cost governor).
+
+    Per holding: history + fundamentals + dividends (3). Per benchmark:
+    history + meta (2). Plus the fund's own history, meta and dividends.
+    Cache hits reduce the real count; this is the pre-flight worst case.
+    """
+    return n_holdings * 3 + n_benchmarks * 2 + 3
+
+
+def generate_report(
+    fund: str,
+    benchmarks: Sequence[str] | None = None,
+    window: str | None = None,
+    include_signals: bool = True,
+    progress: Callable[[int, int, str], None] | None = None,
+    confirm_over_budget: bool = False,
+    top_n: int = 10,
+    depth: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Fetch everything a research report needs and build it (§14).
+
+    Returns ``{"available": True, "html": str, "data": dict, "calls": int}``
+    or ``{"available": False, "reason": ..., "over_budget": bool}``. All
+    network access happens here; :mod:`fund_analyzer.report.builder` stays
+    pure. Expected failures surface as :class:`ValueError`.
+    """
+    import datetime as _dt
+
+    from .benchmarks import select_benchmarks
+    from .providers.marketdata import MarketDataProvider
+    from .report import builder
+
+    config = get_config()
+    window = window or str(getattr(config, "perf_window", "1Y"))
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+
+    steps: list[str] = []
+    completed = {"n": 0}
+
+    def step(label: str) -> None:
+        completed["n"] += 1
+        if progress is not None:
+            try:
+                progress(completed["n"], max(len(steps), completed["n"]), label)
+            except Exception:
+                log.debug("report progress callback raised", exc_info=True)
+
+    try:
+        ticker = normalize_ticker(fund)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    # 1. Core analysis (holdings + upside) — reuses the whole v1/v2 pipeline.
+    step(f"Analyzing {ticker} holdings")
+    analysis = analyze_fund(
+        ticker, top_n=top_n, depth=depth, max_workers=config.max_workers
+    )
+    rows_ext = [
+        r for r in analysis.get("rows_ext", [])
+        if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
+    ]
+
+    # 2. Fund metadata drives benchmark selection.
+    step("Fetching fund metadata")
+    meta = market.get_fund_meta(ticker) or {}
+    override = benchmarks or _configured_benchmarks(config, ticker)
+    selected = select_benchmarks(ticker, meta, override=override)
+
+    estimate = estimate_report_calls(len(rows_ext), len(selected))
+    if estimate > config.fmp_call_budget and not confirm_over_budget:
+        return {
+            "available": False,
+            "over_budget": True,
+            "estimated_calls": estimate,
+            "budget": config.fmp_call_budget,
+            "reason": (
+                f"A full report for {ticker} needs roughly {estimate} data "
+                f"requests (>{config.fmp_call_budget} budget) — confirm to "
+                "proceed. Cached data reduces the real count."
+            ),
+        }
+
+    # 3. Price history: fund, benchmarks, and every analyzed holding.
+    history: dict[str, Any] = {}
+    step(f"Fetching {ticker} price history")
+    fund_history = market.get_price_history(ticker)
+    if fund_history:
+        history[ticker] = fund_history
+    benchmark_meta: dict[str, Any] = {}
+    for benchmark in selected:
+        step(f"Fetching {benchmark.symbol} history")
+        series = market.get_price_history(benchmark.symbol)
+        if series:
+            history[benchmark.symbol] = series
+        benchmark_meta[benchmark.symbol] = market.get_fund_meta(benchmark.symbol) or {}
+
+    holding_history: dict[str, Any] = {}
+    fundamentals: dict[str, Any] = {}
+    dividends: dict[str, Any] = {}
+
+    def fetch_holding(row: dict[str, Any]) -> tuple[str, Any, Any, Any]:
+        symbol = row["symbol"]
+        return (
+            symbol,
+            market.get_price_history(symbol, period="2y"),
+            market.get_fundamentals(symbol),
+            market.get_dividends(symbol, price=row.get("price")),
+        )
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=max(1, min(4, config.max_workers))) as pool:
+        for symbol, series, fundamental, dividend in pool.map(fetch_holding, rows_ext):
+            step(f"Fetching {symbol}")
+            if series:
+                holding_history[symbol] = series
+            if fundamental:
+                fundamentals[symbol] = fundamental
+            if dividend:
+                dividends[symbol] = dividend
+
+    step("Fetching fund distributions")
+    fund_dividends = market.get_dividends(ticker)
+    if fund_dividends:
+        dividends[ticker] = fund_dividends
+
+    # 4. Benchmark-level weighted fundamentals, for the fund-vs-benchmark table.
+    benchmark_fundamentals: dict[str, Any] = {}
+    primary = selected[0].symbol if selected else None
+    if primary:
+        step(f"Fetching {primary} fundamentals")
+        benchmark_fundamentals[primary] = market.get_fundamentals(primary) or {}
+
+    # 5. Signals (v3) — optional, uses its own source and cost rules.
+    signals: dict[str, Any] = {"available": False, "reason": "Signals not requested."}
+    if include_signals:
+        step("Scoring signals")
+        try:
+            signals = fetch_signals(analysis, confirm_over_budget=True)
+        except Exception:
+            log.debug("signals unavailable for report", exc_info=True)
+            signals = {"available": False, "reason": "Signal data unavailable."}
+
+    bundle = {
+        "fund": ticker,
+        "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "analysis": analysis,
+        "signals": signals,
+        "fund_meta": meta,
+        "benchmarks": selected,
+        "history": history,
+        "holding_history": holding_history,
+        "fundamentals": fundamentals,
+        "dividends": dividends,
+        "benchmark_meta": benchmark_meta,
+        "benchmark_fundamentals": benchmark_fundamentals,
+        "config": {
+            "perf_window": window,
+            "return_frequency": getattr(config, "return_frequency", "weekly"),
+            "risk_free_annual": getattr(config, "risk_free_annual", 0.04),
+            "var_horizon_days": getattr(config, "var_horizon_days", 5),
+            "chart_dpi": getattr(config, "chart_dpi", 150),
+        },
+    }
+    step("Building report")
+    data = builder.compute_report(bundle)
+    sections = getattr(config, "report_sections", None) or None
+    html_text = builder.render_html(data, sections)
+    return {
+        "available": True,
+        "html": html_text,
+        "data": data,
+        "calls": market.call_count,
+        "fund": ticker,
+    }
+
+
+def _configured_benchmarks(config: Config, ticker: str) -> list[str] | None:
+    """Per-fund or global benchmark override from config (§3.2)."""
+    configured = getattr(config, "benchmarks", None)
+    if not configured:
+        return None
+    if isinstance(configured, dict):
+        entry = configured.get(ticker) or configured.get("*")
+        return [str(s) for s in entry] if entry else None
+    if isinstance(configured, list):
+        return [str(s) for s in configured]
+    return None
+
+
+def default_report_filename(fund: str) -> str:
+    """``{FUND}_{YYYY-MM-DD}_report.html`` (§14.1)."""
+    import datetime as _dt
+
+    return f"{fund}_{_dt.date.today().isoformat()}_report.html"
+
+
 def screen_criteria_from_simple(
     insider_buying: bool = False,
     inst_rising: bool = False,

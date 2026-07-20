@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .core import (
+from ..core import (
     DISPERSION_THRESHOLD,
     FLAG_FEW_ANALYSTS,
     FLAG_SUSPECT,
@@ -324,7 +324,7 @@ def render_overlap(overlap: dict[str, Any], max_rows: int = 25) -> str:
 
 def render_screen(outcome: dict[str, Any], limit: int = 40) -> str:
     """Plain-text screener output (§5.5) — same content as the tab."""
-    from .core import SIGNALS_CAVEAT
+    from ..core import SIGNALS_CAVEAT
 
     lines = [
         f"Screened {outcome['universe_size']} unique holdings across "
