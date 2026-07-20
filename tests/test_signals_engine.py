@@ -64,12 +64,19 @@ def _result(n=2):
 
 
 class TestFetchSignals:
-    def test_no_key_degrades_with_reason(self, config, monkeypatch, tmp_path):
+    def test_explicit_fmp_without_key_degrades_with_reason(
+        self, config, monkeypatch, tmp_path
+    ):
+        # Demanding FMP without a key is an honest failure. (Plain "no key"
+        # now falls back to the FREE Yahoo source — selection logic is
+        # covered in test_yahoo_signals.TestSourceSelection, and the
+        # end-to-end free path in TestEngineWithFreeSource.)
         monkeypatch.delenv("FMP_API_KEY", raising=False)
         config.fmp_api_key = ""
+        config.signals_provider = "fmp"
         payload = fetch_signals(_result(), history_db=tmp_path / "h.db")
         assert payload["available"] is False
-        assert "add an FMP key" in payload["reason"]
+        assert "no FMP key is configured" in payload["reason"]
 
     def test_over_budget_requires_confirmation(self, config, tmp_path):
         config.fmp_call_budget = 3  # 2 symbols × 8 calls = 16 > 3

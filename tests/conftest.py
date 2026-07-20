@@ -5,7 +5,30 @@ from __future__ import annotations
 import copy
 from dataclasses import dataclass, field
 
+import pytest
+
 from fund_analyzer.core import Holding, HoldingsUnavailableError, UpsideQuote
+
+
+@pytest.fixture(autouse=True)
+def _block_real_yfinance(monkeypatch):
+    """Fail loudly if a test constructs a real ``yfinance.Ticker``.
+
+    The suite must be fully offline. Tests that exercise Yahoo code paths
+    patch ``yf.Ticker`` (or inject a ticker factory) themselves, which
+    overrides this guard for their duration. Without it, a code path that
+    silently falls back to live Yahoo — as the key-free signals provider
+    does — turns into a slow, flaky, network-dependent test run.
+    """
+    import yfinance
+
+    def _blocked(*args, **kwargs):  # pragma: no cover - only on misuse
+        raise AssertionError(
+            "Test attempted a real yfinance network call. Patch yf.Ticker or "
+            "inject a fake client/ticker_factory instead."
+        )
+
+    monkeypatch.setattr(yfinance, "Ticker", _blocked)
 
 
 def equity_quote(

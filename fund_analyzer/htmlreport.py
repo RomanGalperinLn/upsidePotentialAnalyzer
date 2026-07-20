@@ -77,10 +77,10 @@ def _signals_section(signals: dict[str, Any]) -> list[str]:
         + ".<br>"
     )
     parts.append(
-        "Sources: analyst/insider/institutional/fundamentals via Financial "
-        "Modeling Prep (TipRanks-partnership fields labeled inline); insider "
-        "is Form-4 lagged; 13F is quarterly, lagged ~45 days (as-of dates in "
-        "each row). Composite = renormalized weighted mean of AVAILABLE "
+        f"Data source: {_esc(signals.get('source', 'unknown'))}. Insider data "
+        "originates in SEC Form 4 filings (lagged by filing date); "
+        "institutional data is quarterly and lagged ~45 days (as-of dates "
+        "shown per row). Composite = renormalized weighted mean of AVAILABLE "
         "components; missing data shows as n/a, never imputed. Headline is "
         "each holding's percentile within this fund.<br>"
     )

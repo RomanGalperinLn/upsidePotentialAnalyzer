@@ -209,10 +209,13 @@ class TestRunScreen:
         assert row["upside"] == pytest.approx(0.20)
         assert row["breakdown"] is not None  # reconstructable (§1.1)
 
-    def test_no_key_raises_value_error(self, config, monkeypatch):
+    def test_explicit_fmp_without_key_raises(self, config, monkeypatch):
+        # Plain "no key" now screens via the free Yahoo source; only an
+        # explicit signals_provider="fmp" without a key is an error.
         monkeypatch.delenv("FMP_API_KEY", raising=False)
         config.fmp_api_key = ""
-        with pytest.raises(ValueError, match="add an FMP key"):
+        config.signals_provider = "fmp"
+        with pytest.raises(ValueError, match="no FMP key is configured"):
             run_screen(["QQQ"], [], holdings_chain=self._chain())
 
 
