@@ -208,11 +208,31 @@ Prebuilt Windows executable: see [Building the Windows app](#building-the-window
 
 ## v3: Signal scoring & cross-fund screener (FMP-powered)
 
-TipRanks-style signals with the black box removed. Requires a
-[Financial Modeling Prep](https://site.financialmodelingprep.com/) API key:
-put it in `config.json` as `"fmp_api_key"` or set `FMP_API_KEY`. **Without a
-key every v3 feature degrades to "unavailable — add an FMP key" and v1/v2
-behavior is untouched.**
+TipRanks-style signals with the black box removed — and **no API key
+required**.
+
+**Two signal sources, selected by `"signals_provider"` in `config.json`:**
+
+| Value | Source | Key | Notes |
+|---|---|---|---|
+| `"auto"` *(default)* | FMP if a key exists, else Yahoo | optional | recommended |
+| `"yahoo"` | Yahoo Finance via yfinance | **none** | free, unmetered, already a dependency |
+| `"fmp"` | [Financial Modeling Prep](https://site.financialmodelingprep.com/) | required | richer data, TipRanks-partnership fields |
+
+Out of the box (no key, no setup) the **free Yahoo source** powers all five
+sub-scores: analyst recommendation counts, a 6-month insider aggregate (from
+SEC Form 4 filings), institutional position direction across the top
+disclosed holders, fundamentals, and 200-day momentum. It is unmetered, so
+the FMP call-budget governor doesn't apply to it. Honest differences vs FMP,
+surfaced in the UI rather than papered over: insider volumes are **share
+counts** (not USD), the insider window is Yahoo's fixed **6 months**,
+institutional direction covers the **~10 largest disclosed holders rather
+than the full 13F universe**, and there are **no TipRanks fields** (none are
+fabricated). Every signal surface names the source in use.
+
+Adding an FMP key later upgrades the data with zero code changes — and
+`"targets_providers": ["fmp", "yahoo"]` additionally cross-validates
+consensus targets, flagging `‡` when the two sources diverge >10% of price.
 
 **Honesty constraints (enforced in code, not decoration):** every composite
 is reconstructable by hand from its shown components, raw inputs, and weight
@@ -255,7 +275,8 @@ key. All paths live in one editable table (`ENDPOINTS` in
 `fund_analyzer/providers/fmp.py`), follow FMP's published `/stable` docs, and
 plan-gated endpoints disable themselves gracefully at runtime.
 
-**v3 config keys:** `fmp_api_key` (str), `fmp_rate_limit` (calls/min, 30),
+**v3 config keys:** `signals_provider` (`auto`|`yahoo`|`fmp`),
+`fmp_api_key` (str), `fmp_rate_limit` (calls/min, 30),
 `fmp_call_budget` (250), `signal_weights` (per-component, renormalized over
 available), `enable_momentum` (bool), `signal_ttls_hours`
 (grades/insider/institutional/fundamentals), `saved_screens`

@@ -1273,7 +1273,15 @@ class FundAnalyzerApp(ctk.CTk):
         if self._result is not None:
             self._result["signals"] = payload  # additive key
         self._render_signals(payload)
-        self._signals_status.configure(text="Signals loaded.", text_color=PANEL_FG)
+        source = payload.get("source", "unknown source")
+        cost = (
+            f" · {payload.get('actual_calls', 0)} API calls"
+            if payload.get("metered")
+            else " · free source, no API credits used"
+        )
+        self._signals_status.configure(
+            text=f"Signals loaded from {source}{cost}.", text_color=PANEL_FG
+        )
 
     def _on_signals_error(self, message: str) -> None:
         self._signals_fetch_btn.configure(state="normal")

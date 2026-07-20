@@ -34,6 +34,9 @@ class Config:
     holdings_ttl_hours: float = 24.0
     quote_ttl_minutes: float = 15.0
     # --- v3: FMP-powered signals -------------------------------------------
+    #: Signals source: "auto" (FMP when a key exists, else free Yahoo),
+    #: "yahoo" (always key-free), or "fmp" (require FMP).
+    signals_provider: str = "auto"
     fmp_api_key: str = ""  # or env FMP_API_KEY; never logged/exported
     fmp_rate_limit: int = 30  # calls per minute (conservative default)
     fmp_call_budget: int = 250  # screener runs above this require confirmation
@@ -70,6 +73,7 @@ _RAW_KEYS = {
     "dispersion_flag_threshold",
     "holdings_ttl_hours",
     "quote_ttl_minutes",
+    "signals_provider",
     "fmp_api_key",
     "fmp_rate_limit",
     "fmp_call_budget",

@@ -286,9 +286,58 @@ CALLS_PER_SYMBOL_BASE = 6
 CALLS_PER_SYMBOL_MOMENTUM = 2  # quote + price-target ride on one method
 
 SIGNALS_UNAVAILABLE_NO_KEY = (
-    "Signals unavailable — add an FMP key (fmp_api_key in config.json or "
-    "the FMP_API_KEY environment variable)."
+    "Signals unavailable — signals_provider is set to 'fmp' but no FMP key is "
+    "configured (fmp_api_key in config.json or the FMP_API_KEY environment "
+    "variable). Set signals_provider to 'auto' or 'yahoo' to use the free "
+    "key-less source instead."
 )
+
+
+def build_signals_client(config: Config, cache: Cache | None = None):
+    """Pick the signals source per config (§7): FMP, free Yahoo, or auto.
+
+    ``auto`` (default) uses FMP when a key is configured — its data is richer
+    and includes TipRanks-partnership fields — and otherwise falls back to
+    the key-free yfinance-backed provider so every v3 feature works out of
+    the box. Returns None only when 'fmp' is demanded without a key.
+    """
+    mode = str(getattr(config, "signals_provider", "auto") or "auto").lower()
+    store = cache if cache is not None else Cache()
+    if mode in ("auto", "fmp"):
+        client = build_fmp_client(config, store)
+        if client is not None:
+            return client
+        if mode == "fmp":
+            return None  # explicitly demanded FMP, no key → honest failure
+    from .providers.yahoo_signals import YahooSignalsProvider
+
+    hours = config.signal_ttls_hours or {}
+
+    def _ttl(name: str, default_hours: float) -> float:
+        try:
+            return float(hours.get(name, default_hours)) * 3600.0
+        except (TypeError, ValueError):
+            return default_hours * 3600.0
+
+    return YahooSignalsProvider(
+        cache=store,
+        ttls={
+            "grades": _ttl("grades", 6.0),
+            "insider": _ttl("insider", 12.0),
+            "institutional": _ttl("institutional", 24.0),
+            "fundamentals": _ttl("fundamentals", 24.0),
+        },
+    )
+
+
+def _client_source(client: Any) -> str:
+    """Human label for whichever signals source is in use (§6 disclosure)."""
+    return getattr(client, "source_name", "Financial Modeling Prep (API key)")
+
+
+def _is_metered(client: Any) -> bool:
+    """True when the source meters credits (FMP) — drives the cost governor."""
+    return bool(getattr(client, "metered", True))
 
 
 def estimate_signal_calls(n_symbols: int, enable_momentum: bool) -> int:
@@ -395,7 +444,7 @@ def run_screen(
 
     config = get_config()
     if client is None:
-        client = build_fmp_client(config)
+        client = build_signals_client(config)
     if client is None or not client.available():
         raise ValueError(SIGNALS_UNAVAILABLE_NO_KEY)
 
@@ -419,7 +468,7 @@ def run_screen(
 
     universe = build_universe(fund_holdings)
     estimate = estimate_signal_calls(len(universe), enable_momentum=True)
-    if estimate > config.fmp_call_budget and not confirm_over_budget:
+    if _is_metered(client) and estimate > config.fmp_call_budget and not confirm_over_budget:
         return {
             "available": False,
             "over_budget": True,
@@ -476,6 +525,8 @@ def run_screen(
         "caveat": SIGNALS_CAVEAT,
         "weights": dict(config.signal_weights),
         "actual_calls": client.call_count,
+        "source": _client_source(client),
+        "metered": _is_metered(client),
         "rows": [
             {
                 "symbol": r.symbol,
@@ -564,7 +615,7 @@ def fetch_signals(
 
     config = get_config()
     if client is None:
-        client = build_fmp_client(config)
+        client = build_signals_client(config)
     if client is None or not client.available():
         return {"available": False, "reason": SIGNALS_UNAVAILABLE_NO_KEY}
 
@@ -574,7 +625,9 @@ def fetch_signals(
         if "non-equity" not in (r.get("flags") or []) and r.get("symbol")
     ]
     estimate = estimate_signal_calls(len(rows_ext), config.enable_momentum)
-    if estimate > config.fmp_call_budget and not confirm_over_budget:
+    # Cost governor applies only to metered sources; the free Yahoo source
+    # consumes no credits, so gating it would be theatre.
+    if _is_metered(client) and estimate > config.fmp_call_budget and not confirm_over_budget:
         return {
             "available": False,
             "over_budget": True,
@@ -636,6 +689,8 @@ def fetch_signals(
         "weights": dict(config.signal_weights),
         "momentum_enabled": config.enable_momentum,
         "actual_calls": client.call_count,
+        "source": _client_source(client),  # §6: always disclose the source
+        "metered": _is_metered(client),
     }
 
 
