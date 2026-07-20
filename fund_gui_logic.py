@@ -598,6 +598,83 @@ def compare_chart_series(
     return labels, weight_a, weight_b, overlap_part
 
 
+# --- v3 Screener tab (§5) -----------------------------------------------------
+
+SCREENER_COLUMNS = (
+    ("symbol", "Symbol"),
+    ("funds", "Funds"),
+    ("aggregate_weight", "Agg wt"),
+    ("upside", "Upside"),
+    ("percentile", "Pctile"),
+    ("insider", "Insider"),
+    ("institutional", "Inst"),
+    ("sector", "Sector"),
+)
+
+
+def screener_row_values(row: dict[str, Any]) -> tuple[str, ...]:
+    """Display cells for one screener row (n/a stays visibly n/a)."""
+    def num(value: Any, spec: str) -> str:
+        return format(value, spec) if value is not None else "n/a"
+
+    return (
+        str(row.get("symbol", "")),
+        "+".join(row.get("funds") or []),
+        f"{(row.get('aggregate_weight') or 0.0) * 100.0:.2f}%",
+        num(row.get("upside"), "+.1%"),
+        num(row.get("percentile"), ".0f"),
+        num(row.get("insider"), "+.2f"),
+        num(row.get("institutional"), "+.2f"),
+        str(row.get("sector") or "—"),
+    )
+
+
+def screener_sort_rows(
+    rows: list[dict[str, Any]], field: str, descending: bool = True
+) -> list[dict[str, Any]]:
+    """Sort display rows by any column; missing values always last."""
+    def key(row: dict[str, Any]):
+        value = row.get(field)
+        if field == "funds":
+            value = len(row.get("funds") or [])
+        missing = value is None
+        if isinstance(value, str):
+            return (missing, value)
+        rank = -(value or 0) if descending else (value or 0)
+        return (missing, rank)
+
+    return sorted(rows, key=key)
+
+
+def screener_csv_text(outcome: dict[str, Any]) -> str:
+    """CSV export of a screener result (raw values, §5.3)."""
+    buffer = io.StringIO()
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(
+        ["symbol", "funds", "aggregate_weight", "upside", "percentile",
+         "analyst", "insider", "institutional", "fundamentals", "momentum",
+         "sector", "market_cap"]
+    )
+    for row in outcome.get("rows") or []:
+        writer.writerow(
+            [
+                row.get("symbol"),
+                "+".join(row.get("funds") or []),
+                _csv_num(row.get("aggregate_weight")),
+                _csv_num(row.get("upside")),
+                _csv_num(row.get("percentile")),
+                _csv_num(row.get("analyst")),
+                _csv_num(row.get("insider")),
+                _csv_num(row.get("institutional")),
+                _csv_num(row.get("fundamentals")),
+                _csv_num(row.get("momentum")),
+                row.get("sector") or "",
+                _csv_num(row.get("market_cap")),
+            ]
+        )
+    return buffer.getvalue()
+
+
 # --- Run-over-run delta display (§3.4) -------------------------------------
 
 

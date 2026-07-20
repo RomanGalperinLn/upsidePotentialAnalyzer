@@ -134,6 +134,29 @@ def load_config(path: str | Path | None = None) -> Config:
     return config
 
 
+def save_saved_screens(
+    screens: list[Any], path: str | Path | None = None
+) -> bool:
+    """Persist saved_screens into config.json, preserving all other keys.
+
+    Read-modify-write on the JSON file itself so hand-edits survive.
+    Returns success; failures log and return False (never crash)."""
+    target = Path(path) if path is not None else config_path()
+    try:
+        raw: dict[str, Any] = {}
+        if target.exists():
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        raw["saved_screens"] = screens
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        return True
+    except (OSError, ValueError):
+        log.warning("could not persist saved screens to %s", target, exc_info=True)
+        return False
+
+
 def _write_defaults(target: Path, defaults: Config) -> None:
     try:
         target.parent.mkdir(parents=True, exist_ok=True)

@@ -74,6 +74,10 @@ from fund_gui_logic import (  # noqa: E402
     progress_message,
     row_marker,
     row_marker_ext,
+    SCREENER_COLUMNS,
+    screener_csv_text,
+    screener_row_values,
+    screener_sort_rows,
     signal_component_rows,
     signal_holding_row,
     signal_score_cell,
@@ -183,6 +187,22 @@ class _SignalsSink:
         self._app._on_signals_error(message)
 
 
+class _ScreenerSink:
+    """UISink adapter routing 'screener'-scope messages to the Screener tab."""
+
+    def __init__(self, app: "FundAnalyzerApp") -> None:
+        self._app = app
+
+    def on_progress(self, i: int, n: int, symbol: str) -> None:
+        self._app._on_screener_progress(i, n, symbol)
+
+    def on_done(self, outcome: dict) -> None:
+        self._app._on_screener_done(outcome)
+
+    def on_error(self, message: str) -> None:
+        self._app._on_screener_error(message)
+
+
 class _CompareSink:
     """UISink adapter routing 'compare'-scope messages to the Compare tab."""
 
@@ -244,9 +264,13 @@ class FundAnalyzerApp(ctk.CTk):
         self._tabs.grid(row=0, column=0, sticky="nsew", padx=8, pady=8)
         analyze_tab = self._tabs.add("Analyze")
         compare_tab = self._tabs.add("Compare")
+        screener_tab = self._tabs.add("Screener")
         history_tab = self._tabs.add("History")
         self._compare_run_id = 0  # independent guard for the Compare tab
         self._compare_result: dict[str, Any] | None = None
+        self._screener_run_id = 0
+        self._screener_outcome: dict[str, Any] | None = None
+        self._screener_confirm_pending = False
 
         # Analyze tab keeps the v1 three-row layout (middle row grows);
         # row 2 is the collapsible v3 Signals panel, bottom block moves to 3.
@@ -263,6 +287,7 @@ class FundAnalyzerApp(ctk.CTk):
         self._build_figure()
 
         self._build_compare_tab(compare_tab)
+        self._build_screener_tab(screener_tab)
         self._build_history_tab(history_tab)
 
         self._entry.focus_set()
@@ -667,6 +692,225 @@ class FundAnalyzerApp(ctk.CTk):
     def _set_cmp_status(self, text: str, *, error: bool = False) -> None:
         self._cmp_status.configure(text=text, text_color=ERROR_FG if error else PANEL_FG)
 
+    def _build_screener_tab(self, parent: Any) -> None:
+        """Cross-fund signal screener (§5.4): off-thread, cost-governed."""
+        parent.grid_columnconfigure(0, weight=1)
+        parent.grid_rowconfigure(2, weight=1)
+
+        top = ctk.CTkFrame(parent)
+        top.grid(row=0, column=0, sticky="ew", padx=8, pady=(8, 4))
+        top.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(top, text="Funds:").grid(row=0, column=0, padx=(10, 4), pady=8)
+        self._scr_funds = ctk.CTkEntry(top, placeholder_text="e.g. QQQ VUG SPY")
+        self._scr_funds.grid(row=0, column=1, sticky="ew", padx=4, pady=8)
+        self._scr_run_btn = ctk.CTkButton(top, text="Run screen", width=100, command=self._on_run_screen)
+        self._scr_run_btn.grid(row=0, column=2, padx=4, pady=8)
+        ctk.CTkButton(
+            top, text="Export CSV", width=100, command=self._on_screener_export
+        ).grid(row=0, column=3, padx=4, pady=8)
+        ctk.CTkButton(
+            top, text="About these signals", width=140, fg_color="transparent",
+            border_width=1, command=self._show_signals_about,
+        ).grid(row=0, column=4, padx=(4, 10), pady=8)
+
+        crit = ctk.CTkFrame(parent)
+        crit.grid(row=1, column=0, sticky="ew", padx=8, pady=4)
+        self._scr_insider = ctk.CTkCheckBox(crit, text="Net insider buying")
+        self._scr_insider.grid(row=0, column=0, padx=10, pady=6)
+        self._scr_inst = ctk.CTkCheckBox(crit, text="Rising institutional")
+        self._scr_inst.grid(row=0, column=1, padx=10, pady=6)
+        ctk.CTkLabel(crit, text="Min upside %:").grid(row=0, column=2, padx=(14, 2))
+        self._scr_upside = ctk.CTkEntry(crit, width=60, placeholder_text="10")
+        self._scr_upside.grid(row=0, column=3, padx=2)
+        ctk.CTkLabel(crit, text="Min percentile:").grid(row=0, column=4, padx=(14, 2))
+        self._scr_pctile = ctk.CTkEntry(crit, width=60, placeholder_text="50")
+        self._scr_pctile.grid(row=0, column=5, padx=2)
+        ctk.CTkLabel(crit, text="Screen name:").grid(row=0, column=6, padx=(14, 2))
+        self._scr_name = ctk.CTkEntry(crit, width=110, placeholder_text="my-screen")
+        self._scr_name.grid(row=0, column=7, padx=2)
+        ctk.CTkButton(crit, text="Save", width=56, command=self._on_save_screen).grid(row=0, column=8, padx=4)
+        self._scr_saved = ctk.CTkOptionMenu(crit, values=["(saved screens)"], width=140, command=self._on_load_screen)
+        self._scr_saved.grid(row=0, column=9, padx=(4, 10))
+        self._refresh_saved_screens()
+
+        table_frame = ctk.CTkFrame(parent)
+        table_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=4)
+        table_frame.grid_rowconfigure(0, weight=1)
+        table_frame.grid_columnconfigure(0, weight=1)
+        columns = tuple(key for key, _label in SCREENER_COLUMNS)
+        self._scr_tree = ttk.Treeview(
+            table_frame, columns=columns, show="headings", style="Fund.Treeview"
+        )
+        for key, label in SCREENER_COLUMNS:
+            self._scr_tree.heading(
+                key, text=label, anchor="w",
+                command=lambda k=key: self._on_screener_sort(k),
+            )
+            self._scr_tree.column(key, width=90, stretch=(key in ("funds", "sector")))
+        scr_scroll = ttk.Scrollbar(table_frame, orient="vertical", command=self._scr_tree.yview)
+        self._scr_tree.configure(yscrollcommand=scr_scroll.set)
+        self._scr_tree.grid(row=0, column=0, sticky="nsew")
+        scr_scroll.grid(row=0, column=1, sticky="ns")
+
+        bottom = ctk.CTkFrame(parent)
+        bottom.grid(row=3, column=0, sticky="ew", padx=8, pady=(4, 8))
+        bottom.grid_columnconfigure(0, weight=1)
+        self._scr_status = ctk.CTkLabel(bottom, text="Screens the union of your funds' holdings — needs an FMP key.", anchor="w")
+        self._scr_status.grid(row=0, column=0, sticky="ew", padx=10, pady=(6, 0))
+        self._scr_caveat = ctk.CTkLabel(
+            bottom, text=SIGNALS_CAVEAT, anchor="w", justify="left",
+            wraplength=1000, text_color=MUTED_FG,
+        )
+        self._scr_caveat.grid(row=1, column=0, sticky="ew", padx=10, pady=(2, 6))
+
+    # -- Screener behavior ---------------------------------------------------
+
+    def _screener_criteria(self):
+        from fund_analyzer.engine import screen_criteria_from_simple
+
+        return screen_criteria_from_simple(
+            insider_buying=bool(self._scr_insider.get()),
+            inst_rising=bool(self._scr_inst.get()),
+            upside_min_pct=self._scr_upside.get().strip() or None,
+            percentile_min=self._scr_pctile.get().strip() or None,
+        )
+
+    def _on_run_screen(self) -> None:
+        funds = [f for f in self._scr_funds.get().replace(",", " ").split() if f]
+        if not funds:
+            self._scr_status.configure(text="Enter at least one fund ticker.", text_color=ERROR_FG)
+            return
+        try:
+            criteria = self._screener_criteria()
+        except Exception as exc:  # noqa: BLE001 — bad numeric entry etc.
+            self._scr_status.configure(text=str(exc), text_color=ERROR_FG)
+            return
+        self._screener_run_id += 1
+        run_id = self._screener_run_id
+        confirm = self._screener_confirm_pending
+        self._screener_confirm_pending = False
+        self._scr_run_btn.configure(state="disabled")
+        self._scr_status.configure(text="Screening…", text_color=PANEL_FG)
+        threading.Thread(
+            target=self._screener_worker, args=(funds, criteria, run_id, confirm),
+            daemon=True,
+        ).start()
+
+    def _screener_worker(self, funds, criteria, run_id: int, confirm: bool) -> None:
+        from fund_analyzer.engine import run_screen
+
+        def progress(i: int, n: int, symbol: str) -> None:
+            self._queue.put(progress_message(run_id, i, n, symbol, scope="screener"))
+
+        try:
+            outcome = run_screen(
+                funds, criteria, confirm_over_budget=confirm, progress=progress
+            )
+            self._queue.put(done_message(run_id, outcome, scope="screener"))
+        except Exception as exc:  # noqa: BLE001
+            log.exception("screener failed")
+            self._queue.put(error_message(run_id, augment_error(str(exc)), scope="screener"))
+
+    def _on_screener_progress(self, i: int, n: int, symbol: str) -> None:
+        self._scr_status.configure(text=f"Signals: {symbol} ({i}/{n})…", text_color=PANEL_FG)
+
+    def _on_screener_done(self, outcome: dict[str, Any]) -> None:
+        self._scr_run_btn.configure(state="normal")
+        if not outcome.get("available"):
+            if outcome.get("over_budget"):
+                self._screener_confirm_pending = True
+                self._scr_status.configure(
+                    text=f"{outcome.get('reason')}  Click 'Run screen' again to confirm.",
+                    text_color=WARNING_FG,
+                )
+            else:
+                self._scr_status.configure(text=str(outcome.get("reason")), text_color=ERROR_FG)
+            return
+        self._screener_outcome = outcome
+        self._fill_screener_table(outcome["rows"])
+        self._scr_status.configure(
+            text=(
+                f"{outcome['matched']} of {outcome['universe_size']} unique holdings "
+                f"match across {', '.join(outcome['funds'])} "
+                f"({outcome.get('actual_calls', 0)} FMP calls used)."
+            ),
+            text_color=PANEL_FG,
+        )
+
+    def _on_screener_error(self, message: str) -> None:
+        self._scr_run_btn.configure(state="normal")
+        self._scr_status.configure(text=message, text_color=ERROR_FG)
+
+    def _fill_screener_table(self, rows: list[dict[str, Any]]) -> None:
+        self._scr_tree.delete(*self._scr_tree.get_children())
+        for row in rows:
+            self._scr_tree.insert("", "end", values=screener_row_values(row))
+
+    def _on_screener_sort(self, field: str) -> None:
+        if self._screener_outcome is None:
+            return
+        rows = screener_sort_rows(self._screener_outcome["rows"], field)
+        self._screener_outcome["rows"] = rows
+        self._fill_screener_table(rows)
+
+    def _on_screener_export(self) -> None:
+        if self._screener_outcome is None:
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".csv", initialfile="screen_results.csv",
+            filetypes=[("CSV files", "*.csv"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as fh:
+                fh.write(screener_csv_text(self._screener_outcome))
+            self._scr_status.configure(text=f"Exported to {path}", text_color=PANEL_FG)
+        except OSError as exc:
+            self._scr_status.configure(text=f"Export failed: {exc}", text_color=ERROR_FG)
+
+    def _refresh_saved_screens(self) -> None:
+        from fund_analyzer.engine import get_config
+
+        names = [
+            s.get("name", "?") for s in get_config().saved_screens if isinstance(s, dict)
+        ]
+        self._scr_saved.configure(values=names or ["(saved screens)"])
+
+    def _on_save_screen(self) -> None:
+        from fund_analyzer.core import screen_to_dict
+        from fund_analyzer.engine import save_screen
+
+        name = self._scr_name.get().strip()
+        if not name:
+            self._scr_status.configure(text="Give the screen a name first.", text_color=ERROR_FG)
+            return
+        try:
+            save_screen(screen_to_dict(name, self._screener_criteria(), "all", "composite"))
+            self._refresh_saved_screens()
+            self._scr_status.configure(text=f"Saved screen '{name}'.", text_color=PANEL_FG)
+        except Exception as exc:  # noqa: BLE001
+            self._scr_status.configure(text=str(exc), text_color=ERROR_FG)
+
+    def _on_load_screen(self, name: str) -> None:
+        from fund_analyzer.engine import load_screen
+
+        saved = load_screen(name)
+        if not saved:
+            return
+        criteria = {c.get("field"): c for c in saved.get("criteria", [])}
+        self._scr_insider.select() if "insider" in criteria else self._scr_insider.deselect()
+        self._scr_inst.select() if "institutional" in criteria else self._scr_inst.deselect()
+        self._scr_upside.delete(0, "end")
+        if "upside" in criteria:
+            self._scr_upside.insert(0, f"{float(criteria['upside'].get('value', 0)) * 100:g}")
+        self._scr_pctile.delete(0, "end")
+        if "percentile" in criteria:
+            self._scr_pctile.insert(0, f"{criteria['percentile'].get('value', 0):g}")
+        self._scr_name.delete(0, "end")
+        self._scr_name.insert(0, name)
+        self._scr_status.configure(text=f"Loaded screen '{name}'.", text_color=PANEL_FG)
+
     def _build_history_tab(self, parent: Any) -> None:
         parent.grid_columnconfigure(0, weight=1)
         parent.grid_rowconfigure(1, weight=1)
@@ -1070,11 +1314,13 @@ class FundAnalyzerApp(ctk.CTk):
                     "analyze": self,
                     "compare": _CompareSink(self),
                     "signals": _SignalsSink(self),
+                    "screener": _ScreenerSink(self),
                 },
                 current_ids={
                     "analyze": self._run_id,
                     "compare": self._compare_run_id,
                     "signals": self._signals_run_id,
+                    "screener": self._screener_run_id,
                 },
             )
         finally:

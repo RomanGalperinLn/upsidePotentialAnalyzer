@@ -165,11 +165,90 @@ def _overlap_main(argv: list[str]) -> int:
         return 1
 
 
+def _screen_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer screen --funds QQQ VUG …`` (§5.5)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer screen",
+        description="Screen the union of your funds' holdings by signals (FMP).",
+    )
+    parser.add_argument("--funds", nargs="+", metavar="TICKER", help="funds whose holdings form the universe")
+    parser.add_argument("--insider-buying", action="store_true", help="net insider buying > 0")
+    parser.add_argument("--inst", choices=["rising", "falling"], help="institutional QoQ direction")
+    parser.add_argument("--upside-min", type=float, metavar="FRAC", help="minimum analyst upside (0.10 = 10%%)")
+    parser.add_argument("--composite-min", type=float, metavar="PCT", help="minimum within-universe percentile (0-100)")
+    parser.add_argument("--sector", help="sector contains (case-insensitive)")
+    parser.add_argument("--include-na", action="store_true", help="let rows missing a filtered value pass")
+    parser.add_argument("--sort", default="composite", help="sort field (default composite)")
+    parser.add_argument("--limit", type=int, default=40, help="max rows printed")
+    parser.add_argument("--yes", action="store_true", help="skip the call-budget confirmation")
+    parser.add_argument("--save", metavar="NAME", help="save these criteria as a named screen")
+    parser.add_argument("--load", metavar="NAME", help="load a saved screen (criteria flags ignored)")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .core import Criterion, screen_from_dict, screen_to_dict
+        from .engine import load_screen, run_screen, save_screen
+
+        match, sort = "all", args.sort
+        if args.load:
+            saved = load_screen(args.load)
+            if saved is None:
+                print(f"Error: no saved screen named '{args.load}'.", file=sys.stderr)
+                return 1
+            _name, criteria, match, sort = screen_from_dict(saved)
+        else:
+            criteria = []
+            if args.insider_buying:
+                criteria.append(Criterion("insider", ">", 0.0, args.include_na))
+            if args.inst:
+                op = ">" if args.inst == "rising" else "<"
+                criteria.append(Criterion("institutional", op, 0.0, args.include_na))
+            if args.upside_min is not None:
+                criteria.append(Criterion("upside", ">=", args.upside_min, args.include_na))
+            if args.composite_min is not None:
+                criteria.append(Criterion("percentile", ">=", args.composite_min, args.include_na))
+            if args.sector:
+                criteria.append(Criterion("sector", "contains", args.sector, args.include_na))
+        if not args.funds:
+            print("Error: --funds is required (e.g. --funds QQQ VUG).", file=sys.stderr)
+            return 1
+        outcome = run_screen(
+            args.funds, criteria, match=match, sort=sort,
+            confirm_over_budget=args.yes,
+        )
+        if not outcome.get("available"):
+            print(f"Error: {outcome.get('reason')}", file=sys.stderr)
+            if outcome.get("over_budget"):
+                print("Re-run with --yes to confirm the call cost.", file=sys.stderr)
+            return 1
+        if args.save:
+            save_screen(screen_to_dict(args.save, criteria, match, sort))
+            print(f"Saved screen '{args.save}'.")
+        print(report.render_screen(outcome, limit=args.limit))
+        return 0
+    except (ValueError, core.FundAnalyzerError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Unexpected error: {exc} (re-run with --verbose)", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI; returns the process exit code."""
     argv = list(sys.argv[1:]) if argv is None else list(argv)
     if argv and argv[0] == "overlap":
         return _overlap_main(argv[1:])
+    if argv and argv[0] == "screen":
+        return _screen_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:
