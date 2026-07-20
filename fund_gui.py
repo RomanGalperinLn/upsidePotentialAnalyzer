@@ -38,6 +38,7 @@ import customtkinter as ctk  # noqa: E402
 from fund_analyzer import analyze_fund  # noqa: E402
 from fund_analyzer.engine import (  # noqa: E402
     compare_funds,
+    default_report_filename,
     default_report_name,
     fetch_signals,
     history_runs,
@@ -187,6 +188,22 @@ class _SignalsSink:
         self._app._on_signals_error(message)
 
 
+class _ReportSink:
+    """UISink adapter routing 'report'-scope messages to the export flow."""
+
+    def __init__(self, app: "FundAnalyzerApp") -> None:
+        self._app = app
+
+    def on_progress(self, i: int, n: int, label: str) -> None:
+        self._app._on_report_progress(i, n, label)
+
+    def on_done(self, outcome: dict) -> None:
+        self._app._on_report_done(outcome)
+
+    def on_error(self, message: str) -> None:
+        self._app._on_report_error(message)
+
+
 class _ScreenerSink:
     """UISink adapter routing 'screener'-scope messages to the Screener tab."""
 
@@ -271,6 +288,8 @@ class FundAnalyzerApp(ctk.CTk):
         self._screener_run_id = 0
         self._screener_outcome: dict[str, Any] | None = None
         self._screener_confirm_pending = False
+        self._report_run_id = 0
+        self._report_confirm_pending = False
 
         # Analyze tab keeps the v1 three-row layout (middle row grows);
         # row 2 is the collapsible v3 Signals panel, bottom block moves to 3.
@@ -341,7 +360,17 @@ class FundAnalyzerApp(ctk.CTk):
             command=self._on_export_report,
             state="disabled",
         )
-        self._report_btn.grid(row=0, column=6, padx=(6, 10), pady=10)
+        self._report_btn.grid(row=0, column=6, padx=6, pady=10)
+
+        # v4: the full research report (many data requests → off-thread).
+        self._full_report_btn = ctk.CTkButton(
+            bar,
+            text="Export Full Report",
+            width=150,
+            command=self._on_export_full_report,
+            state="disabled",
+        )
+        self._full_report_btn.grid(row=0, column=7, padx=(6, 10), pady=10)
 
     def _build_main_split(self, parent: Any) -> None:
         main = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1312,6 +1341,84 @@ class FundAnalyzerApp(ctk.CTk):
             values[6] = signal_score_cell(scores.get(symbol))
             self._tree.item(item, values=values)
 
+    # -- v4 full research report ---------------------------------------------
+
+    def _on_export_full_report(self) -> None:
+        """Build the full research report off-thread (§14.4)."""
+        if self._result is None:
+            return
+        fund = self._result["fund"]
+        path = filedialog.asksaveasfilename(
+            defaultextension=".html",
+            initialfile=default_report_filename(fund),
+            filetypes=[("HTML files", "*.html"), ("All files", "*.*")],
+        )
+        if not path:
+            return
+        self._report_run_id += 1
+        run_id = self._report_run_id
+        confirm = self._report_confirm_pending
+        self._report_confirm_pending = False
+        self._full_report_btn.configure(state="disabled")
+        self._set_status(f"Building full report for {fund} — fetching market data…")
+        self._progress.set(0)
+        threading.Thread(
+            target=self._full_report_worker, args=(fund, path, run_id, confirm),
+            daemon=True,
+        ).start()
+
+    def _full_report_worker(self, fund: str, path: str, run_id: int, confirm: bool) -> None:
+        """Worker thread (scope 'report') — queue only, never widgets."""
+        from fund_analyzer.engine import generate_report
+
+        def progress(i: int, n: int, label: str) -> None:
+            self._queue.put(progress_message(run_id, i, max(n, i), label, scope="report"))
+
+        try:
+            outcome = generate_report(
+                fund, progress=progress, confirm_over_budget=confirm
+            )
+            if outcome.get("available"):
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(outcome["html"])
+                outcome["path"] = path
+            self._queue.put(done_message(run_id, outcome, scope="report"))
+        except Exception as exc:  # noqa: BLE001 — surface everything inline
+            log.exception("full report failed for %s", fund)
+            self._queue.put(error_message(run_id, augment_error(str(exc)), scope="report"))
+
+    def _on_report_progress(self, i: int, n: int, label: str) -> None:
+        self._progress.set(min(0.95, i / max(n, 1)))
+        self._set_status(f"Report: {label}…")
+
+    def _on_report_done(self, outcome: dict[str, Any]) -> None:
+        self._full_report_btn.configure(state="normal")
+        if not outcome.get("available"):
+            if outcome.get("over_budget"):
+                self._report_confirm_pending = True
+                self._set_status(
+                    f"{outcome.get('reason')}  Click 'Export Full Report' again to confirm.",
+                    error=True,
+                )
+            else:
+                self._set_status(str(outcome.get("reason")), error=True)
+            self._progress.set(0)
+            return
+        path = outcome.get("path")
+        self._progress.set(1.0)
+        self._set_status(f"Full report written to {path} ({outcome.get('calls', 0)} data requests)")
+        try:  # offer to open it — a report nobody opens is not much use
+            import webbrowser
+
+            webbrowser.open(f"file://{os.path.abspath(path)}")
+        except Exception:  # noqa: BLE001
+            log.debug("could not open report in browser", exc_info=True)
+
+    def _on_report_error(self, message: str) -> None:
+        self._full_report_btn.configure(state="normal")
+        self._progress.set(0)
+        self._set_status(message, error=True)
+
     # -- poll loop + UISink implementation ----------------------------------
 
     def _poll(self) -> None:
@@ -1323,12 +1430,14 @@ class FundAnalyzerApp(ctk.CTk):
                     "compare": _CompareSink(self),
                     "signals": _SignalsSink(self),
                     "screener": _ScreenerSink(self),
+                    "report": _ReportSink(self),
                 },
                 current_ids={
                     "analyze": self._run_id,
                     "compare": self._compare_run_id,
                     "signals": self._signals_run_id,
                     "screener": self._screener_run_id,
+                    "report": self._report_run_id,
                 },
             )
         finally:
@@ -1356,6 +1465,9 @@ class FundAnalyzerApp(ctk.CTk):
         self._analyze_btn.configure(state="normal")
         self._export_btn.configure(state="normal")
         self._report_btn.configure(state="normal")
+        self._full_report_btn.configure(state="normal")
+        self._report_confirm_pending = False
+        self._report_run_id += 1  # supersede any in-flight report build
         # Fresh run → fresh signals: previous scores no longer apply.
         self._signals_fetch_btn.configure(state="normal")
         self._signals_confirm_pending = False

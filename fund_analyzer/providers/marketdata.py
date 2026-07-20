@@ -16,7 +16,9 @@ would silently produce wrong numbers if assumed rather than checked:
   total-return series (§4.1) and keeps ``Close`` for price-return display.
 * ``info["dividendYield"]`` is a PERCENT (AAPL 0.32 → 0.32%), while
   ``info["yield"]`` (ETFs) and ``info["trailingAnnualDividendYield"]`` are
-  FRACTIONS. :func:`normalize_yield` reconciles them.
+  FRACTIONS. :func:`resolve_yield` handles each by its known fixed unit —
+  a magnitude heuristic cannot work here, since a 0.32% yield and a 0.32
+  fraction are indistinguishable by size.
 * ETFs report ``trailingAnnualDividendRate = 0.0`` even when they distribute
   (SCHD does), so trailing-12M income is summed from the actual ``dividends``
   series instead of trusting that field.
@@ -46,19 +48,37 @@ DIVIDEND_TTL = 24 * 3600.0
 FUND_META_TTL = 24 * 3600.0
 
 
-def normalize_yield(value: Any) -> float | None:
-    """Normalize a Yahoo yield field to a FRACTION.
+def resolve_yield(info: dict[str, Any], price: float | None = None) -> float | None:
+    """Extract the dividend yield as a FRACTION from Yahoo's mixed-unit fields.
 
-    Yahoo mixes units across fields and security types: ``dividendYield``
-    arrives as a percent (0.32 → 0.32%), ``yield``/``trailingAnnualDividendYield``
-    as fractions. Anything above 1.0 is therefore a percent; anything at or
-    below 1.0 is already a fraction. (A >100% dividend yield does not occur
-    in practice, so the boundary is safe.)
+    Field units verified live across AAPL/MSFT/NVDA/KO/XOM/SCHD/XLK/SPY on
+    2026-07-20 — each field has a FIXED unit, so no magnitude heuristic is
+    used (and none would work):
+
+    * ``yield`` — fraction, ETFs only (SCHD 0.033 = 3.3%).
+    * ``dividendYield`` — **always a percent**, equities and ETFs alike
+      (AAPL 0.32 = 0.32%, KO 2.60 = 2.60%). A "divide only if > 1" guess
+      silently turns AAPL's 0.32% into 32%, which is how a tech fund ends up
+      claiming a 43% weighted yield.
+    * ``dividendRate / price`` — derived fraction, reliable for equities.
+    * ``trailingAnnualDividendYield`` — fraction but unreliable (NVDA
+      reports 0.000193 against a true ~0.49%; SCHD reports 0.0), so it is a
+      last resort only.
     """
-    number = _num(value)
-    if number is None or number < 0:
-        return None
-    return number / 100.0 if number > 1.0 else number
+    etf_yield = _num(info.get("yield"))
+    if etf_yield is not None and etf_yield >= 0:
+        return etf_yield
+    percent = _num(info.get("dividendYield"))
+    if percent is not None and percent >= 0:
+        return percent / 100.0
+    rate = _num(info.get("dividendRate"))
+    reference = _num(price)
+    if rate is not None and reference and reference > 0:
+        return rate / reference
+    trailing = _num(info.get("trailingAnnualDividendYield"))
+    if trailing is not None and trailing > 0:
+        return trailing
+    return None
 
 
 def _num(value: Any) -> float | None:
@@ -189,11 +209,12 @@ class MarketDataProvider:
                 # Indicated ("expected") annual rate: equities publish
                 # dividendRate; ETFs leave it None and publish a yield instead.
                 indicated = _num(info.get("dividendRate"))
-                yield_fraction = normalize_yield(
-                    info.get("yield")
-                    if info.get("yield") is not None
-                    else info.get("dividendYield")
+                quote_price = (
+                    _num(info.get("currentPrice"))
+                    or _num(info.get("regularMarketPrice"))
+                    or _num(info.get("navPrice"))
                 )
+                yield_fraction = resolve_yield(info, quote_price)
                 payload = {
                     "available": True,
                     "symbol": symbol,
