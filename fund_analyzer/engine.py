@@ -27,6 +27,7 @@ exceptions propagate for the caller's broad handler.
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
@@ -68,6 +69,65 @@ def get_config() -> Config:
             _config.low_coverage_threshold, _config.dispersion_flag_threshold
         )
     return _config
+
+
+def resolve_fmp_key(config: Config) -> str:
+    """FMP key from config or the FMP_API_KEY env var (config wins)."""
+    return (config.fmp_api_key or os.getenv("FMP_API_KEY", "")).strip()
+
+
+def build_fmp_client(config: Config, cache: Cache | None = None):
+    """Shared FmpClient (or None when no key) with config TTLs/rate limit."""
+    from .providers.fmp import FmpClient
+
+    key = resolve_fmp_key(config)
+    if not key:
+        return None
+    hours = config.signal_ttls_hours or {}
+
+    def _ttl(name: str, default_hours: float) -> float:
+        try:
+            return float(hours.get(name, default_hours)) * 3600.0
+        except (TypeError, ValueError):
+            return default_hours * 3600.0
+
+    ttls = {
+        "grades": _ttl("grades", 6.0),
+        "grades_detail": _ttl("grades", 6.0),
+        "insider_stats": _ttl("insider", 12.0),
+        "insider_search": _ttl("insider", 12.0),
+        "institutional": _ttl("institutional", 24.0),
+        "key_metrics": _ttl("fundamentals", 24.0),
+        "ratios": _ttl("fundamentals", 24.0),
+        "profile": _ttl("fundamentals", 24.0),
+    }
+    return FmpClient(
+        key,
+        cache=cache if cache is not None else Cache(),
+        rate_limit_per_min=max(1, int(config.fmp_rate_limit)),
+        ttls=ttls,
+    )
+
+
+def build_quote_provider(config: Config, cache: Cache | None = None):
+    """Quote/targets provider per config.targets_providers (§2 wiring).
+
+    ``["yahoo"]`` (default) → plain YahooProvider — v1/v2 behavior byte-for-
+    byte. With ``"fmp"`` listed AND a key configured, FMP serves consensus
+    targets over the Yahoo quote; listing both sources enables the ``‡``
+    cross-validation flag. No key → silent Yahoo fallback (§9.7).
+    """
+    store = cache if cache is not None else Cache()
+    yahoo = YahooProvider(cache=store)
+    if "fmp" in [str(p).lower() for p in config.targets_providers]:
+        client = build_fmp_client(config, store)
+        if client is not None:
+            from .providers.fmp import FmpQuoteProvider
+
+            cross = "yahoo" in [str(p).lower() for p in config.targets_providers]
+            return FmpQuoteProvider(client, yahoo, cross_validate=cross)
+        log.info("targets chain lists fmp but no key is configured — using Yahoo")
+    return yahoo
 
 
 def build_holdings_chain(
@@ -117,11 +177,13 @@ def analyze_fund(
         config = get_config()
         ticker = normalize_ticker(fund_ticker)
         cache = Cache()
-        provider = YahooProvider(cache=cache)
+        provider = build_quote_provider(config, cache)
+        # Holdings always chain through Yahoo (FMP adapter delegates anyway).
+        yahoo = getattr(provider, "_yahoo", provider)
         chain = (
             list(holdings_chain)
             if holdings_chain is not None
-            else build_holdings_chain(provider, cache, config.holdings_providers)
+            else build_holdings_chain(yahoo, cache, config.holdings_providers)
         )
         report = analyze(
             ticker,
