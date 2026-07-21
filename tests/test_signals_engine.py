@@ -187,8 +187,8 @@ class TestMigrationV2ToV3:
     def test_migration_preserves_rows_and_adds_columns(self, tmp_path):
         db = tmp_path / "history.db"
         self._make_v1_db(db)
-        conn = history.connect(db)  # migrates 1 → 2
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        conn = history.connect(db)  # migrates 1 → current schema
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == history.SCHEMA_VERSION
         run = conn.execute("SELECT fund, blended_upside, rollup_json FROM runs").fetchone()
         holding = conn.execute(
             "SELECT symbol, upside, composite, composite_pct FROM run_holdings"

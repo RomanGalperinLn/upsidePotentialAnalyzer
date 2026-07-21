@@ -1,16 +1,31 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for FundAnalyzer — onedir, windowed, Windows.
+"""PyInstaller spec for FundAnalyzer — the WEB UI (pywebview), onedir, windowed.
 
 Build:   pyinstaller FundAnalyzer.spec
 Output:  dist/FundAnalyzer/FundAnalyzer.exe  (+ its _internal payload folder)
 
-Hidden layers encoded here (see README §Build):
-  * collect-all customtkinter — its JSON theme files are *data* files that
-    PyInstaller silently omits; the frozen app then crashes on theme load.
+This is the PRIMARY app: fund_webview.py hosts ui/web/ in the OS webview.
+No Chromium is bundled — Windows renders via the Edge WebView2 runtime,
+macOS via WKWebView, Linux via WebKitGTK. The classic CustomTkinter GUI is
+kept as a legacy fallback: build FundAnalyzerClassic.spec.
+
+Hidden layers encoded here (see README §Packaging):
+  * collect-all pywebview (imports as `webview`) — it ships per-platform
+    backends and, on Windows, the Microsoft.Web.WebView2 loader assemblies as
+    *data/binaries* that PyInstaller omits without collect_all; the frozen app
+    then fails to create a window. Its runtime deps (bottle, proxy_tools, and
+    on Windows pythonnet/`clr`) are pulled in as hiddenimports.
+  * the ui/web assets (index.html, css, js, vendor/chart.umd.min.js) are DATA
+    files resolved at runtime through sys._MEIPASS (fund_webview.asset_dir()).
+    Chart.js is bundled locally — nothing is fetched from a CDN.
   * collect-all curl_cffi — yfinance's HTTP transport ships native binaries
     that must be collected or every request fails inside the bundle.
-  * Qt backends excluded so matplotlib rides on TkAgg only — materially
-    smaller build, and it prevents a stray Qt import from being frozen in.
+  * collect-all customtkinter/openpyxl/weasyprint — data files (themes, XLSX
+    support, PDF deps) PyInstaller silently omits. customtkinter is kept so the
+    legacy GUI still freezes cleanly from its own spec sharing this logic.
+  * Qt backends excluded so matplotlib rides on TkAgg only — the report/export
+    charts are matplotlib base64 PNGs (independent of the webview, §6), so the
+    Agg/TkAgg path is all the frozen app needs.
 
 onedir (COLLECT) is intentional: --onefile would unpack 150-300 MB of pandas +
 matplotlib to a temp dir on every launch (5-15 s startup) and trips more AV
@@ -19,17 +34,17 @@ false positives. See the README for the --onefile alternative and tradeoffs.
 
 import os
 
-from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.hooks import collect_all, collect_submodules
 
 datas: list = []
 binaries: list = []
 hiddenimports: list = []
 
-# Mandatory collect-alls. curl_cffi carries native transport binaries;
-# customtkinter carries JSON theme data; openpyxl (v2: SSGA XLSX holdings
-# files) ships data files PyInstaller misses; weasyprint (v6 PDF) ships data
-# and Python deps (pydyf, tinycss2, cssselect2, pyphen, tinyhtml5).
-for _pkg in ("customtkinter", "curl_cffi", "openpyxl", "weasyprint"):
+# Mandatory collect-alls. pywebview (webview) carries per-platform backends +
+# the WebView2 loader on Windows; curl_cffi carries native transport binaries;
+# customtkinter carries JSON theme data; openpyxl (SSGA XLSX holdings) and
+# weasyprint (PDF) ship data files PyInstaller misses.
+for _pkg in ("webview", "customtkinter", "curl_cffi", "openpyxl", "weasyprint", "scipy"):
     try:
         _d, _b, _h = collect_all(_pkg)
         datas += _d
@@ -38,27 +53,33 @@ for _pkg in ("customtkinter", "curl_cffi", "openpyxl", "weasyprint"):
     except Exception as _exc:  # weasyprint optional — build must not fail on it
         print(f"[spec] collect_all({_pkg}) skipped: {_exc}")
 
-# --- v6 PDF: WeasyPrint native runtime (GTK/Pango/Cairo/Fontconfig) ----------
+# pywebview picks its backend by import at runtime; make sure every platform
+# backend module is frozen, plus the runtime deps that aren't auto-detected.
+try:
+    hiddenimports += collect_submodules("webview")
+except Exception as _exc:
+    print(f"[spec] collect_submodules(webview) skipped: {_exc}")
+hiddenimports += [
+    "bottle",         # pywebview's local HTTP server
+    "proxy_tools",    # pywebview lazy-proxy helper
+    "clr",            # pythonnet — Windows edgechromium (WebView2) backend
+]
+
+# --- the web assets: bundled and resolved via sys._MEIPASS -------------------
+# fund_webview.asset_dir() looks in sys._MEIPASS/ui/web when frozen. A folder
+# tuple bundles the whole tree (index.html, css/, js/, vendor/) recursively.
+if os.path.isdir(os.path.join("ui", "web")):
+    datas += [(os.path.join("ui", "web"), os.path.join("ui", "web"))]
+else:
+    raise SystemExit("[spec] ui/web not found — the web UI assets are required.")
+
+# --- PDF: WeasyPrint native runtime (GTK/Pango/Cairo/Fontconfig) -------------
 #
-# THE HARD PART. collect_all only gathers the Python package — WeasyPrint's
-# actual rendering needs native GTK/Pango/Cairo/Fontconfig DLLs that are NOT
-# in the wheel. On a clean Windows box without them, write_pdf() raises
-# OSError at import; the app then degrades to browser print (never crashes),
-# but for a true one-click PDF the GTK runtime DLLs must be bundled here.
-#
-# Approach (must be verified on the windows-latest CI build, per §3.3):
-#   1. Install the GTK3 runtime on the build machine (e.g. the
-#      gtk3-runtime installer, or MSYS2's mingw-w64 pango). The CI workflow
-#      sets GTK_RUNTIME_BIN to its `bin` directory.
-#   2. We bundle every DLL from that directory into the app root so WeasyPrint
-#      finds libgobject-2.0, libpango, libcairo, libfontconfig, etc. at runtime.
-#   3. A default font (DejaVuSans) is bundled so HTML/CSS text resolves on a
-#      machine with minimal fonts (chart text is already rasterized in the
-#      base64 PNGs and needs nothing).
-#
-# If GTK bundling proves infeasible or bloats the exe unacceptably, ship with
-# browser-print as the default PDF path (config pdf_engine=browser) and drop
-# this block — the app still works, just without one-click WeasyPrint PDF.
+# collect_all only gathers the Python package — WeasyPrint's rendering needs
+# native GTK/Pango/Cairo/Fontconfig DLLs that are NOT in the wheel. On a clean
+# Windows box without them, write_pdf() raises OSError at import; the app then
+# degrades to browser print (never crashes). For one-click PDF, the CI build
+# sets GTK_RUNTIME_BIN to a GTK3 runtime `bin` dir and we bundle its DLLs.
 _gtk_bin = os.environ.get("GTK_RUNTIME_BIN")
 if _gtk_bin and os.path.isdir(_gtk_bin):
     for _dll in os.listdir(_gtk_bin):
@@ -75,15 +96,19 @@ _font = os.path.join("assets", "fonts")
 if os.path.isdir(_font):
     datas += [(_font, os.path.join("assets", "fonts"))]
 
-# Bundle the assets folder (icon etc.) only if it exists — guarded so the
-# build succeeds with no icon present.
+# Bundle the assets folder (icon etc.) only if it exists.
 if os.path.isdir("assets"):
     datas += [("assets", "assets")]
 
-# v2: the issuer-holdings registry ships with the app (resolved through
+# The issuer-holdings registry ships with the app (resolved through
 # sys._MEIPASS by fund_analyzer.paths.bundled_data_path).
 datas += [
     (os.path.join("fund_analyzer", "data", "issuer_registry.json"),
+     os.path.join("fund_analyzer", "data")),
+    # v7 benchmark resolver: the known-benchmark registry + researched matrix.
+    (os.path.join("fund_analyzer", "data", "benchmark_registry.json"),
+     os.path.join("fund_analyzer", "data")),
+    (os.path.join("fund_analyzer", "data", "benchmark_matrix.json"),
      os.path.join("fund_analyzer", "data")),
 ]
 _icon = os.path.join("assets", "icon.ico")
@@ -91,7 +116,7 @@ icon = _icon if os.path.exists(_icon) else None
 
 
 a = Analysis(
-    ["fund_gui.py"],
+    ["fund_webview.py"],
     pathex=[],
     binaries=binaries,
     datas=datas,
