@@ -297,27 +297,32 @@ python3 -m fund_analyzer report SPY --depth top25 --appendix --yes
 In the GUI: analyze a fund, then **Export Full Report** (runs off-thread with
 progress, confirms if the data cost is large, opens the file when done).
 
+The report is deliberately **lean and comparative** — a fund-vs-benchmark
+performance and risk view plus holdings upside. (v4.1 removed the dividend,
+fundamental/ROE-ROA, per-holding-beta, technical/RSI, signals and correlation
+sections that an earlier draft carried, to keep it focused.)
+
 **Contents:** executive dashboard → performance → risk & sensitivity →
-holdings detail → fundamentals → dividends → technicals → signals →
-conclusion → sources & methodology, with a clickable table of contents and
-nine charts interleaved with their sections.
+holdings detail → conclusion → sources & methodology, with a clickable table
+of contents and seven charts interleaved with their sections.
 
 **What it computes.** Total-return (dividend-adjusted) performance rebased to
 100 against auto-selected benchmarks; a return table with active return per
-period; beta, annualized alpha and **R²** against each benchmark (R² always
-shown beside beta — a beta whose benchmark explains little is not a reliable
-number); **per-holding beta** to both the benchmark and the fund, with
-short-history names flagged rather than guessed; an index-sensitivity grid
-(−20%…+20%) labeled a first-order linear approximation, never a forecast;
-volatility, Sharpe, Sortino, tracking error, information ratio, max drawdown
-with dates, up/down capture, and VaR at 95/99 both historical and parametric
-(the normal figure understates fat tails, which is why both appear);
-a holdings correlation heatmap; weighted fundamentals where **P/E-type ratios
-use the weighted harmonic mean** (an arithmetic mean lets one 300× multiple
-dominate a portfolio); ROE, ROA and equity/assets with negative-equity names
-excluded and named; indicated ("expected") dividends distinguishing the
-fund's own distribution yield from the gross holdings-weighted yield; and
-RSI/SMA/MACD/52-week/12-1 technicals.
+period, with the window disclosed when history is short; **fund** beta,
+annualized alpha and **R²** against each benchmark (R² always shown beside
+beta — a beta whose benchmark explains little is not a reliable number); an
+index-sensitivity grid (−20%…+20%) labeled a first-order linear approximation,
+never a forecast; volatility, Sharpe, Sortino, tracking error, information
+ratio, max drawdown with dates, up/down capture, and VaR at 95/99 both
+historical and parametric (the normal figure understates fat tails, which is
+why both appear); and sector allocation fund-vs-benchmark. The holdings table
+is identity (symbol/name/sector/weight) plus analyst upside
+(price/target/upside %/dispersion low–high/analyst count/target source),
+n/a-safe with a flag legend.
+
+**Charts:** rebased performance, cumulative excess return, drawdown, beta
+scatter, index-sensitivity response, per-holding upside with dispersion
+whiskers, and sector allocation.
 
 **Benchmarks** are auto-selected from the fund's category and sector mix, and
 the report always prints which were used and why. Analyzing SPY against SPY
@@ -329,9 +334,8 @@ is assembled deterministically from computed numbers by templated rules in
 `report/narrative.py`; every sentence is tagged with the metric that produced
 it, and a banned-phrase guard (buy/sell/hold/should/undervalued/…) is enforced
 in code and asserted in tests, so a careless edit fails loudly rather than
-shipping advice. Analyst targets are labeled third-party opinion, indicated
-dividends "not guaranteed", technicals "the least predictive content", and
-the standing disclaimer appears in the header, conclusion and footer.
+shipping advice. Analyst targets are labeled third-party opinion, and the
+standing disclaimer appears in the header, conclusion and footer.
 
 **Print to PDF:** open the file and press Ctrl/Cmd-P. The `@media print` rules
 avoid splitting rows or charts across pages and repeat table headers. A PDF
@@ -340,8 +344,7 @@ avoid splitting rows or charts across pages and repeat table headers. A PDF
 **v4 config keys:** `benchmarks`, `perf_window` (3M/6M/YTD/1Y/3Y/5Y),
 `return_frequency` (daily/weekly/monthly), `risk_free_annual` (default 0.04 —
 a documented constant; update it periodically), `var_horizon_days`,
-`enable_factor_model`, `enable_stress_episodes`, `report_sections` (toggle any
-section off), `chart_dpi`.
+`enable_stress_episodes`, `chart_dpi`.
 
 ## Sample report shape
 
