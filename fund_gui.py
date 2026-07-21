@@ -370,7 +370,17 @@ class FundAnalyzerApp(ctk.CTk):
             command=self._on_export_full_report,
             state="disabled",
         )
-        self._full_report_btn.grid(row=0, column=7, padx=(6, 10), pady=10)
+        self._full_report_btn.grid(row=0, column=7, padx=6, pady=10)
+
+        # PDF of the same report (WeasyPrint, degrading to browser print).
+        self._pdf_report_btn = ctk.CTkButton(
+            bar,
+            text="Export PDF",
+            width=110,
+            command=self._on_export_pdf,
+            state="disabled",
+        )
+        self._pdf_report_btn.grid(row=0, column=8, padx=(6, 10), pady=10)
 
     def _build_main_split(self, parent: Any) -> None:
         main = ctk.CTkFrame(parent, fg_color="transparent")
@@ -1344,15 +1354,29 @@ class FundAnalyzerApp(ctk.CTk):
     # -- v4 full research report ---------------------------------------------
 
     def _on_export_full_report(self) -> None:
-        """Build the full research report off-thread (§14.4)."""
+        """Build the full research report as HTML off-thread (§14.4)."""
+        self._start_report_export("html")
+
+    def _on_export_pdf(self) -> None:
+        """Build the full research report and render it to PDF (§ PDF §2)."""
+        self._start_report_export("pdf")
+
+    def _start_report_export(self, fmt: str) -> None:
         if self._result is None:
             return
         fund = self._result["fund"]
-        path = filedialog.asksaveasfilename(
-            defaultextension=".html",
-            initialfile=default_report_filename(fund),
-            filetypes=[("HTML files", "*.html"), ("All files", "*.*")],
-        )
+        if fmt == "pdf":
+            path = filedialog.asksaveasfilename(
+                defaultextension=".pdf",
+                initialfile=default_report_filename(fund, "pdf"),
+                filetypes=[("PDF files", "*.pdf"), ("All files", "*.*")],
+            )
+        else:
+            path = filedialog.asksaveasfilename(
+                defaultextension=".html",
+                initialfile=default_report_filename(fund, "html"),
+                filetypes=[("HTML files", "*.html"), ("All files", "*.*")],
+            )
         if not path:
             return
         self._report_run_id += 1
@@ -1360,28 +1384,36 @@ class FundAnalyzerApp(ctk.CTk):
         confirm = self._report_confirm_pending
         self._report_confirm_pending = False
         self._full_report_btn.configure(state="disabled")
-        self._set_status(f"Building full report for {fund} — fetching market data…")
+        self._pdf_report_btn.configure(state="disabled")
+        self._set_status(f"Building {fmt.upper()} report for {fund} — fetching market data…")
         self._progress.set(0)
         threading.Thread(
-            target=self._full_report_worker, args=(fund, path, run_id, confirm),
+            target=self._full_report_worker, args=(fund, path, run_id, confirm, fmt),
             daemon=True,
         ).start()
 
-    def _full_report_worker(self, fund: str, path: str, run_id: int, confirm: bool) -> None:
-        """Worker thread (scope 'report') — queue only, never widgets."""
-        from fund_analyzer.engine import generate_report
+    def _full_report_worker(self, fund: str, path: str, run_id: int, confirm: bool, fmt: str) -> None:
+        """Worker thread (scope 'report') — queue only, never widgets.
+
+        For PDF the render (WeasyPrint, degrading to browser print) also runs
+        here off the main thread, since a first WeasyPrint call can be slow.
+        """
+        from fund_analyzer.engine import generate_report, write_report_pdf
 
         def progress(i: int, n: int, label: str) -> None:
             self._queue.put(progress_message(run_id, i, max(n, i), label, scope="report"))
 
         try:
-            outcome = generate_report(
-                fund, progress=progress, confirm_over_budget=confirm
-            )
+            outcome = generate_report(fund, progress=progress, confirm_over_budget=confirm)
             if outcome.get("available"):
-                with open(path, "w", encoding="utf-8") as handle:
-                    handle.write(outcome["html"])
-                outcome["path"] = path
+                if fmt == "pdf":
+                    result = write_report_pdf(outcome["html"], path)
+                    outcome["pdf"] = result.to_dict()
+                    outcome["path"] = result.path or result.html_path
+                else:
+                    with open(path, "w", encoding="utf-8") as handle:
+                        handle.write(outcome["html"])
+                    outcome["path"] = path
             self._queue.put(done_message(run_id, outcome, scope="report"))
         except Exception as exc:  # noqa: BLE001 — surface everything inline
             log.exception("full report failed for %s", fund)
@@ -1393,11 +1425,12 @@ class FundAnalyzerApp(ctk.CTk):
 
     def _on_report_done(self, outcome: dict[str, Any]) -> None:
         self._full_report_btn.configure(state="normal")
+        self._pdf_report_btn.configure(state="normal")
         if not outcome.get("available"):
             if outcome.get("over_budget"):
                 self._report_confirm_pending = True
                 self._set_status(
-                    f"{outcome.get('reason')}  Click 'Export Full Report' again to confirm.",
+                    f"{outcome.get('reason')}  Click the export button again to confirm.",
                     error=True,
                 )
             else:
@@ -1406,16 +1439,29 @@ class FundAnalyzerApp(ctk.CTk):
             return
         path = outcome.get("path")
         self._progress.set(1.0)
-        self._set_status(f"Full report written to {path} ({outcome.get('calls', 0)} data requests)")
-        try:  # offer to open it — a report nobody opens is not much use
+        pdf = outcome.get("pdf")
+        if pdf and not pdf.get("path") and pdf.get("html_path"):
+            # WeasyPrint unavailable → browser-print fallback. Say so plainly.
+            self._set_status(
+                f"PDF engine unavailable — HTML written to {pdf['html_path']}. "
+                "Open it and use your browser's Print → Save as PDF.",
+                error=False,
+            )
+        elif pdf:
+            self._set_status(f"PDF written to {pdf.get('path')} (engine: {pdf.get('engine')}).")
+        else:
+            self._set_status(f"Full report written to {path} ({outcome.get('calls', 0)} data requests)")
+        try:  # offer to open the resulting file
             import webbrowser
 
-            webbrowser.open(f"file://{os.path.abspath(path)}")
+            if path:
+                webbrowser.open(f"file://{os.path.abspath(path)}")
         except Exception:  # noqa: BLE001
-            log.debug("could not open report in browser", exc_info=True)
+            log.debug("could not open report", exc_info=True)
 
     def _on_report_error(self, message: str) -> None:
         self._full_report_btn.configure(state="normal")
+        self._pdf_report_btn.configure(state="normal")
         self._progress.set(0)
         self._set_status(message, error=True)
 
@@ -1466,6 +1512,7 @@ class FundAnalyzerApp(ctk.CTk):
         self._export_btn.configure(state="normal")
         self._report_btn.configure(state="normal")
         self._full_report_btn.configure(state="normal")
+        self._pdf_report_btn.configure(state="normal")
         self._report_confirm_pending = False
         self._report_run_id += 1  # supersede any in-flight report build
         # Fresh run → fresh signals: previous scores no longer apply.
@@ -1701,7 +1748,17 @@ class FundAnalyzerApp(ctk.CTk):
 
 
 def main() -> None:
-    """Configure the environment and run the app."""
+    """Run the app — GUI with no arguments, CLI when arguments are given.
+
+    Dual-mode so the single packaged executable also serves the CLI: e.g.
+    ``FundAnalyzer.exe report SPY --format pdf`` generates a PDF headlessly
+    (this is how the clean-Windows CI proves the bundled PDF runtime works),
+    while a bare double-click launches the desktop GUI.
+    """
+    if len(sys.argv) > 1:
+        from fund_analyzer.__main__ import main as cli_main
+
+        raise SystemExit(cli_main(sys.argv[1:]))
     enable_dpi_awareness()  # must precede window creation
     log_dir = configure_logging()
     log.info("%s starting (frozen=%s, logs=%s)", APP_NAME, is_frozen(), log_dir)

@@ -23,11 +23,42 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      # v6 PDF: install the GTK3 runtime so WeasyPrint's native libs exist at
+      # build time, and expose its bin dir so the spec bundles the DLLs.
+      - name: Install GTK runtime (WeasyPrint native deps)
+        shell: pwsh
+        run: |
+          # MSYS2 ships mingw pango/cairo/gobject; simplest reliable source on
+          # the runner. (An alternative is the standalone gtk3-runtime installer.)
+          C:\msys64\usr\bin\bash.exe -lc "pacman -S --noconfirm mingw-w64-x86_64-pango mingw-w64-x86_64-gdk-pixbuf2 mingw-w64-x86_64-fontconfig"
+          echo "GTK_RUNTIME_BIN=C:\msys64\mingw64\bin" >> $env:GITHUB_ENV
+          echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
+
       - name: Run offline tests (no network, GUI smoke deselected)
         run: python -m pytest -q --ignore=tests/test_gui_smoke.py
 
-      - name: Build onedir bundle
+      - name: Build onedir bundle (bundles GTK DLLs via GTK_RUNTIME_BIN)
         run: pyinstaller --noconfirm FundAnalyzer.spec
+
+      # THE ACCEPTANCE TEST (§3.3): run the built exe in a shell whose PATH does
+      # NOT include the GTK runtime, so the ONLY GTK libs available are the ones
+      # bundled into the exe. Generating a PDF here proves a clean-Windows box
+      # (no Python, no system GTK) can produce one. `report ... --format pdf`
+      # exits non-zero if the PDF is not written.
+      - name: Clean-room PDF test (GTK off PATH → only bundled libs)
+        shell: pwsh
+        run: |
+          $env:PATH = "C:\Windows\System32;C:\Windows"   # strip GTK + python
+          & "dist/FundAnalyzer/FundAnalyzer.exe" report SPY --format pdf `
+              --window 1Y --out "$env:RUNNER_TEMP\spy.pdf" --yes --verbose
+          if (-not (Test-Path "$env:RUNNER_TEMP\spy.pdf")) {
+            Write-Error "clean-room PDF was not produced — WeasyPrint bundling failed"
+            exit 1
+          }
+          $bytes = [System.IO.File]::ReadAllBytes("$env:RUNNER_TEMP\spy.pdf")
+          $magic = [System.Text.Encoding]::ASCII.GetString($bytes[0..4])
+          if ($magic -ne "%PDF-") { Write-Error "not a valid PDF (magic=$magic)"; exit 1 }
+          Write-Host "Clean-room PDF OK: $($bytes.Length) bytes"
 
       - name: Zip bundle
         run: Compress-Archive -Path dist/FundAnalyzer/* -DestinationPath FundAnalyzer-windows.zip -Force

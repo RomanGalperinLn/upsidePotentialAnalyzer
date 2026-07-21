@@ -80,6 +80,11 @@ class Config:
     var_horizon_days: int = 5
     enable_stress_episodes: bool = False
     chart_dpi: int = 150
+    #: PDF engine: "weasyprint" (default, one-click where native libs exist),
+    #: "browser" (write HTML for manual print), or "playwright" (opt-in).
+    pdf_engine: str = "weasyprint"
+    #: Also emit a PDF whenever the HTML report is exported.
+    pdf_on_export: bool = False
     #: Signal cache TTLs (hours): grades 6h, insider 12h, 13F 24h, funds 24h.
     signal_ttls_hours: dict[str, Any] = field(
         default_factory=lambda: {
@@ -117,6 +122,8 @@ _RAW_KEYS = {
     "var_horizon_days",
     "enable_stress_episodes",
     "chart_dpi",
+    "pdf_engine",
+    "pdf_on_export",
 }
 
 

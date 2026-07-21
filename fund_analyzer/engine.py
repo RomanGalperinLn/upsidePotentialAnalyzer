@@ -701,11 +701,28 @@ def _configured_benchmarks(config: Config, ticker: str) -> list[str] | None:
     return None
 
 
-def default_report_filename(fund: str) -> str:
-    """``{FUND}_{YYYY-MM-DD}_report.html`` (§14.1)."""
+def default_report_filename(fund: str, extension: str = "html") -> str:
+    """``{FUND}_{YYYY-MM-DD}_report.{ext}`` (§14.1 / PDF §2)."""
     import datetime as _dt
 
-    return f"{fund}_{_dt.date.today().isoformat()}_report.html"
+    return f"{fund}_{_dt.date.today().isoformat()}_report.{extension}"
+
+
+def write_report_pdf(html: str, pdf_path: str, engine: str | None = None):
+    """Render report HTML to a PDF, degrading to browser print on failure.
+
+    Thin engine-layer wrapper so the GUI (which imports the engine only) and
+    the CLI share one path. ``engine`` defaults to config ``pdf_engine``.
+    Returns a :class:`fund_analyzer.report.pdf.PdfResult`.
+    """
+    from .report.pdf import DEFAULT_ENGINE, PDF_ENGINES, render_pdf_with_fallback
+
+    if engine is None:
+        engine = str(getattr(get_config(), "pdf_engine", DEFAULT_ENGINE) or DEFAULT_ENGINE)
+    if engine not in PDF_ENGINES:  # malformed config → documented default
+        log.warning("unknown pdf_engine %r — using %s", engine, DEFAULT_ENGINE)
+        engine = DEFAULT_ENGINE
+    return render_pdf_with_fallback(html, pdf_path, engine)
 
 
 def screen_criteria_from_simple(
