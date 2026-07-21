@@ -780,3 +780,132 @@ def resampled_frontier_cloud(
         except Exception:  # noqa: BLE001 — a degenerate bootstrap sample is skipped
             log.debug("resampled frontier failed on a bootstrap draw", exc_info=True)
     return ResampledCloud(frontiers, B, block, seed, enabled=True)
+
+
+# ===========================================================================
+#  What-if rebalancing + compliance framing (Phase 6, §6/§9)
+# ===========================================================================
+
+#: Fixed compliance boilerplate (like the report DISCLAIMER, these are the
+#: disclaimer itself and are exempt from the banned-phrase check on generated
+#: narrative — §6.3, §9).
+WHATIF_DISCLAIMER = (
+    "Hypothetical allocation computed from historical sample statistics — "
+    "not a recommendation."
+)
+CHANGE_LIST_TITLE = "Changes required to reach this hypothetical allocation"
+PORTFOLIO_DISCLAIMER = (
+    "Frontier and named portfolios are artifacts of historical sample statistics "
+    "with substantial estimation error; they are not predictions or advice."
+)
+
+
+def recompute_moments(m, C, weights, rf: float = 0.0, betas=None) -> dict[str, Any]:
+    """The live what-if recompute — μV, σV, Sharpe, βV for arbitrary weights.
+
+    This is exactly what the browser does client-side from the serialized
+    (m, C, rF, βs): weights auto-renormalize (the raw sum is returned so the UI
+    can show it), βV = Σ wᵢβᵢ (linear in the asset betas)."""
+    w = np.asarray(weights, float)
+    raw_sum = float(w.sum())
+    wn = w / raw_sum if raw_sum != 0 else w
+    mu = mpt.portfolio_mean(wn, m)
+    sd = mpt.portfolio_std(wn, C)
+    beta = float(np.dot(wn, np.asarray(betas, float))) if betas is not None else None
+    return {"mean": mu, "std": sd, "sharpe": mpt.sharpe_ratio(mu, sd, rf),
+            "beta": beta, "raw_sum": raw_sum}
+
+
+@dataclass
+class Change:
+    ticker: str
+    current_weight: float
+    target_weight: float
+    delta_weight: float
+    delta_shares: float | None
+    delta_dollars: float | None
+
+
+def change_list(
+    current: Mapping[str, float],
+    target: Mapping[str, float],
+    *,
+    prices: Mapping[str, float] | None = None,
+    total_value: float | None = None,
+) -> list[Change]:
+    """Per-position Δweight and — when shares+prices are known (formats A/C) —
+    Δshares and Δ$ to reach a hypothetical allocation (§6.2). Descriptive only;
+    rendered under :data:`CHANGE_LIST_TITLE`, never as "suggested trades"."""
+    tickers = sorted(set(current) | set(target))
+    out: list[Change] = []
+    for t in tickers:
+        cw = float(current.get(t, 0.0))
+        tw = float(target.get(t, 0.0))
+        dw = tw - cw
+        dd = ds = None
+        if total_value is not None:
+            dd = dw * total_value
+            price = (prices or {}).get(t)
+            if price:
+                ds = dd / price
+        out.append(Change(t, cw, tw, dw, ds, dd))
+    return out
+
+
+def preset_scenarios(
+    est: ReturnEstimates,
+    current_weights: Mapping[str, float] | np.ndarray,
+    *,
+    rf_period: float = 0.0,
+    allow_shorts: bool = False,
+    max_weight: float | None = None,
+) -> dict[str, NamedPortfolio]:
+    """The §6.2 preset allocations: current, constrained MVP, tangency, equal weight."""
+    w = _weights_vector(est.tickers, current_weights)
+    return {
+        "current": _make_portfolio("Current", w, est.m, est.C, rf_period),
+        "mvp": constrained_mvp(est.m, est.C, allow_shorts, max_weight, rf_period),
+        "tangency": tangency_portfolio(est.m, est.C, rf_period, allow_shorts, max_weight),
+        "equal_weight": equal_weight(est.m, est.C, rf_period),
+    }
+
+
+# --- compliance-clean descriptive narrative (§9, §12.6) --------------------
+
+
+def describe_portfolio(
+    analysis: PortfolioAnalysis,
+    gap: "EfficiencyGap | None" = None,
+    window: str | None = None,
+) -> list[str]:
+    """Descriptive portfolio narrative — every sentence historical-sample framed
+    and run through the app-wide banned-phrase filter (§9). No recommendation,
+    no "should", no "optimal for you"."""
+    from .report.narrative import check_compliance
+
+    sentences: list[str] = []
+
+    def emit(text: str) -> None:
+        if text and not check_compliance(text):
+            sentences.append(text)
+
+    win = f"over {window}" if window else "over the sampled window"
+    emit(f"In the historical sample {win}, the portfolio's mean return was "
+         f"{analysis.mean_annual * 100:.1f}% annualized with volatility "
+         f"{analysis.std_annual * 100:.1f}%.")
+    if analysis.sharpe is not None:
+        emit(f"Its historical Sharpe ratio was {analysis.sharpe:.2f} at the stated risk-free rate.")
+    if analysis.beta is not None:
+        emit(f"Historical beta versus {analysis.market_proxy} was {analysis.beta:.2f} "
+             "(a description of past co-movement, not a forecast).")
+    if analysis.effective_n is not None:
+        emit(f"Concentration: an effective count of {analysis.effective_n:.1f} positions "
+             f"across {len(analysis.tickers)} holdings (HHI {analysis.hhi:.3f}).")
+    if gap is not None and gap.dominated:
+        if gap.delta_mu and gap.delta_mu > 1e-6:
+            emit(f"Portfolios existed in the historical sample with the same volatility "
+                 f"and {gap.delta_mu * 100:.1f} pp higher mean return.")
+        if gap.delta_sigma and gap.delta_sigma > 1e-6:
+            emit(f"Portfolios existed in the historical sample with the same mean return "
+                 f"and {gap.delta_sigma * 100:.1f} pp lower volatility.")
+    return sentences
