@@ -63,17 +63,19 @@ class Config:
         default_factory=lambda: {"micro": 300_000_000.0, "small": 2_000_000_000.0,
                                  "mid": 10_000_000_000.0}
     )
-    #: Size × style benchmark matrix: {tier: {value/blend/growth: symbol}}.
-    benchmark_matrix: dict[str, Any] = field(
-        default_factory=lambda: {
-            "large": {"value": "IVE", "blend": "IVV", "growth": "IVW"},
-            "mid": {"value": "IJJ", "blend": "IJH", "growth": "IJK"},
-            "small": {"value": "IJS", "blend": "IJR", "growth": "IJT"},
-            "micro": {"value": "IWC", "blend": "IWC", "growth": "IWC"},
-            "total_market": {"value": "VTI", "blend": "VTI", "growth": "VTI"},
-            "multi": {"value": "VTI", "blend": "VTI", "growth": "VTI"},
-        }
-    )
+    #: Benchmark matrix override (deep-merged over data/benchmark_matrix.json,
+    #: the researched region×tier×style source of truth). None = use the file.
+    benchmark_matrix: Any = None
+    #: Path to a custom known-benchmark registry JSON (None = bundled default).
+    benchmark_registry_path: Any = None
+    #: US index family for size/style cells: "russell" (default — what active US
+    #: funds overwhelmingly benchmark) or "sp" (S&P equivalents).
+    benchmark_family: str = "russell"
+    #: Layer-3 empirical validation: min R² margin to auto-switch benchmark,
+    #: min overlapping weekly observations, and history window to fetch.
+    validation_margin: float = 0.03
+    validation_min_obs: int = 52
+    validation_window: str = "3y"
     perf_window: str = "1Y"
     return_frequency: str = "weekly"  # daily | weekly | monthly
     risk_free_annual: float = 0.04  # documented constant; update periodically
@@ -85,6 +87,26 @@ class Config:
     pdf_engine: str = "weasyprint"
     #: Also emit a PDF whenever the HTML report is exported.
     pdf_on_export: bool = False
+    #: Web-UI preferences: {"theme": "dark"|"light", "default_window": [w, h]}.
+    ui: dict[str, Any] = field(
+        default_factory=lambda: {"theme": "dark", "default_window": [1180, 760]}
+    )
+    # --- v6: portfolio analysis (Markowitz/CAPM from a user CSV) ------------
+    portfolio_freq: str = "weekly"                 # daily | weekly | monthly
+    portfolio_window: str = "3y"                   # history window for estimation
+    portfolio_min_obs: int = 52                    # min common observations
+    short_history_policy: str = "drop"             # drop | truncate | error
+    allow_shorts: bool = False
+    max_weight: Any = None                          # optional per-asset cap (fraction)
+    expected_return_mode: str = "historical"        # historical | zero_excess | custom
+    portfolio_custom_means: dict[str, Any] = field(default_factory=dict)
+    portfolio_market_proxy: str = ""                # "" = auto (region check)
+    frontier_resampling: dict[str, Any] = field(
+        default_factory=lambda: {"enabled": True, "B": 100, "block": 4, "seed": 12345}
+    )
+    shrinkage: dict[str, Any] = field(
+        default_factory=lambda: {"enabled": True, "target": "constant_correlation"}
+    )
     #: Signal cache TTLs (hours): grades 6h, insider 12h, 13F 24h, funds 24h.
     signal_ttls_hours: dict[str, Any] = field(
         default_factory=lambda: {
@@ -116,6 +138,11 @@ _RAW_KEYS = {
     "benchmarks",
     "cap_tier_bounds",
     "benchmark_matrix",
+    "benchmark_registry_path",
+    "benchmark_family",
+    "validation_margin",
+    "validation_min_obs",
+    "validation_window",
     "perf_window",
     "return_frequency",
     "risk_free_annual",
@@ -124,6 +151,18 @@ _RAW_KEYS = {
     "chart_dpi",
     "pdf_engine",
     "pdf_on_export",
+    "ui",
+    "portfolio_freq",
+    "portfolio_window",
+    "portfolio_min_obs",
+    "short_history_policy",
+    "allow_shorts",
+    "max_weight",
+    "expected_return_mode",
+    "portfolio_custom_means",
+    "portfolio_market_proxy",
+    "frontier_resampling",
+    "shrinkage",
 }
 
 
@@ -183,6 +222,26 @@ def load_config(path: str | Path | None = None) -> Config:
     if config.max_workers < 1:
         config.max_workers = 1
     return config
+
+
+def save_ui(ui: dict[str, Any], path: str | Path | None = None) -> bool:
+    """Persist the web-UI preferences map into config.json's ``ui`` key.
+
+    Read-modify-write so hand-edited keys survive. Never raises."""
+    target = Path(path) if path is not None else config_path()
+    try:
+        raw: dict[str, Any] = {}
+        if target.exists():
+            loaded = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw = loaded
+        raw["ui"] = ui
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
+        return True
+    except (OSError, ValueError):
+        log.warning("could not persist ui prefs to %s", target, exc_info=True)
+        return False
 
 
 def save_saved_screens(

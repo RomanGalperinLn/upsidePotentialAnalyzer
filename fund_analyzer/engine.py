@@ -551,16 +551,18 @@ def run_screen(
     }
 
 
-def estimate_report_calls(n_holdings: int, n_benchmarks: int) -> int:
+def estimate_report_calls(n_holdings: int, n_benchmarks: int, n_candidates: int = 0) -> int:
     """Upper-bound data requests for a report (§2 cost governor).
 
     After the v4.1 scope reduction the report fetches no per-holding market
     data — holdings still cost one quote each inside the analyze pipeline, and
     the report adds the fund's history + meta (2) and each benchmark's
-    history + meta (2 each). Cache hits reduce the real count; this is the
-    pre-flight worst case.
+    history + meta (2 each). Benchmark resolution's Layer-3 empirical validation
+    fetches up to ``n_candidates`` candidate histories (one each, and they
+    overlap the selected benchmarks and cache). Cache hits reduce the real
+    count; this is the pre-flight worst case.
     """
-    return n_holdings + n_benchmarks * 2 + 2
+    return n_holdings + n_benchmarks * 2 + n_candidates + 2
 
 
 def generate_report(
@@ -581,7 +583,8 @@ def generate_report(
     """
     import datetime as _dt
 
-    from .benchmarks import select_with_detection
+    from . import benchmark as bench
+    from .analytics import to_returns, window_slice
     from .providers.marketdata import MarketDataProvider
     from .report import builder
 
@@ -616,17 +619,21 @@ def generate_report(
         if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
     ]
 
-    # 2. Fund metadata + holdings drive size/style benchmark selection.
+    # 2. Fund metadata + holdings drive the four-layer benchmark resolution.
     step("Fetching fund metadata")
     meta = market.get_fund_meta(ticker) or {}
     override = benchmarks or _configured_benchmarks(config, ticker)
-    selected, detection = select_with_detection(
-        ticker, meta, holdings=rows_ext, override=override,
-        cap_tier_bounds=getattr(config, "cap_tier_bounds", None),
-        benchmark_matrix=getattr(config, "benchmark_matrix", None),
-    )
+    resolver_cfg = bench.ResolverConfig.from_config(config)
+    val_window = str(getattr(config, "validation_window", "3y"))
 
-    estimate = estimate_report_calls(len(rows_ext), len(selected))
+    # Metadata-only pass first: sizes the Layer-3 candidate pool so the cost
+    # governor can account for the candidate-history fetches before any run.
+    meta_only = bench.resolve(ticker, meta, holdings=rows_ext, override=override,
+                              config=resolver_cfg, returns_fetcher=None)
+    pool, _pi = bench.build_candidate_pool(
+        ticker, meta_only.primary, meta_only.stated, meta_only.region,
+        meta_only.tier, meta_only.style, resolver_cfg.matrix, resolver_cfg.family)
+    estimate = estimate_report_calls(len(rows_ext), 3, len(pool))
     if estimate > config.fmp_call_budget and not confirm_over_budget:
         return {
             "available": False,
@@ -640,16 +647,36 @@ def generate_report(
             ),
         }
 
-    # 3. Price history: fund, benchmarks, and every analyzed holding.
+    # Price-history cache shared by Layer-3 validation and the report itself, so
+    # candidate histories fetched for validation are reused, not re-requested.
+    price_cache: dict[str, Any] = {}
+
+    def _prices(symbol: str) -> dict[str, Any]:
+        if symbol not in price_cache:
+            price_cache[symbol] = market.get_price_history(symbol) or {}
+        return price_cache[symbol]
+
+    def _returns(symbol: str):
+        series = (_prices(symbol) or {}).get("total_return")
+        if series is None or len(series) < 2:
+            return None
+        return to_returns(window_slice(series, val_window), "weekly")
+
+    # 3. Resolve + empirically validate against the fund's own returns (Layer 3).
+    step("Resolving & validating benchmark")
+    resolution = bench.resolve(ticker, meta, holdings=rows_ext, override=override,
+                               config=resolver_cfg, returns_fetcher=_returns)
+    selected = resolution.benchmarks(max_benchmarks=3)
+
+    # Price history: fund + the selected benchmarks (reusing the cache).
     history: dict[str, Any] = {}
-    step(f"Fetching {ticker} price history")
-    fund_history = market.get_price_history(ticker)
+    fund_history = _prices(ticker)
     if fund_history:
         history[ticker] = fund_history
     benchmark_meta: dict[str, Any] = {}
     for benchmark in selected:
         step(f"Fetching {benchmark.symbol} history")
-        series = market.get_price_history(benchmark.symbol)
+        series = _prices(benchmark.symbol)
         if series:
             history[benchmark.symbol] = series
         benchmark_meta[benchmark.symbol] = market.get_fund_meta(benchmark.symbol) or {}
@@ -665,7 +692,7 @@ def generate_report(
         "analysis": analysis,
         "fund_meta": meta,
         "benchmarks": selected,
-        "benchmark_detection": detection,
+        "benchmark_resolution": resolution.to_dict(),
         "history": history,
         "benchmark_meta": benchmark_meta,
         "config": {
@@ -685,6 +712,133 @@ def generate_report(
         "data": data,
         "calls": market.call_count,
         "fund": ticker,
+    }
+
+
+def analyze_portfolio_csv(
+    csv_text: str,
+    *,
+    progress: Callable[[int, int, str], None] | None = None,
+    as_of: str | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """Full portfolio (Markowitz/CAPM) analysis from a user CSV (v6, §10).
+
+    Wires the real providers — total-return price history and fund holdings —
+    into the pure orchestration in :mod:`fund_analyzer.portfolio_engine`. All
+    network lives here; the analysis itself is deterministic and offline.
+    ``overrides`` (freq/window/allow_shorts/max_weight/rf_annual/proxy/…) beat
+    config. Returns the serializable result dict.
+    """
+    import datetime as _dt
+
+    from . import portfolio_engine as pe
+    from .providers.marketdata import MarketDataProvider
+
+    config = get_config()
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    provider = YahooProvider(cache=cache)
+    chain = build_holdings_chain(provider, cache, config.holdings_providers)
+
+    _price_cache: dict[str, Any] = {}
+
+    def price_history(symbol: str):
+        if symbol not in _price_cache:
+            hist = market.get_price_history(symbol)
+            _price_cache[symbol] = (hist or {}).get("total_return")
+        return _price_cache[symbol]
+
+    _holdings_cache: dict[str, Any] = {}
+
+    def holdings_lookup(symbol: str):
+        if symbol in _holdings_cache:
+            return _holdings_cache[symbol]
+        result = None
+        try:
+            meta = market.get_fund_meta(symbol) or {}
+            qt = str(meta.get("quote_type") or "").upper()
+            if qt in ("ETF", "MUTUALFUND", "FUND", ""):     # try funds (and unknowns)
+                res = resolve_holdings(normalize_ticker(symbol), provider, chain, [])
+                holdings = [
+                    {"symbol": h.symbol, "weight": h.weight, "sector": getattr(h, "sector", None)}
+                    for h in res.holdings if h.weight and h.weight > 0
+                ]
+                if len(holdings) >= 2:                       # a real fund decomposition
+                    result = (holdings, bool(res.full))
+        except Exception:  # noqa: BLE001 — a non-fund / failed lookup is just "direct"
+            log.debug("holdings lookup failed for %s (treated as direct)", symbol, exc_info=True)
+        _holdings_cache[symbol] = result
+        return result
+
+    settings = pe.PortfolioSettings.from_config(config, **overrides)
+    as_of = as_of or _dt.date.today().isoformat()
+    return pe.run_portfolio_analysis(
+        csv_text, settings, price_history,
+        holdings_lookup=holdings_lookup, as_of=as_of, progress=progress,
+    )
+
+
+def benchmark_debug(
+    fund: str,
+    top_n: int = 10,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Full benchmark-resolution trace for a fund (the ``benchmark-debug`` tool).
+
+    Runs the identical resolver the report uses — registry → category →
+    holdings → empirical validation — with a real return-history fetcher, and
+    returns the resolution dict plus the raw category. This is the user's
+    one-command double-check that a benchmark is right (§5). Expected failures
+    surface as :class:`ValueError`.
+    """
+    from . import benchmark as bench
+    from .analytics import to_returns, window_slice
+    from .providers.marketdata import MarketDataProvider
+
+    try:
+        ticker = normalize_ticker(fund)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    config = get_config()
+    analysis = analyze_fund(ticker, top_n=top_n, record_history=False, max_workers=config.max_workers)
+    rows_ext = [
+        r for r in analysis.get("rows_ext", [])
+        if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
+    ]
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    meta = market.get_fund_meta(ticker) or {}
+    override = _configured_benchmarks(config, ticker)
+    resolver_cfg = bench.ResolverConfig.from_config(config)
+    val_window = str(getattr(config, "validation_window", "3y"))
+
+    price_cache: dict[str, Any] = {}
+
+    def _prices(symbol: str) -> dict[str, Any]:
+        if symbol not in price_cache:
+            if progress is not None:
+                progress(len(price_cache) + 1, len(price_cache) + 1, f"history {symbol}")
+            price_cache[symbol] = market.get_price_history(symbol) or {}
+        return price_cache[symbol]
+
+    def _returns(symbol: str):
+        series = (_prices(symbol) or {}).get("total_return")
+        if series is None or len(series) < 2:
+            return None
+        return to_returns(window_slice(series, val_window), "weekly")
+
+    resolution = bench.resolve(ticker, meta, holdings=rows_ext, override=override,
+                               config=resolver_cfg, returns_fetcher=_returns)
+    return {
+        "fund": ticker,
+        "fund_name": meta.get("name"),
+        "category": meta.get("category"),
+        "family": resolver_cfg.family,
+        "validation_margin": resolver_cfg.validation_margin,
+        "validation_min_obs": resolver_cfg.validation_min_obs,
+        "resolution": resolution.to_dict(),
     }
 
 
