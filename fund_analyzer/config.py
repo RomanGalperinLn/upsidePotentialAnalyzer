@@ -60,10 +60,7 @@ class Config:
     return_frequency: str = "weekly"  # daily | weekly | monthly
     risk_free_annual: float = 0.04  # documented constant; update periodically
     var_horizon_days: int = 5
-    enable_factor_model: bool = False
     enable_stress_episodes: bool = False
-    #: Sections to include; None = all (see report.builder.SECTIONS).
-    report_sections: Any = None
     chart_dpi: int = 150
     #: Signal cache TTLs (hours): grades 6h, insider 12h, 13F 24h, funds 24h.
     signal_ttls_hours: dict[str, Any] = field(
@@ -98,9 +95,7 @@ _RAW_KEYS = {
     "return_frequency",
     "risk_free_annual",
     "var_horizon_days",
-    "enable_factor_model",
     "enable_stress_episodes",
-    "report_sections",
     "chart_dpi",
 }
 
@@ -129,8 +124,8 @@ def load_config(path: str | Path | None = None) -> Config:
         default_value = getattr(defaults, key)
         value = raw[key]
         if default_value is None:
-            # Free-form keys (benchmarks, report_sections): accept any shape;
-            # the consumer validates. None stays None.
+            # Free-form keys (benchmarks): accept any shape; the consumer
+            # validates. None stays None.
             setattr(config, key, value)
         elif isinstance(default_value, bool):  # bool BEFORE int (bool ⊂ int)
             if isinstance(value, bool):

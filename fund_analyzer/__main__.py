@@ -258,7 +258,6 @@ def _report_main(argv: list[str]) -> int:
     parser.add_argument("--top", type=int, default=10, metavar="N",
                         help="holdings to analyze when the fund has no full holdings file")
     parser.add_argument("--depth", metavar="SPEC", help="issuer-holdings depth, e.g. top25 or 0.9")
-    parser.add_argument("--no-signals", action="store_true", help="skip the signals section")
     parser.add_argument("--appendix", action="store_true",
                         help="also write a CSV of the holdings table")
     parser.add_argument("--open", action="store_true", dest="open_after",
@@ -275,7 +274,6 @@ def _report_main(argv: list[str]) -> int:
             args.fund,
             benchmarks=args.benchmarks,
             window=args.window,
-            include_signals=not args.no_signals,
             confirm_over_budget=args.yes,
             top_n=args.top,
             depth=_parse_depth(args.depth),

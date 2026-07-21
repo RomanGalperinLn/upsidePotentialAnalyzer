@@ -552,20 +552,21 @@ def run_screen(
 
 
 def estimate_report_calls(n_holdings: int, n_benchmarks: int) -> int:
-    """Upper-bound market-data calls for a full report (§2 cost governor).
+    """Upper-bound data requests for a report (§2 cost governor).
 
-    Per holding: history + fundamentals + dividends (3). Per benchmark:
-    history + meta (2). Plus the fund's own history, meta and dividends.
-    Cache hits reduce the real count; this is the pre-flight worst case.
+    After the v4.1 scope reduction the report fetches no per-holding market
+    data — holdings still cost one quote each inside the analyze pipeline, and
+    the report adds the fund's history + meta (2) and each benchmark's
+    history + meta (2 each). Cache hits reduce the real count; this is the
+    pre-flight worst case.
     """
-    return n_holdings * 3 + n_benchmarks * 2 + 3
+    return n_holdings + n_benchmarks * 2 + 2
 
 
 def generate_report(
     fund: str,
     benchmarks: Sequence[str] | None = None,
     window: str | None = None,
-    include_signals: bool = True,
     progress: Callable[[int, int, str], None] | None = None,
     confirm_over_budget: bool = False,
     top_n: int = 10,
@@ -649,66 +650,19 @@ def generate_report(
             history[benchmark.symbol] = series
         benchmark_meta[benchmark.symbol] = market.get_fund_meta(benchmark.symbol) or {}
 
-    holding_history: dict[str, Any] = {}
-    fundamentals: dict[str, Any] = {}
-    dividends: dict[str, Any] = {}
-
-    def fetch_holding(row: dict[str, Any]) -> tuple[str, Any, Any, Any]:
-        symbol = row["symbol"]
-        return (
-            symbol,
-            market.get_price_history(symbol, period="2y"),
-            market.get_fundamentals(symbol),
-            market.get_dividends(symbol, price=row.get("price")),
-        )
-
-    from concurrent.futures import ThreadPoolExecutor
-
-    with ThreadPoolExecutor(max_workers=max(1, min(4, config.max_workers))) as pool:
-        for symbol, series, fundamental, dividend in pool.map(fetch_holding, rows_ext):
-            step(f"Fetching {symbol}")
-            if series:
-                holding_history[symbol] = series
-            if fundamental:
-                fundamentals[symbol] = fundamental
-            if dividend:
-                dividends[symbol] = dividend
-
-    step("Fetching fund distributions")
-    fund_dividends = market.get_dividends(ticker)
-    if fund_dividends:
-        dividends[ticker] = fund_dividends
-
-    # 4. Benchmark-level weighted fundamentals, for the fund-vs-benchmark table.
-    benchmark_fundamentals: dict[str, Any] = {}
-    primary = selected[0].symbol if selected else None
-    if primary:
-        step(f"Fetching {primary} fundamentals")
-        benchmark_fundamentals[primary] = market.get_fundamentals(primary) or {}
-
-    # 5. Signals (v3) — optional, uses its own source and cost rules.
-    signals: dict[str, Any] = {"available": False, "reason": "Signals not requested."}
-    if include_signals:
-        step("Scoring signals")
-        try:
-            signals = fetch_signals(analysis, confirm_over_budget=True)
-        except Exception:
-            log.debug("signals unavailable for report", exc_info=True)
-            signals = {"available": False, "reason": "Signal data unavailable."}
-
+    # v4.1 scope reduction: the report no longer shows dividends,
+    # fundamentals, per-holding beta, correlation, technicals, or signals, so
+    # none of the per-holding market-data fetching those needed happens here.
+    # The report's incremental data is just fund + benchmark price history and
+    # metadata; holdings data comes from the analyze_fund pipeline above.
     bundle = {
         "fund": ticker,
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "analysis": analysis,
-        "signals": signals,
         "fund_meta": meta,
         "benchmarks": selected,
         "history": history,
-        "holding_history": holding_history,
-        "fundamentals": fundamentals,
-        "dividends": dividends,
         "benchmark_meta": benchmark_meta,
-        "benchmark_fundamentals": benchmark_fundamentals,
         "config": {
             "perf_window": window,
             "return_frequency": getattr(config, "return_frequency", "weekly"),
@@ -719,8 +673,7 @@ def generate_report(
     }
     step("Building report")
     data = builder.compute_report(bundle)
-    sections = getattr(config, "report_sections", None) or None
-    html_text = builder.render_html(data, sections)
+    html_text = builder.render_html(data)
     return {
         "available": True,
         "html": html_text,
@@ -988,6 +941,7 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
             "target": r.quote.target,
             "target_low": r.quote.target_low,
             "target_high": r.quote.target_high,
+            "target_stat": r.quote.target_stat,  # "median" | "mean" (report target-source column)
             "upside": r.quote.upside,
             "n_analysts": r.quote.n_analysts,
             "flags": list(r.quote.flags),
