@@ -243,6 +243,172 @@ def _screen_main(argv: list[str]) -> int:
         return 1
 
 
+def format_benchmark_trace(payload: dict) -> str:
+    """Render a ``benchmark_debug`` payload as a plain-text trace (§5)."""
+    res = payload.get("resolution") or {}
+    lines: list[str] = []
+    name = f" — {payload['fund_name']}" if payload.get("fund_name") else ""
+    lines.append(f"Benchmark resolution for {payload.get('fund')}{name}")
+    lines.append(f"  raw category:   {payload.get('category') or '(none)'}")
+    lines.append(f"  family:         {payload.get('family')}  "
+                 f"(margin {payload.get('validation_margin')}, min_obs {payload.get('validation_min_obs')})")
+    lines.append("")
+    lines.append("  Layers")
+    for t in res.get("trace") or []:
+        lines.append(f"    [{t['layer']:<10}] {t['verdict']}")
+        lines.append(f"                 input:  {t['input']}")
+        lines.append(f"                 why:    {t['detail']}")
+    lines.append("")
+    lines.append(f"  Region:  {res.get('region')}   ({res.get('region_source')})")
+    lines.append(f"  Tier:    {res.get('tier') or '—'}   ({res.get('tier_source')})")
+    lines.append(f"  Style:   {res.get('style') or '—'}   ({res.get('style_source')})")
+    lines.append("")
+    cands = [c for c in (res.get("candidates") or []) if c.get("r_squared") is not None]
+    if cands:
+        lines.append("  Empirical fit (fund vs candidates, weekly total returns):")
+        lines.append("    proxy   index                          R²     tracking-err  obs   metadata-fit")
+        for c in cands[:10]:
+            te = f"{c['tracking_error'] * 100:5.1f}%" if c.get("tracking_error") is not None else "   —  "
+            fit = "near" if c.get("plausible") else "far"
+            lines.append(f"    {c['symbol']:<7} {(c.get('index_name') or '')[:28]:<28}  "
+                         f"{c['r_squared']:.2f}   {te}       {c.get('observations'):>4}  {fit}")
+    else:
+        lines.append("  Empirical fit: unavailable (insufficient overlapping history)")
+    lines.append("")
+    stated = f"  stated:  {res.get('stated')} ({res.get('stated_name')})" if res.get("stated") else ""
+    secondary = f"  context: {res.get('secondary')} ({res.get('secondary_name')})" if res.get("secondary") else ""
+    lines.append(f"  → PRIMARY: {res.get('primary')} ({res.get('primary_name')})"
+                 + ("  [validated]" if res.get("validated") else ""))
+    if stated:
+        lines.append(stated)
+    if secondary:
+        lines.append(secondary)
+    if res.get("flags"):
+        lines.append(f"  flags:   {', '.join(res['flags'])}")
+    for line in res.get("disclosures") or []:
+        lines.append(f"  ! {line}")
+    return "\n".join(lines)
+
+
+def _portfolio_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer portfolio my.csv [...]`` — Markowitz/CAPM (§10)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer portfolio",
+        description="Mean-variance portfolio analysis of a holdings CSV "
+                    "(descriptive; historical-sample estimates, not advice).",
+    )
+    parser.add_argument("csv", help="path to a holdings CSV (ticker + shares|weight|cost)")
+    parser.add_argument("--freq", choices=["daily", "weekly", "monthly"], default=None)
+    parser.add_argument("--window", default=None, help="history window, e.g. 3y")
+    parser.add_argument("--shorts", dest="allow_shorts", action="store_true", default=None)
+    parser.add_argument("--no-shorts", dest="allow_shorts", action="store_false", default=None)
+    parser.add_argument("--max-weight", type=float, default=None, dest="max_weight")
+    parser.add_argument("--rf", type=float, default=None, dest="rf_annual", help="annual risk-free rate")
+    parser.add_argument("--proxy", default=None, dest="market_proxy", help="market proxy for beta")
+    parser.add_argument("--out", metavar="PATH", help="write an HTML/PDF report")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        with open(args.csv, "r", encoding="utf-8-sig") as fh:
+            csv_text = fh.read()
+    except OSError as exc:
+        print(f"Error: cannot read {args.csv}: {exc}", file=sys.stderr)
+        return 1
+
+    overrides = {k: getattr(args, k) for k in
+                 ("freq", "window", "allow_shorts", "max_weight", "rf_annual", "market_proxy")
+                 if getattr(args, k) is not None}
+    from .engine import analyze_portfolio_csv
+
+    print(f"Analyzing portfolio from {args.csv} — fetching market data…")
+    result = analyze_portfolio_csv(
+        csv_text, **overrides,
+        progress=(lambda i, n, label: print(f"  [{i}] {label}", flush=True)) if args.verbose else None)
+    if not result.get("ok"):
+        print(f"Error: {result.get('error')}", file=sys.stderr)
+        return 1
+    _print_portfolio_summary(result)
+    if args.out:
+        from .portfolio_report import render_html
+
+        html_text = render_html(result)
+        if args.out.lower().endswith(".pdf"):
+            from .engine import write_report_pdf
+
+            res = write_report_pdf(html_text, args.out)
+            print(f"PDF: {res.path or res.html_path}")
+        else:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(html_text)
+            print(f"Report written to {args.out}")
+    return 0
+
+
+def _print_portfolio_summary(result: dict) -> None:
+    prov = result["provenance"]
+    port = result["portfolio"]
+    print(f"\nWindow {prov['window']} · {prov['frequency']} · {prov['observations']} obs · "
+          f"proxy {prov['market_proxy']} · rF {prov['rf_annual']:.1%}")
+    print(f"Portfolio (as held): return {port['mean_annual']:+.1%} ann, "
+          f"vol {port['std_annual']:.1%} ann, Sharpe {port['sharpe']:.2f}, "
+          f"beta {port['beta'] if port['beta'] is None else round(port['beta'], 2)}, "
+          f"effective N {port['effective_n']:.1f}")
+    print("\nResolved weights (risky book):")
+    for a in result["assets"]:
+        print(f"  {a['ticker']:<8} {a['weight']:6.1%}   μ {a['mean_annual']:+.1%}±{a['se_annual']:.1%}  "
+              f"σ {a['sigma_annual']:.1%}  β {a['beta'] if a['beta'] is None else round(a['beta'], 2)}")
+
+    def fmt_w(p):
+        return ", ".join(f"{t} {w:.0%}" for t, w in sorted(p["weights"].items(), key=lambda kv: -kv[1]) if w > 0.005)
+
+    np_ = result["named_portfolios"]
+    print(f"\nMinimum-variance portfolio: {fmt_w(np_['mvp'])}")
+    print(f"Tangency (max-Sharpe) portfolio: {fmt_w(np_['tangency'])}")
+    print(f"  ⚠ {np_['tangency'].get('note', '')}")
+    line = result["efficiency_gap"].get("line")
+    if line:
+        print(f"\nEfficiency gap: {line}")
+    lt = result.get("look_through")
+    if lt:
+        print(f"\nLook-through: line-item effective N {lt['line_item_effective_n']:.1f} vs "
+              f"look-through {lt['look_through_effective_n']:.1f}")
+    print(f"\n{result['compliance']['portfolio']}")
+
+
+def _benchmark_debug_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer benchmark-debug TICKER`` — print the full trace (§5)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer benchmark-debug",
+        description="Show the full four-layer benchmark resolution trace for a fund: "
+                    "registry/category/holdings verdicts with sources, the candidate "
+                    "R²/tracking-error table, and the final choice with any flags.",
+    )
+    parser.add_argument("fund", help="fund ticker, e.g. ARTSX")
+    parser.add_argument("--top", type=int, default=10, metavar="N",
+                        help="holdings to sample for the holdings layer (default 10)")
+    parser.add_argument("--json", action="store_true", help="emit the raw resolution JSON")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import benchmark_debug
+
+        payload = benchmark_debug(args.fund, top_n=args.top)
+    except (core.FundAnalyzerError, ValueError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        import json as _json
+
+        print(_json.dumps(payload, indent=2, default=str))
+    else:
+        print(format_benchmark_trace(payload))
+    return 0
+
+
 def _report_main(argv: list[str]) -> int:
     """``python -m fund_analyzer report QQQ [...]`` — full research report (§14.5)."""
     parser = argparse.ArgumentParser(
@@ -360,6 +526,10 @@ def main(argv: list[str] | None = None) -> int:
         return _screen_main(argv[1:])
     if argv and argv[0] == "report":
         return _report_main(argv[1:])
+    if argv and argv[0] == "benchmark-debug":
+        return _benchmark_debug_main(argv[1:])
+    if argv and argv[0] == "portfolio":
+        return _portfolio_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:
