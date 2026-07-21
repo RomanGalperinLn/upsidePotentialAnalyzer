@@ -515,6 +515,7 @@ class YahooProvider:
             sector=sector,
             trailing_pe=_positive_number(info.get("trailingPE")),
             forward_pe=_positive_number(info.get("forwardPE")),
+            market_cap=_positive_number(info.get("marketCap")),
         )
 
 

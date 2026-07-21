@@ -138,6 +138,7 @@ class UpsideQuote:
     sector: str | None = None  # Yahoo sector (issuer-file sector wins if set)
     trailing_pe: float | None = None
     forward_pe: float | None = None
+    market_cap: float | None = None  # for holdings-weighted cap-tier detection
     expected_move: float | None = None  # options-implied ±fraction (Mode C)
     expected_move_expiry: str | None = None  # expiry date the move refers to
     dispersion: float | None = None  # (high − low) / target, set by the model

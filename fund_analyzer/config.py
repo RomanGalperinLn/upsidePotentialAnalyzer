@@ -55,7 +55,25 @@ class Config:
     saved_screens: list[Any] = field(default_factory=list)
     # --- v4: research report ------------------------------------------------
     #: Benchmark override: ["SPY"] globally, or {"QQQ": ["SPY","IWM"], "*": [...]}
+    #: Highest priority — always wins over size/style auto-selection.
     benchmarks: Any = None
+    #: Cap-tier thresholds (USD upper bounds): micro<300M, small<2B, mid<10B,
+    #: ≥10B large. User-editable so the cutoffs aren't hardcoded.
+    cap_tier_bounds: dict[str, Any] = field(
+        default_factory=lambda: {"micro": 300_000_000.0, "small": 2_000_000_000.0,
+                                 "mid": 10_000_000_000.0}
+    )
+    #: Size × style benchmark matrix: {tier: {value/blend/growth: symbol}}.
+    benchmark_matrix: dict[str, Any] = field(
+        default_factory=lambda: {
+            "large": {"value": "IVE", "blend": "IVV", "growth": "IVW"},
+            "mid": {"value": "IJJ", "blend": "IJH", "growth": "IJK"},
+            "small": {"value": "IJS", "blend": "IJR", "growth": "IJT"},
+            "micro": {"value": "IWC", "blend": "IWC", "growth": "IWC"},
+            "total_market": {"value": "VTI", "blend": "VTI", "growth": "VTI"},
+            "multi": {"value": "VTI", "blend": "VTI", "growth": "VTI"},
+        }
+    )
     perf_window: str = "1Y"
     return_frequency: str = "weekly"  # daily | weekly | monthly
     risk_free_annual: float = 0.04  # documented constant; update periodically
@@ -91,6 +109,8 @@ _RAW_KEYS = {
     "saved_screens",
     "signal_ttls_hours",
     "benchmarks",
+    "cap_tier_bounds",
+    "benchmark_matrix",
     "perf_window",
     "return_frequency",
     "risk_free_annual",
