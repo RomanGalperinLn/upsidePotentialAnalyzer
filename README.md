@@ -362,9 +362,48 @@ in code and asserted in tests, so a careless edit fails loudly rather than
 shipping advice. Analyst targets are labeled third-party opinion, and the
 standing disclaimer appears in the header, conclusion and footer.
 
-**Print to PDF:** open the file and press Ctrl/Cmd-P. The `@media print` rules
-avoid splitting rows or charts across pages and repeat table headers. A PDF
-*engine* is deliberately not bundled.
+**PDF export.** The report generates a real `.pdf` directly from the same HTML
+and print stylesheet — there is only one report layout:
+
+```bash
+python3 -m fund_analyzer report ARTSX --format pdf              # → ARTSX_..._report.pdf
+python3 -m fund_analyzer report QQQ --format both --open        # HTML + PDF
+python3 -m fund_analyzer report QQQ --format pdf --pdf-engine browser   # write HTML for manual print
+```
+
+In the GUI: **Export PDF** beside **Export Full Report** (off-thread, opens
+the result on success).
+
+Two renderers behind one button:
+
+- **WeasyPrint** (default) turns the HTML into a PDF with no browser and no
+  user step, honoring the `@media print` CSS (page breaks, repeating table
+  headers, page numbers). Its catch is a **native-library chain**
+  (GTK/Pango/Cairo/Fontconfig) that is *not* pip-installable: `pip install
+  weasyprint` succeeds but rendering needs the GTK runtime on Windows,
+  `brew install pango` on macOS, or the libpango/cairo packages on Linux.
+- **Browser print** is the guaranteed fallback. If WeasyPrint's native libs
+  are missing, the PDF export **degrades automatically** — it writes the HTML
+  and tells you to open it and Save-as-PDF (Ctrl/Cmd-P). It never crashes or
+  fails silently. You can force this path with `--pdf-engine browser` or
+  `"pdf_engine": "browser"` in config.
+- **Playwright** (headless Chromium) is an optional higher-fidelity engine.
+  It is **not bundled** (a Chromium download is ~150 MB, against the
+  single-exe goal); install it yourself (`pip install playwright && playwright
+  install chromium`) and select `--pdf-engine playwright`.
+
+**Windows packaging note.** The `.exe` bundles the GTK runtime DLLs (via the
+spec's `GTK_RUNTIME_BIN`) so one-click WeasyPrint PDF works on a clean Windows
+box; a CI job builds on `windows-latest` and generates a PDF with GTK removed
+from PATH to prove only the bundled libs are used. **Bundling GTK adds roughly
+40–80 MB to the build.** If that is unacceptable, set `"pdf_engine": "browser"`
+and drop the GTK block from the spec — the app then ships browser-print as the
+default PDF path with no size cost. A default font is bundled so HTML/CSS text
+renders on minimal-font machines (chart text is already rasterized in the
+base64 PNGs).
+
+**Config:** `"pdf_engine"` (`weasyprint`|`browser`|`playwright`),
+`"pdf_on_export"` (also emit a PDF whenever HTML is exported).
 
 **v4 config keys:** `benchmarks`, `perf_window` (3M/6M/YTD/1Y/3Y/5Y),
 `return_frequency` (daily/weekly/monthly), `risk_free_annual` (default 0.04 —

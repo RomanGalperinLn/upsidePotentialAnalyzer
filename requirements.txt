@@ -11,6 +11,16 @@ matplotlib>=3.8        # embedded chart via the TkAgg backend
 # --- v2: issuer full-holdings files ------------------------------------------
 openpyxl>=3.1          # SSGA/SPDR publish holdings as XLSX (also in the spec)
 
+# --- v6: direct PDF export ---------------------------------------------------
+# WeasyPrint renders the report HTML → PDF offline. IMPORTANT: it depends on
+# native GTK/Pango/Cairo libraries that are NOT pip-installable — on Windows
+# they need the GTK runtime, on macOS `brew install pango`, on Linux the
+# libpango/cairo packages. The app degrades to browser print when they are
+# absent, so this dependency is effectively optional at runtime.
+weasyprint>=60
+# playwright is NOT listed: the higher-fidelity Chromium engine is opt-in and
+# downloads ~150 MB. Install it yourself to use --pdf-engine playwright.
+
 # --- Test-only (offline suite: `python -m pytest`) --------------------------
 pytest>=8.0
 

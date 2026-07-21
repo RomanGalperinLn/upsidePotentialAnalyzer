@@ -254,7 +254,11 @@ def _report_main(argv: list[str]) -> int:
                         help="override benchmark selection (e.g. SPY IWM)")
     parser.add_argument("--window", default=None,
                         help="performance window: 3M/6M/YTD/1Y/3Y/5Y (default from config)")
-    parser.add_argument("--out", metavar="PATH", help="output file (default {FUND}_{date}_report.html)")
+    parser.add_argument("--out", metavar="PATH", help="output file (default {FUND}_{date}_report.<ext>)")
+    parser.add_argument("--format", choices=["html", "pdf", "both"], default="html",
+                        help="output format (default html)")
+    parser.add_argument("--pdf-engine", choices=["weasyprint", "browser", "playwright"],
+                        default=None, help="PDF renderer (default from config: weasyprint)")
     parser.add_argument("--top", type=int, default=10, metavar="N",
                         help="holdings to analyze when the fund has no full holdings file")
     parser.add_argument("--depth", metavar="SPEC", help="issuer-holdings depth, e.g. top25 or 0.9")
@@ -285,18 +289,52 @@ def _report_main(argv: list[str]) -> int:
             if outcome.get("over_budget"):
                 print("Re-run with --yes to confirm.", file=sys.stderr)
             return 1
-        path = args.out or default_report_filename(outcome["fund"])
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(outcome["html"])
-        print(f"Report written to {path} ({outcome.get('calls', 0)} data requests)")
+        html_text = outcome["html"]
+        want_html = args.format in ("html", "both")
+        want_pdf = args.format in ("pdf", "both")
+
+        # Resolve the base path/stem for whatever formats are requested.
+        base = args.out
+        stem = (base.rsplit(".", 1)[0] if base else None) or default_report_filename(
+            outcome["fund"], ""
+        ).rstrip(".")
+        html_path = (
+            base if (base and base.lower().endswith(".html"))
+            else stem + ".html"
+        )
+        pdf_path = (
+            base if (base and base.lower().endswith(".pdf"))
+            else stem + ".pdf"
+        )
+
+        opened = None
+        if want_html or not want_pdf:
+            with open(html_path, "w", encoding="utf-8") as handle:
+                handle.write(html_text)
+            print(f"Report written to {html_path} ({outcome.get('calls', 0)} data requests)")
+            opened = html_path
+        if want_pdf:
+            from .engine import write_report_pdf
+
+            result = write_report_pdf(html_text, pdf_path, engine=args.pdf_engine)
+            if result.ok and result.path:
+                print(f"PDF written to {result.path} (engine: {result.engine})")
+                opened = result.path
+            elif result.ok and result.html_path:  # browser fallback
+                print(f"PDF engine unavailable — HTML written to {result.html_path}")
+                print(result.reason)
+                opened = result.html_path
+            else:
+                print(f"PDF export failed: {result.reason}", file=sys.stderr)
+                return 1
         if args.appendix:
-            csv_path = str(path).rsplit(".", 1)[0] + "_holdings.csv"
+            csv_path = stem + "_holdings.csv"
             report.write_csv_from_result(outcome["data"], csv_path)
             print(f"Appendix written to {csv_path}")
-        if args.open_after:
+        if args.open_after and opened:
             import webbrowser
 
-            webbrowser.open(f"file://{os.path.abspath(path)}")
+            webbrowser.open(f"file://{os.path.abspath(opened)}")
         return 0
     except (ValueError, core.FundAnalyzerError) as exc:
         if args.verbose:

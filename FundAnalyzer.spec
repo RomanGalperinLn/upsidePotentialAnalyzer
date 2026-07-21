@@ -27,12 +27,53 @@ hiddenimports: list = []
 
 # Mandatory collect-alls. curl_cffi carries native transport binaries;
 # customtkinter carries JSON theme data; openpyxl (v2: SSGA XLSX holdings
-# files) ships data files PyInstaller misses.
-for _pkg in ("customtkinter", "curl_cffi", "openpyxl"):
-    _d, _b, _h = collect_all(_pkg)
-    datas += _d
-    binaries += _b
-    hiddenimports += _h
+# files) ships data files PyInstaller misses; weasyprint (v6 PDF) ships data
+# and Python deps (pydyf, tinycss2, cssselect2, pyphen, tinyhtml5).
+for _pkg in ("customtkinter", "curl_cffi", "openpyxl", "weasyprint"):
+    try:
+        _d, _b, _h = collect_all(_pkg)
+        datas += _d
+        binaries += _b
+        hiddenimports += _h
+    except Exception as _exc:  # weasyprint optional — build must not fail on it
+        print(f"[spec] collect_all({_pkg}) skipped: {_exc}")
+
+# --- v6 PDF: WeasyPrint native runtime (GTK/Pango/Cairo/Fontconfig) ----------
+#
+# THE HARD PART. collect_all only gathers the Python package — WeasyPrint's
+# actual rendering needs native GTK/Pango/Cairo/Fontconfig DLLs that are NOT
+# in the wheel. On a clean Windows box without them, write_pdf() raises
+# OSError at import; the app then degrades to browser print (never crashes),
+# but for a true one-click PDF the GTK runtime DLLs must be bundled here.
+#
+# Approach (must be verified on the windows-latest CI build, per §3.3):
+#   1. Install the GTK3 runtime on the build machine (e.g. the
+#      gtk3-runtime installer, or MSYS2's mingw-w64 pango). The CI workflow
+#      sets GTK_RUNTIME_BIN to its `bin` directory.
+#   2. We bundle every DLL from that directory into the app root so WeasyPrint
+#      finds libgobject-2.0, libpango, libcairo, libfontconfig, etc. at runtime.
+#   3. A default font (DejaVuSans) is bundled so HTML/CSS text resolves on a
+#      machine with minimal fonts (chart text is already rasterized in the
+#      base64 PNGs and needs nothing).
+#
+# If GTK bundling proves infeasible or bloats the exe unacceptably, ship with
+# browser-print as the default PDF path (config pdf_engine=browser) and drop
+# this block — the app still works, just without one-click WeasyPrint PDF.
+_gtk_bin = os.environ.get("GTK_RUNTIME_BIN")
+if _gtk_bin and os.path.isdir(_gtk_bin):
+    for _dll in os.listdir(_gtk_bin):
+        if _dll.lower().endswith(".dll"):
+            binaries += [(os.path.join(_gtk_bin, _dll), ".")]
+    print(f"[spec] bundled GTK runtime DLLs from {_gtk_bin}")
+else:
+    print("[spec] GTK_RUNTIME_BIN not set — PDF will fall back to browser print "
+          "on machines without GTK. Set it to bundle the WeasyPrint runtime.")
+
+# Bundle a default font so WeasyPrint's HTML/CSS text renders on minimal-font
+# machines (guarded — absence just means it relies on system fonts).
+_font = os.path.join("assets", "fonts")
+if os.path.isdir(_font):
+    datas += [(_font, os.path.join("assets", "fonts"))]
 
 # Bundle the assets folder (icon etc.) only if it exists — guarded so the
 # build succeeds with no icon present.
