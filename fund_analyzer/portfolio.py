@@ -335,3 +335,251 @@ def estimate_from_prices(
         window_end=info.window_end, dropped=info.dropped, base_warnings=info.warnings,
         **estimate_kwargs,
     )
+
+
+# ===========================================================================
+#  Constrained optimizer + frontier tracer + named portfolios (Phase 3, §5)
+# ===========================================================================
+
+
+@dataclass
+class NamedPortfolio:
+    """A weight vector with its (native-frequency) moments and label."""
+
+    name: str
+    weights: np.ndarray
+    mean: float
+    std: float
+    sharpe: float | None
+    feasible: bool = True
+    note: str | None = None
+
+    def to_dict(self, tickers: list[str]) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "weights": {t: float(w) for t, w in zip(tickers, self.weights)},
+            "mean": self.mean, "std": self.std, "sharpe": self.sharpe,
+            "feasible": self.feasible, "note": self.note,
+        }
+
+
+@dataclass
+class FrontierPoint:
+    std: float
+    mean: float
+    weights: np.ndarray
+
+
+@dataclass
+class FrontierTrace:
+    points: list[FrontierPoint]
+    mvp: NamedPortfolio
+    allow_shorts: bool
+    max_weight: float | None
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def stds(self) -> list[float]:
+        return [p.std for p in self.points]
+
+    @property
+    def means(self) -> list[float]:
+        return [p.mean for p in self.points]
+
+
+def _bounds(n: int, allow_shorts: bool, max_weight: float | None) -> list[tuple]:
+    if allow_shorts:
+        lo = -abs(max_weight) if max_weight is not None else None
+        hi = abs(max_weight) if max_weight is not None else None
+        return [(lo, hi)] * n
+    hi = float(max_weight) if max_weight is not None else 1.0
+    return [(0.0, hi)] * n
+
+
+def _make_portfolio(name: str, w: np.ndarray, m, C, rf: float, feasible=True, note=None) -> NamedPortfolio:
+    mu = mpt.portfolio_mean(w, m)
+    sd = mpt.portfolio_std(w, C)
+    return NamedPortfolio(name, np.asarray(w, float), mu, sd,
+                          mpt.sharpe_ratio(mu, sd, rf), feasible, note)
+
+
+def _solve_min_variance(
+    m, C, target_mu=None, allow_shorts=False, max_weight=None, x0=None, restarts=3,
+):
+    """Minimize wCwᵀ s.t. Σw=1 (and m·w=target_mu if given), with the bounds.
+
+    Multiple SLSQP restarts on convergence failure; returns the successful
+    ``OptimizeResult`` or None.
+    """
+    from scipy.optimize import minimize
+
+    m = np.asarray(m, float)
+    C = np.asarray(C, float)
+    n = C.shape[0]
+    cons = [{"type": "eq", "fun": lambda w: w.sum() - 1.0}]
+    if target_mu is not None:
+        cons.append({"type": "eq", "fun": (lambda w, t=float(target_mu): float(m @ w) - t)})
+    bounds = _bounds(n, allow_shorts, max_weight)
+    starts = [x0 if x0 is not None else np.ones(n) / n, np.ones(n) / n]
+    # add extreme-asset starts to escape poor local basins
+    starts.append(np.eye(n)[int(np.argmax(m))])
+    starts.append(np.eye(n)[int(np.argmin(m))])
+    best = None
+    for i, start in enumerate(starts[: 1 + restarts]):
+        res = minimize(lambda w: float(w @ C @ w), np.asarray(start, float),
+                       method="SLSQP", bounds=bounds, constraints=cons,
+                       options={"ftol": 1e-12, "maxiter": 1000})
+        if res.success and (best is None or res.fun < best.fun):
+            best = res
+    return best
+
+
+def constrained_mvp(m, C, allow_shorts=False, max_weight=None, rf=0.0) -> NamedPortfolio:
+    """The minimum-variance portfolio under Σw=1, w≥0 (unless shorts), and the
+    optional per-asset cap. Falls back to the closed form when unconstrained."""
+    n = np.asarray(C).shape[0]
+    if allow_shorts and max_weight is None:
+        w = mpt.mvp_weights(C)                       # Prop 5.9 closed form
+        return _make_portfolio("Minimum-variance portfolio", w, m, C, rf)
+    res = _solve_min_variance(m, C, None, allow_shorts, max_weight)
+    if res is None:
+        return _make_portfolio("Minimum-variance portfolio", np.ones(n) / n, m, C, rf,
+                               feasible=False, note="optimizer did not converge")
+    return _make_portfolio("Minimum-variance portfolio", res.x, m, C, rf)
+
+
+def tangency_portfolio(m, C, rf=0.0, allow_shorts=False, max_weight=None) -> NamedPortfolio:
+    """Max-Sharpe (tangency) portfolio under the constraints.
+
+    **Hidden layer (§5.3):** the tangency portfolio is the "error maximizer" —
+    extremely sensitive to the estimated mean vector. The caller must attach the
+    instability caveat and show the §7.4 resampled cloud; this function just
+    solves it.
+    """
+    from scipy.optimize import minimize
+
+    m = np.asarray(m, float)
+    C = np.asarray(C, float)
+    n = C.shape[0]
+    bounds = _bounds(n, allow_shorts, max_weight)
+    cons = [{"type": "eq", "fun": lambda w: w.sum() - 1.0}]
+
+    def neg_sharpe(w):
+        sd = np.sqrt(max(float(w @ C @ w), 1e-18))
+        return -(float(m @ w) - rf) / sd
+
+    starts = [np.ones(n) / n, np.eye(n)[int(np.argmax(m))], mpt.mvp_weights(C) if allow_shorts and max_weight is None else np.ones(n) / n]
+    best = None
+    for start in starts:
+        s = np.asarray(start, float)
+        if not allow_shorts:
+            s = np.clip(s, 0, None)
+            s = s / s.sum() if s.sum() > 0 else np.ones(n) / n
+        res = minimize(neg_sharpe, s, method="SLSQP", bounds=bounds, constraints=cons,
+                       options={"ftol": 1e-12, "maxiter": 1000})
+        if res.success and (best is None or res.fun < best.fun):
+            best = res
+    note = ("The tangency portfolio is highly sensitive to the estimated mean "
+            "returns — small changes in the sample flip it entirely (see the "
+            "resampled frontier cloud).")
+    if best is None:
+        return _make_portfolio("Tangency portfolio", np.ones(n) / n, m, C, rf,
+                               feasible=False, note="optimizer did not converge; " + note)
+    return _make_portfolio("Tangency portfolio", best.x, m, C, rf, note=note)
+
+
+def equal_weight(m, C, rf=0.0) -> NamedPortfolio:
+    n = np.asarray(C).shape[0]
+    return _make_portfolio("Equal weight", np.ones(n) / n, m, C, rf)
+
+
+def trace_frontier(m, C, allow_shorts=False, max_weight=None, n_points=40, rf=0.0) -> FrontierTrace:
+    """Trace the EFFICIENT frontier from the constrained MVP up to max μᵢ.
+
+    Sweeps target μ, warm-starting each solve from the previous solution, then
+    enforces monotonicity (σ non-decreasing in μ) — re-solving or dropping any
+    non-monotone outlier left by a numerical hiccup (§5.2)."""
+    m = np.asarray(m, float)
+    C = np.asarray(C, float)
+    n = C.shape[0]
+    warnings: list[str] = []
+    mvp = constrained_mvp(m, C, allow_shorts, max_weight, rf)
+    mu_lo = mvp.mean
+    mu_hi = float(np.max(m))
+    if allow_shorts and max_weight is None:
+        mu_hi = mu_lo + 2.0 * (float(np.max(m)) - mu_lo + 1e-9)   # extend the line
+    if mu_hi <= mu_lo:
+        return FrontierTrace([FrontierPoint(mvp.std, mvp.mean, mvp.weights)], mvp,
+                             allow_shorts, max_weight, ["degenerate μ range"])
+    targets = np.linspace(mu_lo, mu_hi, n_points)
+    points: list[FrontierPoint] = [FrontierPoint(mvp.std, mvp.mean, mvp.weights)]
+    x0 = mvp.weights
+    for target in targets[1:]:
+        res = _solve_min_variance(m, C, target, allow_shorts, max_weight, x0=x0)
+        if res is None:
+            continue
+        w = res.x
+        points.append(FrontierPoint(mpt.portfolio_std(w, C), mpt.portfolio_mean(w, m), w))
+        x0 = w
+    # monotonicity repair: sort by mean; drop points whose σ dips below the prior
+    points.sort(key=lambda p: p.mean)
+    repaired: list[FrontierPoint] = []
+    for p in points:
+        if repaired and p.std < repaired[-1].std - 1e-7:
+            warnings.append(f"dropped a non-monotone frontier point at μ={p.mean:.4f}")
+            continue
+        repaired.append(p)
+    return FrontierTrace(repaired, mvp, allow_shorts, max_weight, warnings)
+
+
+def unconstrained_frontier_points(m, C, n_points=40, mu_span=None) -> list[FrontierPoint]:
+    """The theoretical (short-sales-allowed) frontier via the closed form
+    (Prop 5.10). Rendered as a dashed reference line."""
+    line = mpt.frontier_line(m, C)
+    mvp_mu = line.mvp_mu
+    span = mu_span if mu_span is not None else 1.5 * (float(np.max(m)) - mvp_mu + 1e-9)
+    mus = np.linspace(mvp_mu, mvp_mu + span, n_points)
+    return [FrontierPoint(np.sqrt(max(line.variance(mu), 0.0)), float(mu), line.weights(mu))
+            for mu in mus]
+
+
+# --- CML, dominance, efficiency gap (§5.3–5.4) -----------------------------
+
+
+def cml_points(rf: float, tangency: NamedPortfolio, n_points=20, sigma_max=None) -> list[tuple[float, float]]:
+    """Capital Market Line: the line from (0, rF) through the tangency portfolio
+    (Prop 5.7 is its two-asset backbone). Returns (σ, μ) points."""
+    if tangency.std <= 0:
+        return [(0.0, rf)]
+    slope = (tangency.mean - rf) / tangency.std
+    smax = sigma_max if sigma_max is not None else tangency.std * 1.5
+    return [(s, rf + slope * s) for s in np.linspace(0.0, smax, n_points)]
+
+
+@dataclass
+class EfficiencyGap:
+    dominated: bool
+    delta_mu: float | None      # extra mean available at the same σ
+    delta_sigma: float | None   # volatility reducible at the same μ
+    frontier_mu_at_sigma: float | None
+    frontier_sigma_at_mu: float | None
+
+
+def efficiency_gap(current: NamedPortfolio, frontier: FrontierTrace) -> EfficiencyGap:
+    """Def 5.1/5.2 read-out: at the portfolio's σ, the max attainable μ (Δμ);
+    at its μ, the min attainable σ (Δσ). Descriptive, historical-sample framing."""
+    if not frontier.points:
+        return EfficiencyGap(False, None, None, None, None)
+    stds = np.array([p.std for p in frontier.points])
+    means = np.array([p.mean for p in frontier.points])
+    # max μ on the frontier reachable at ≤ current σ (same risk, more return)
+    reachable = means[stds <= current.std + 1e-9]
+    mu_at_sigma = float(np.max(reachable)) if len(reachable) else None
+    # min σ on the frontier reaching ≥ current μ (same return, less risk)
+    enough = stds[means >= current.mean - 1e-9]
+    sigma_at_mu = float(np.min(enough)) if len(enough) else None
+    delta_mu = (mu_at_sigma - current.mean) if mu_at_sigma is not None else None
+    delta_sigma = (current.std - sigma_at_mu) if sigma_at_mu is not None else None
+    dominated = bool((delta_mu is not None and delta_mu > 1e-6)
+                     or (delta_sigma is not None and delta_sigma > 1e-6))
+    return EfficiencyGap(dominated, delta_mu, delta_sigma, mu_at_sigma, sigma_at_mu)
