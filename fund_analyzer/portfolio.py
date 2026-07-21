@@ -583,3 +583,200 @@ def efficiency_gap(current: NamedPortfolio, frontier: FrontierTrace) -> Efficien
     dominated = bool((delta_mu is not None and delta_mu > 1e-6)
                      or (delta_sigma is not None and delta_sigma > 1e-6))
     return EfficiencyGap(dominated, delta_mu, delta_sigma, mu_at_sigma, sigma_at_mu)
+
+
+# ===========================================================================
+#  Descriptive analytics + market proxy + resampled cloud (Phase 5, §4/§7.4)
+# ===========================================================================
+
+
+def resolve_market_proxy(tickers_or_holdings, explicit: str | None = None) -> tuple[str, str]:
+    """Pick the market proxy for β (Def 5.3), reusing the benchmark resolver's
+    region check (§4): US-dominant→VTI, global→ACWI, intl-dominant→ACWX. Returns
+    (proxy, source). An explicit config value always wins."""
+    if explicit:
+        return explicit.upper(), "configured"
+    from . import benchmark as bench
+
+    if isinstance(tickers_or_holdings, Mapping):
+        holdings = [{"symbol": t, "weight": w} for t, w in tickers_or_holdings.items()]
+    elif tickers_or_holdings and isinstance(tickers_or_holdings[0], Mapping):
+        holdings = list(tickers_or_holdings)
+    else:
+        holdings = [{"symbol": t, "weight": 1.0} for t in tickers_or_holdings]
+    region, detail = bench.holdings_region(holdings)
+    proxy = {"us": "VTI", "intl": "ACWX", "global": "ACWI"}.get(region or "us", "VTI")
+    return proxy, f"portfolio is {region or 'US'}-listed ({detail})"
+
+
+@dataclass
+class AssetRow:
+    ticker: str
+    weight: float
+    mean_annual: float
+    se_annual: float
+    sigma_annual: float
+    beta: float | None
+    sharpe: float | None
+
+
+@dataclass
+class PortfolioAnalysis:
+    """Descriptive statistics for the held portfolio (§4) — the always-computed
+    layer, independent of any optimization."""
+
+    tickers: list[str]
+    weights: np.ndarray
+    asset_rows: list[AssetRow]
+    mean: float
+    std: float
+    mean_annual: float
+    std_annual: float
+    sharpe: float | None
+    beta: float | None
+    hhi: float | None
+    effective_n: float | None
+    correlation: np.ndarray
+    market_proxy: str
+    market_proxy_source: str
+    rf_annual: float
+    frequency: str
+
+    @property
+    def point(self) -> tuple[float, float]:
+        """The portfolio as a point in annualized (σ, μ) space."""
+        return (self.std_annual, self.mean_annual)
+
+
+def _weights_vector(tickers: list[str], weights: Mapping[str, float] | np.ndarray) -> np.ndarray:
+    if isinstance(weights, Mapping):
+        w = np.array([float(weights.get(t, 0.0)) for t in tickers])
+    else:
+        w = np.asarray(weights, float)
+    s = w.sum()
+    return w / s if s != 0 else w
+
+
+def analyze_portfolio(
+    est: ReturnEstimates,
+    weights: Mapping[str, float] | np.ndarray,
+    *,
+    market_returns: np.ndarray | pd.Series | None = None,
+    market_proxy: str = "",
+    market_proxy_source: str = "",
+    rf_period: float = 0.0,
+) -> PortfolioAnalysis:
+    """Per-asset and portfolio-level descriptive analytics over the held weights.
+
+    β (Def 5.3) is measured against ``market_returns`` (the proxy's returns,
+    aligned to the same window); when absent β is None. μV/σV via Prop 5.8;
+    concentration via the shared HHI/effective-N. Annualized figures are for
+    display; Sharpe/β use native-frequency moments.
+    """
+    from .core import concentration
+
+    w = _weights_vector(est.tickers, weights)
+    ppy = est.periods_per_year
+    R = est.returns.to_numpy(dtype=float)
+
+    mkt = np.asarray(market_returns, float) if market_returns is not None else None
+    if mkt is not None and est.T and len(mkt) != est.T:
+        mkt = None  # misaligned; skip β rather than compute a wrong one
+
+    rows: list[AssetRow] = []
+    for i, t in enumerate(est.tickers):
+        b = mpt.beta(R[:, i], mkt) if mkt is not None else None
+        sh = mpt.sharpe_ratio(float(est.m[i]), float(est.sigma[i]), rf_period)
+        rows.append(AssetRow(
+            ticker=t, weight=float(w[i]),
+            mean_annual=float(est.m[i] * ppy), se_annual=float(est.se[i] * ppy),
+            sigma_annual=float(est.sigma[i] * np.sqrt(ppy)),
+            beta=(None if b is None or not np.isfinite(b) else float(b)),
+            sharpe=sh,
+        ))
+
+    mu = mpt.portfolio_mean(w, est.m)
+    sd = mpt.portfolio_std(w, est.C)
+    port_beta = None
+    if mkt is not None:
+        kv = mpt.portfolio_return_series(w, R)
+        b = mpt.beta(kv, mkt)
+        port_beta = None if not np.isfinite(b) else float(b)
+    hhi, eff_n = concentration([x for x in w if x > 0])
+    return PortfolioAnalysis(
+        tickers=list(est.tickers), weights=w, asset_rows=rows,
+        mean=mu, std=sd, mean_annual=mu * ppy, std_annual=sd * np.sqrt(ppy),
+        sharpe=mpt.sharpe_ratio(mu, sd, rf_period), beta=port_beta,
+        hhi=hhi, effective_n=eff_n, correlation=est.correlation(),
+        market_proxy=market_proxy, market_proxy_source=market_proxy_source,
+        rf_annual=rf_period * ppy, frequency=est.frequency,
+    )
+
+
+# --- block bootstrap + resampled frontier cloud (§7.4) ---------------------
+
+
+def block_bootstrap_indices(n_obs: int, block: int, n_samples: int, seed: int) -> list[np.ndarray]:
+    """Moving-block bootstrap index sets (seeded, deterministic).
+
+    Each sample concatenates ⌈T/block⌉ randomly-started contiguous blocks and is
+    truncated to T. Preserves short-range autocorrelation the way an i.i.d.
+    bootstrap would destroy — the right resampling for return series.
+    """
+    rng = np.random.RandomState(seed)
+    block = max(1, min(block, n_obs))
+    n_blocks = int(np.ceil(n_obs / block))
+    samples: list[np.ndarray] = []
+    for _ in range(n_samples):
+        starts = rng.randint(0, n_obs - block + 1, size=n_blocks)
+        idx = np.concatenate([np.arange(s, s + block) for s in starts])[:n_obs]
+        samples.append(idx)
+    return samples
+
+
+@dataclass
+class ResampledCloud:
+    frontiers: list[FrontierTrace]
+    B: int
+    block: int
+    seed: int
+    enabled: bool = True
+
+
+def resampled_frontier_cloud(
+    returns: pd.DataFrame,
+    *,
+    B: int = 100,
+    block: int = 4,
+    seed: int = 12345,
+    frequency: str = "weekly",
+    shrinkage_enabled: bool = True,
+    shrinkage_target: str = "constant_correlation",
+    expected_return_mode: str = "historical",
+    rf_period: float = 0.0,
+    custom_means: Mapping[str, float] | None = None,
+    allow_shorts: bool = False,
+    max_weight: float | None = None,
+    n_points: int = 25,
+    enabled: bool = True,
+) -> ResampledCloud:
+    """Bootstrap the return history B times and re-trace the constrained frontier
+    each time — the cloud that shows how unstable the "optimal" line is (§7.4).
+    Seeded and deterministic; ``enabled=False`` skips the work entirely."""
+    if not enabled:
+        return ResampledCloud([], B, block, seed, enabled=False)
+    T = len(returns)
+    idx_samples = block_bootstrap_indices(T, block, B, seed)
+    frontiers: list[FrontierTrace] = []
+    for idx in idx_samples:
+        boot = returns.iloc[idx]
+        est = estimate(
+            boot, frequency=frequency, shrinkage_enabled=shrinkage_enabled,
+            shrinkage_target=shrinkage_target, expected_return_mode=expected_return_mode,
+            rf_period=rf_period, custom_means=custom_means,
+        )
+        try:
+            frontiers.append(trace_frontier(est.m, est.C, allow_shorts, max_weight, n_points, rf_period))
+        except Exception:  # noqa: BLE001 — a degenerate bootstrap sample is skipped
+            log.debug("resampled frontier failed on a bootstrap draw", exc_info=True)
+    return ResampledCloud(frontiers, B, block, seed, enabled=True)
