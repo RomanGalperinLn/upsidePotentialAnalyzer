@@ -4,12 +4,30 @@
 # against exactly this version (2026-07-18).
 yfinance==1.2.0
 
-# --- Desktop GUI ------------------------------------------------------------
+# --- Web UI (pywebview, primary) --------------------------------------------
+# Hosts ui/web/ in the OS webview: Edge WebView2 on Windows, WKWebView on
+# macOS, WebKitGTK on Linux — no Chromium is bundled. On Windows pip also pulls
+# pythonnet (the WebView2 .NET loader); on macOS pyobjc; on Linux it needs the
+# system PyGObject/WebKitGTK. bottle + proxy_tools are pywebview's own deps
+# (the PyInstaller spec names them as hiddenimports).
+pywebview>=6.2
+
+# --- Desktop GUI (customtkinter, legacy fallback) ---------------------------
+# The pre-migration desktop UI, kept as the WebView2-less fallback (§9.5).
 customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
-matplotlib>=3.8        # embedded chart via the TkAgg backend
+matplotlib>=3.8        # embedded chart via TkAgg; also renders report/export PNGs
 
 # --- v2: issuer full-holdings files ------------------------------------------
 openpyxl>=3.1          # SSGA/SPDR publish holdings as XLSX (also in the spec)
+
+# --- v6: portfolio analysis (Markowitz/CAPM) ---------------------------------
+# numpy/pandas arrive with matplotlib/yfinance but the portfolio math uses them
+# directly, so they are declared. scipy powers the constrained frontier/tangency
+# optimizer (SLSQP) — NOT cvxpy (heavy compiled solvers) and NOT scikit-learn
+# (Ledoit-Wolf shrinkage is implemented in-house). See the spec's collect_all.
+numpy>=1.24
+pandas>=2.0
+scipy>=1.10
 
 # --- v6: direct PDF export ---------------------------------------------------
 # WeasyPrint renders the report HTML → PDF offline. IMPORTANT: it depends on

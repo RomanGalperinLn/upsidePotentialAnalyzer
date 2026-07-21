@@ -1,7 +1,10 @@
 name: build-windows
 
 # PyInstaller cannot cross-compile, so the Windows .exe is built on a
-# windows-latest runner and uploaded as a downloadable artifact.
+# windows-latest runner and uploaded as a downloadable artifact. The runner
+# also serves as the clean-Windows acceptance box: it has the Edge WebView2
+# runtime pre-installed (Win11/updated Win10 image) but NO project Python env,
+# so the frozen bundle must render and export entirely on its own.
 
 on:
   push:
@@ -17,6 +20,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      # Node is used only to run the pure frontend-logic unit tests (no npm
+      # install — Node's built-in test runner).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Install dependencies
         run: |
@@ -34,18 +43,39 @@ jobs:
           echo "GTK_RUNTIME_BIN=C:\msys64\mingw64\bin" >> $env:GITHUB_ENV
           echo "C:\msys64\mingw64\bin" >> $env:GITHUB_PATH
 
+      - name: Frontend logic tests (Node, no network)
+        run: node --test "tests/js/*.test.mjs"
+
       - name: Run offline tests (no network, GUI smoke deselected)
         run: python -m pytest -q --ignore=tests/test_gui_smoke.py
 
-      - name: Build onedir bundle (bundles GTK DLLs via GTK_RUNTIME_BIN)
+      - name: Build onedir bundle (web UI; bundles GTK DLLs via GTK_RUNTIME_BIN)
         run: pyinstaller --noconfirm FundAnalyzer.spec
 
-      # THE ACCEPTANCE TEST (§3.3): run the built exe in a shell whose PATH does
-      # NOT include the GTK runtime, so the ONLY GTK libs available are the ones
-      # bundled into the exe. Generating a PDF here proves a clean-Windows box
-      # (no Python, no system GTK) can produce one. `report ... --format pdf`
-      # exits non-zero if the PDF is not written.
-      - name: Clean-room PDF test (GTK off PATH → only bundled libs)
+      # WEBVIEW2 RENDER TEST (§9.3): run the built exe's headless self-check. It
+      # starts the loopback asset server, opens a hidden WebView2 window against
+      # the BUNDLED ui/web, waits for load, and evaluates JS to confirm the page
+      # rendered (title resolved, local Chart.js loaded, app shell booted). This
+      # proves a clean box with only the WebView2 runtime renders the frozen
+      # bundle — not merely that the asset files were packaged. Exits non-zero on
+      # failure or its internal 30 s watchdog timeout.
+      - name: Clean-room WebView2 render test
+        shell: pwsh
+        run: |
+          $out = & "dist/FundAnalyzer/FundAnalyzer.exe" --selfcheck 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "SELFCHECK OK")) {
+            Write-Error "WebView2 render self-check failed (exit=$LASTEXITCODE)"
+            exit 1
+          }
+          Write-Host "WebView2 render OK"
+
+      # CLI + PDF TEST (§Packaging): the single exe is dual-mode — a bare-word
+      # subcommand runs the engine CLI. Run it with a PATH that does NOT include
+      # the GTK runtime, so the ONLY GTK libs available are the ones bundled into
+      # the exe. Producing a valid PDF proves a clean-Windows box (no Python, no
+      # system GTK) can export one.
+      - name: Clean-room CLI PDF test (GTK off PATH → only bundled libs)
         shell: pwsh
         run: |
           $env:PATH = "C:\Windows\System32;C:\Windows"   # strip GTK + python
@@ -59,6 +89,20 @@ jobs:
           $magic = [System.Text.Encoding]::ASCII.GetString($bytes[0..4])
           if ($magic -ne "%PDF-") { Write-Error "not a valid PDF (magic=$magic)"; exit 1 }
           Write-Host "Clean-room PDF OK: $($bytes.Length) bytes"
+
+      # PORTFOLIO SMOKE (§13): the frozen exe runs a full mean-variance analysis
+      # on a clean box — proving scipy (SLSQP) + numpy/pandas + the in-house
+      # Ledoit-Wolf froze correctly. Needs network (price history); no GTK.
+      - name: Clean-room portfolio analysis
+        shell: pwsh
+        run: |
+          "ticker,shares`nAAPL,10`nMSFT,8`nVTI,5" | Out-File -Encoding utf8 "$env:RUNNER_TEMP\pf.csv"
+          $out = & "dist/FundAnalyzer/FundAnalyzer.exe" portfolio "$env:RUNNER_TEMP\pf.csv" 2>&1 | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "Minimum-variance portfolio")) {
+            Write-Error "frozen portfolio analysis failed (exit=$LASTEXITCODE)"; exit 1
+          }
+          Write-Host "Portfolio analysis OK on the frozen bundle"
 
       - name: Zip bundle
         run: Compress-Archive -Path dist/FundAnalyzer/* -DestinationPath FundAnalyzer-windows.zip -Force

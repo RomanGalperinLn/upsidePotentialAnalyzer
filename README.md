@@ -32,6 +32,9 @@ Requires Python ≥ 3.10.
 
 ## Usage
 
+Prefer a UI? Run `python fund_webview.py` for the native desktop app (see
+[Desktop app](#desktop-app-web-ui)). The CLI:
+
 ```bash
 python -m fund_analyzer QQQ                    # full report for an ETF
 python -m fund_analyzer VTSAX                  # mutual funds work too
@@ -182,27 +185,85 @@ dev), created with defaults on first run:
 CLI flags override config; the GUI reads it at startup; a malformed file is
 logged and defaults apply (the file is left in place for inspection).
 
-## Desktop app (GUI)
+## Desktop app (web UI)
 
-A CustomTkinter desktop front end ships alongside the CLI:
+The primary desktop front end is a **web UI rendered in a native window** via
+[pywebview](https://pywebview.flowrl.com/) — modern, responsive, and adaptive,
+with dark/light themes. It uses the operating system's built-in webview (Edge
+WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux), so **no Chromium
+is bundled** and the packaged app stays small.
 
 ```bash
-pip install -r requirements.txt   # includes customtkinter + matplotlib
-python fund_gui.py
+pip install -r requirements.txt   # includes pywebview + matplotlib
+python fund_webview.py
 ```
 
-Type a ticker (or press Return), watch the per-symbol progress bar advance,
-and read the blended-upside summary, a styled holdings table, and an embedded
-horizontal bar chart of per-holding upside (green up / red down, a dashed line
-at the blended value). **Export CSV** writes the raw per-holding data plus
-metadata rows.
+Six-tab layout, all fed by the unchanged engine:
 
-The GUI is a thin presentation layer: it imports only the engine's
-`analyze_fund()` facade (no yfinance, no blend math) and runs every network
-call on a background thread, so the window never freezes. All display decisions
-live in [fund_gui_logic.py](fund_gui_logic.py) — a stdlib-only module with no
-GUI imports — which is why the offline tests need neither a display nor
-CustomTkinter.
+- **Analyze** — blended upside with coverage and concentration context, a
+  sortable holdings table, and a live upside chart with dispersion whiskers.
+  The **Mode** selector switches between analyst / valuation / implied-move
+  (client-side when the data is already loaded). **Report** / **PDF** export
+  through a native save dialog.
+- **Compare** — weighted overlap of two funds, shared-holding table + chart.
+- **History** — the blended-upside time series for any previously analyzed fund.
+- **Signals** — per-holding conviction (analyst / insider / institutional),
+  FMP when configured, else the free Yahoo source.
+- **Screener** — high-conviction names across one or more funds; click a column
+  header to re-sort; over-budget FMP runs ask to confirm.
+- Simulation is **out of scope** — no simulation engine exists (the "engine
+  stays untouched" invariant means the UI never fabricates analytics), so no
+  tab is shown for it.
+
+### How the UI talks to the engine (the bridge)
+
+The web layer adds exactly one new Python module: [fund_analyzer/api.py](fund_analyzer/api.py),
+a thin JSON bridge over the engine — no analysis logic. It handles the three
+things a Python↔JS boundary must get right, all unit-tested without a webview
+([tests/test_api.py](tests/test_api.py)):
+
+- **Serialization** — engine values (numpy scalars, pandas Series/DataFrame,
+  datetimes, dataclasses, non-finite floats) are converted to plain JSON. A
+  subtle one: `pandas.NaT` subclasses `datetime`, so it is caught *before* the
+  datetime branch or its `.isoformat()` would emit the string `"NaT"`.
+- **Off-thread long tasks** — analysis/screen/export run on a worker pool;
+  `start_*` returns a `task_id` immediately and progress/results are pushed to
+  JS through pywebview's thread-safe `evaluate_js`. A newer run on a channel
+  supersedes an older one, so a slow result can never repaint over a fresh one.
+- **Structured errors** — engine exceptions become `{ok:false, error, kind}`
+  with the distinct Yahoo / FMP / bad-ticker messages preserved, never a silent
+  bridge rejection.
+
+The live charts use [Chart.js](https://www.chartjs.org/) **bundled locally**
+(`ui/web/vendor/`, no CDN). The **report/export charts stay matplotlib base64
+PNGs** — export fidelity is independent of the webview, so a report looks
+identical whether opened in the app, a browser, or a PDF.
+
+### Browser-dev workflow
+
+Iterate on the UI in a normal browser — no webview, no rebuild:
+
+```bash
+python fund_webview.py --serve      # prints http://127.0.0.1:<port>/index.html
+```
+
+Without `window.pywebview`, the frontend falls back to a deterministic **mock
+API** (`ui/web/js/api.js`) with canned data for every method, so the whole UI
+(and its async/progress path) runs offline. Append `?demo=1` to auto-run an
+analysis on load, or `?theme=light` to preview the light palette.
+
+### Legacy CustomTkinter GUI (fallback)
+
+The pre-migration CustomTkinter desktop app is kept as a fallback for machines
+where the WebView2 runtime is unavailable and cannot be installed:
+
+```bash
+python -m fund_gui        # or: python fund_gui.py
+```
+
+It is unchanged: a thin layer over the same `analyze_fund()` facade, with all
+display logic in the stdlib-only [fund_gui_logic.py](fund_gui_logic.py) (which
+is why the offline GUI tests need neither a display nor CustomTkinter).
 
 Prebuilt Windows executable: see [Building the Windows app](#building-the-windows-app).
 
@@ -324,33 +385,87 @@ n/a-safe with a flag legend.
 scatter, index-sensitivity response, per-holding upside with dispersion
 whiskers, and sector allocation.
 
-**Benchmarks are size × style aware.** Because every relative figure (beta,
-alpha, R², tracking error, active return, the sensitivity table, sector
-comparison) is measured against the benchmark, the report resolves the fund's
-**cap tier** (large/mid/small/micro/total-market/multi) and **style**
-(value/blend/growth) as two independent axes and picks the primary benchmark
-from their intersection — so a **mid-cap fund is compared to a mid-cap index
-(e.g. IJH), a small-cap fund to a small-cap index (e.g. IJR), never to the
-S&P 500**. A broad total-market secondary (VTI) is added for context but
-labeled as such; it never drives the headline metrics.
+Benchmarks are chosen by the [four-layer resolver](#benchmark-resolver) — see
+below. Every relative figure (beta, alpha, R², tracking error, active return,
+the sensitivity table, sector comparison) consumes the **validated primary**,
+and the report's rationale block prints the region/tier/style verdicts with
+their sources, the chosen primary/stated/context benchmarks, the empirical-fit
+table (fund vs candidates by R² and tracking error), and any flags.
 
-Tier is read from the fund's stated category and cross-checked against the
-**holdings-weighted median market cap** (median, not mean — a few megacaps
-would drag a mean upward). Because the analyzed holdings are a fund's
-top-*weighted* names, that median skews larger, so it can override the stated
-category only when it points to a *smaller* tier (a credible signal that
-survives the bias); a larger reading is disclosed as a sampling artifact and
-the stated category is kept. The report prints the detected tier, style,
-detection method (with the cap value), the primary and secondary benchmarks,
-and any discrepancy or SMID/multi-cap compromise. Analyzing an index fund
-against its own index is detected and substituted. Everything is overridable:
+## Benchmark resolver
 
-- `"benchmarks"` — manual override (per-fund `{"VB": ["IWM"]}` or global
-  `["SPY"]`), always highest priority;
-- `"cap_tier_bounds"` — `{"micro": 3e8, "small": 2e9, "mid": 1e10}` USD upper
-  bounds;
-- `"benchmark_matrix"` — `{tier: {value/blend/growth: symbol}}`, e.g. swap the
-  iShares defaults (IVV/IJH/IJR…) for Russell (IWB/IWR/IWM…).
+A wrong benchmark corrupts every relative metric, so the benchmark is resolved
+in four layers — each more authoritative than the last — and the final answer
+is **validated against the fund's own returns** so a metadata mistake cannot
+survive to the report. The resolver lives in
+[fund_analyzer/benchmark.py](fund_analyzer/benchmark.py) and is pure (providers
+only fetch); the data lives in two editable files.
+
+| Layer | Source | What it does |
+|---|---|---|
+| **0 — Registry** | `data/benchmark_registry.json` | Known-benchmark ground truth (ticker → declared benchmark). A hit skips Layers 1–2. |
+| **1 — Category** | provider category string | The fund industry's own classification, parsed to **(region, tier, style)** — region first. |
+| **2 — Holdings** | portfolio | Fallback only: region from foreign-listing share, tier from weighted-median cap. |
+| **3 — Empirical** | fund + candidate returns | R²/tracking-error of the fund vs a candidate pool — **validates, auto-switches within region, or flags a cross-region conflict**. |
+
+**The rules that end the old mistakes.** Region is a mandatory axis resolved
+**before** size/style — a foreign fund never touches the US size matrix (the WCM
+→ EAFE bug). Active US funds map to the **Russell** family by default (IWM / IWO
+/ IWF…), not S&P (the ARTSX → IJT bug); set `benchmark_family: "sp"` to swap.
+There is **no silent SPY default** — an unresolved lookup falls to total market
+(VTI) with a loud `UNRESOLVED` flag, never a large-cap default. A registry-
+declared benchmark isn't second-guessed on a marginal same-region edge, but a
+genuine cross-region mismatch (returns tracking another region) is always caught
+as `METADATA_CONFLICT`. Every resolution carries a machine-readable trace and is
+deterministic.
+
+**Registry schema** (`data/benchmark_registry.json`, user-editable) — add a fund
+by ticker:
+
+```json
+"ARTSX": {
+  "region": "us", "tier": "small", "style": "growth",
+  "stated_index": "Russell 2000", "stated_proxy": "IWM",
+  "style_index": "Russell 2000 Growth", "primary_proxy": "IWO",
+  "note": "Artisan Small Cap; primary Russell 2000, reported vs Russell 2000 Growth",
+  "as_of": "2024-01-01"
+}
+```
+
+`primary_proxy` drives the metrics (like-for-like); `stated_proxy` is shown for
+the prospectus comparison; `as_of` is required because benchmarks change (WCM
+moved from MSCI EAFE to ACWI ex USA in 2014).
+
+**Flags glossary** (surfaced in the report, the GUI, and `benchmark-debug`):
+
+| Flag | Meaning |
+|---|---|
+| `UNRESOLVED` | nothing resolved → total-market (VTI) fallback, never large-cap |
+| `UNVALIDATED` | too little return history to validate empirically (kept metadata choice) |
+| `AUTO_SWITCH` | Layer 3 switched to a better-fitting same-region candidate (inferred choices only) |
+| `METADATA_CONFLICT` | fund returns track a different-region index than metadata implies |
+| `PROXY_GAP` | the proxy approximates the stated index (e.g. SMID → VXF; no exact single-ETF match) |
+| `UNSUPPORTED_ASSET_CLASS` | bond/allocation mandate → equity relative metrics suppressed |
+
+**Double-check any fund in one command** (`benchmark-debug`, §5) — prints the
+full trace: raw category, registry hit, region/tier/style with sources, the
+candidate R²/tracking-error table, and the final choice with flags:
+
+```bash
+python -m fund_analyzer benchmark-debug ARTSX      # → IWO primary / IWM stated
+python -m fund_analyzer benchmark-debug WCMIX       # → ACWX, region intl
+python -m fund_analyzer benchmark-debug ARTSX --json
+```
+
+The web UI's Analyze tab has the same as a **"Why this benchmark?"** expander.
+
+**Config keys.** `benchmark_registry_path` (custom registry), `benchmark_matrix`
+(deep-merged over `data/benchmark_matrix.json`), `benchmark_family`
+(`russell`|`sp`), `validation_margin` (0.03 R² to auto-switch),
+`validation_min_obs` (52 weekly obs), `validation_window` (`3y`), `cap_tier_bounds`,
+and `benchmarks` (manual override, highest priority — still shows the validation
+table so a poor override is visible). Malformed values fall back to defaults and
+log; they never crash resolution.
 
 Malformed config falls back to the documented defaults.
 
@@ -408,7 +523,8 @@ base64 PNGs).
 **v4 config keys:** `benchmarks`, `perf_window` (3M/6M/YTD/1Y/3Y/5Y),
 `return_frequency` (daily/weekly/monthly), `risk_free_annual` (default 0.04 —
 a documented constant; update it periodically), `var_horizon_days`,
-`enable_stress_episodes`, `chart_dpi`.
+`enable_stress_episodes`, `chart_dpi`. Benchmark-resolver keys are documented
+under [Benchmark resolver](#benchmark-resolver).
 
 ## Sample report shape
 
@@ -514,6 +630,79 @@ planned; the seam for it is the `UpsideModel` protocol in `core.py`.
   variant runs only after it fails (international suffixes like `RIO.L` are
   legitimate and never rewritten blindly).
 
+## Portfolio analysis (v6 — Markowitz / CAPM from your CSV)
+
+Upload a CSV of your own holdings and get full mean-variance analysis: per-asset
+and portfolio statistics, the efficient frontier, the minimum-variance and
+tangency portfolios, CAPM betas and the Security Market Line, what-if
+rebalancing, and fund look-through. **It is descriptive, not advice** — every
+number is a historical-sample estimate with substantial estimation error, and
+the output is framed and tested to never read as a recommendation.
+
+```bash
+python -m fund_analyzer portfolio my_holdings.csv          # summary to the terminal
+python -m fund_analyzer portfolio my.csv --window 5y --no-shorts --max-weight 0.4 --out report.html
+python -m fund_analyzer portfolio my.csv --save "Core"     # save; --load "Core" re-runs it
+```
+
+The web UI's **Portfolio** tab does the same with a file picker, an editable-weight
+what-if, and an interactive frontier chart.
+
+**Three CSV formats, auto-detected by columns present** (case-insensitive header
+synonyms: `ticker|symbol`, `shares|quantity|qty|units`, `weight|allocation|%`,
+`cost|cost_basis|price|avgcost|purchase price`, `date|purchase_date|acquired`):
+
+| Format | Columns | Example header |
+|---|---|---|
+| **A** | ticker + shares | `ticker,shares` |
+| **B** | ticker + weight (normalized to 100%, disclosed) | `symbol,weight` |
+| **C** | ticker + shares + cost (+ date) → adds P&L | `Symbol,Quantity,Cost Basis,Purchase Date` |
+
+Broker exports are handled: preamble/footer rows (the header is *found*, not
+assumed), `$`/thousands-commas/`(parentheses)`/`%`, delimiter sniffing, a UTF-8
+BOM, quoted fields, blank lines; cash lines become a risk-free weight; multiple
+lots aggregate with a weighted-average cost; unresolvable tickers and shorts are
+flagged (shorts excluded unless `--shorts`), never silently dropped.
+
+**Theory (implemented literally; the propositions are the test suite).** The math
+lives in the pure [fund_analyzer/mpt.py](fund_analyzer/mpt.py) (Capiński–Zastawniak
+Ch. 5 numbering) and [fund_analyzer/portfolio.py](fund_analyzer/portfolio.py):
+portfolio return = weighted average of **simple** returns (Prop 5.1 — false for
+log returns, and a test proves the implementation uses simple), μV = m·w and
+σ²V = wCwᵀ (Prop 5.8), the closed-form global MVP uC⁻¹/uC⁻¹uᵀ (Prop 5.9), the
+minimum-variance line / two-fund theorem (Prop 5.10–5.11), the efficiency KKT
+condition γwC = m − μu (Prop 5.12), the two-asset variance and MVP (Thm 5.2/5.5),
+β = Cov(KV,KM)/σ²M (Def 5.3), and the SML μV = rF + (μM − rF)β (Thm 5.13). Named
+tests (`test_prop_5_9_mvp_closed_form`, …) assert each one exactly.
+
+**Estimation honesty (the whole point).** Historical means are shown with their
+**standard error** (σ/√T) — they are noisy sample estimates, never presented
+otherwise; `expected_return_mode` offers `historical` (default), `zero_excess`
+(risk-only), or `custom`. The covariance is **Ledoit–Wolf shrunk** (constant-
+correlation target, implemented **in-house** — not scikit-learn), with the
+shrinkage intensity and condition number reported and an N > T/2 warning. The
+common data window (capped by the youngest asset) and frequency are disclosed
+everywhere; short-history assets are dropped/truncated/refused per
+`short_history_policy`. A **resampled frontier cloud** (seeded block bootstrap)
+draws how unstable the "optimal" line really is, and the tangency portfolio
+carries a specific caveat that it is an error-maximizer.
+
+**Fund look-through** decomposes each fund line into its underlying holdings and
+combines them with your direct positions ("AAPL ≈ 7.2%: 1.5% direct + 3.9% via
+QQQ + 1.8% via VOO"), reports true sector allocation and pairwise fund overlap,
+and contrasts the line-item vs look-through effective-N — the diversification
+illusion (which can cut *either* way).
+
+**Config keys** (§11, all with safe defaults): `portfolio_freq`,
+`portfolio_window`, `portfolio_min_obs`, `short_history_policy`, `allow_shorts`,
+`max_weight`, `expected_return_mode`, `portfolio_market_proxy` (auto: US→VTI /
+global→ACWI / intl→ACWX), `frontier_resampling` `{enabled,B,block,seed}`,
+`shrinkage` `{enabled,target}`. Saved portfolios (positions + as-of) and their
+value/stat snapshots persist to the History SQLite DB (schema v3).
+
+Dependencies stay light: **scipy** (SLSQP for the constrained frontier — not
+cvxpy), numpy/pandas, and the in-house Ledoit–Wolf (no scikit-learn).
+
 ## Building the Windows app
 
 The desktop app packages into a double-click Windows executable with
@@ -537,21 +726,60 @@ pandas + matplotlib to a temp folder on *every* launch (5–15 s startup) and
 trips more antivirus false positives. To build the single-file variant anyway,
 add `--onefile` to a `pyinstaller` invocation, accepting those tradeoffs.
 
+The primary spec freezes the **web UI** (`fund_webview.py`). The single exe is
+**dual-mode**: a double-click opens the native window, while a bare-word
+subcommand runs the engine CLI (`FundAnalyzer.exe report SPY --format pdf`) —
+which is how the clean-Windows CI proves the bundled PDF runtime works.
+
 What the spec encodes, and why (each is a frozen-build failure mode):
 
-- `collect_all("customtkinter")` — its JSON theme files are *data* files
-  PyInstaller silently omits; without them the app crashes on theme load *only*
-  when frozen.
+- `collect_all("webview")` + `collect_submodules("webview")` — pywebview ships
+  per-platform backends and, on Windows, the `Microsoft.Web.WebView2` loader
+  assemblies as *data/binaries* PyInstaller omits; without them the frozen app
+  can't create a window. Its runtime deps (`bottle`, `proxy_tools`, and on
+  Windows `pythonnet`/`clr`) are named as hidden imports.
+- The **web assets** (`ui/web/`: index.html, css, js, and the local Chart.js)
+  ship as data files and resolve at runtime through `sys._MEIPASS`
+  (`fund_webview.asset_dir()`). Chart.js is bundled — nothing is fetched from a
+  CDN, so the UI renders fully offline.
 - `collect_all("curl_cffi")` — yfinance's HTTP transport ships native binaries
   that must be collected or every request fails inside the bundle.
-- Qt backends (`PyQt5/6`, `PySide2/6`) excluded so matplotlib rides on TkAgg
-  only — smaller build, no stray Qt frozen in.
-- `--windowed` has no stdout, so logging is routed to a rotating file under
-  `%LOCALAPPDATA%\FundAnalyzer\logs` (never next to the exe — Program Files is
-  read-only). Bundled assets resolve through `sys._MEIPASS`; frozen state via
-  `getattr(sys, "frozen", False)`.
-- An optional `assets\icon.ico` brands the window and exe; its absence is
-  guarded in both the app and the spec.
+- `collect_all("customtkinter")` — its JSON theme files are *data* files
+  PyInstaller silently omits; kept so the legacy GUI still freezes cleanly.
+- `collect_all("weasyprint")` + the GTK runtime DLLs (`GTK_RUNTIME_BIN`) —
+  WeasyPrint's PDF rendering needs native GTK/Pango/Cairo libs not in the wheel.
+- Qt backends (`PyQt5/6`, `PySide2/6`) excluded so matplotlib rides on TkAgg /
+  Agg only (the report/export PNGs) — smaller build, no stray Qt frozen in.
+- Bundled assets resolve through `sys._MEIPASS`; frozen state via
+  `getattr(sys, "frozen", False)`. An optional `assets\icon.ico` brands the
+  window and exe; its absence is guarded in both the app and the spec.
+
+### WebView2 runtime and the honest fallback
+
+The Windows build renders through the **Edge WebView2 runtime**, which ships on
+Windows 11 and most updated Windows 10 machines — so most users need nothing
+extra. If it is genuinely missing, pywebview raises at startup; the app catches
+it and shows an actionable dialog pointing to the free
+[Evergreen bootstrapper](https://developer.microsoft.com/microsoft-edge/webview2/)
+(~2 MB), rather than dying opaquely.
+
+For machines where WebView2 cannot be installed at all, the **legacy
+CustomTkinter GUI** is the fallback — it has no webview dependency. Build it
+from its own spec:
+
+```bat
+pyinstaller --noconfirm FundAnalyzerClassic.spec
+```
+
+That produces `dist\FundAnalyzerClassic\FundAnalyzerClassic.exe`. From source,
+the fallback is simply `python -m fund_gui`.
+
+**CI gates the render, not just the packaging.** After building, the workflow
+runs `FundAnalyzer.exe --selfcheck`: it opens a hidden WebView2 window against
+the bundled assets, waits for load, and evaluates JS to confirm the title
+resolved, the local Chart.js loaded, and the app shell booted. That proves a
+clean box with only the WebView2 runtime actually *renders* the frozen bundle —
+not merely that the files were packaged.
 
 ### "Windows protected your PC" (SmartScreen)
 
@@ -576,6 +804,17 @@ and numeric fallback, missing-target rescaling math (hand-computed), non-equity
 exclusion, dot→dash retry, suspect-ratio exclusion, low-coverage warning,
 fewer-than-10 holdings, backoff schedule, cache TTL/corruption, CLI exit codes.
 
+Benchmark-resolver coverage (`tests/test_benchmarks.py`, offline, synthetic
+returns): the named ARTSX → IWO/IWM and WCM → ACWX regressions (never SPY, US
+matrix untouched for intl per the trace); the category parser across all nine US
+boxes, SMID, Foreign V/B/G, Diversified EM, World, sector names, Equal Weight,
+and case/space/slash variants; every researched matrix cell (Russell default and
+`sp` override); SMID → VXF with `PROXY_GAP`; unresolved → VTI + `UNRESOLVED`
+(SPY asserted absent); bond → `UNSUPPORTED_ASSET_CLASS`; the Layer-3 validator's
+validate / auto-switch / cross-region-conflict / margin-boundary /
+insufficient-history paths; precedence (manual > registry > category > holdings);
+key normalization; determinism of choice and trace; and trace-schema completeness.
+
 GUI coverage (`tests/test_gui_logic.py`, no display/CustomTkinter needed):
 input normalization, `None`-safe formatting, the coverage-% conversion
 (including `top_n_weight == 0`), the low-coverage threshold at exactly 60%, CSV
@@ -583,6 +822,17 @@ export with metadata rows, and the worker→UI queue protocol including run-id
 staleness dropping. An optional end-to-end smoke test
 (`tests/test_gui_smoke.py`) drives a real window with a fake engine and
 **self-skips without a display**.
+
+Web-bridge coverage (`tests/test_api.py`, no webview imported): the serializer
+round-trips (numpy/pandas/datetime/dataclass → JSON, `NaT` → null, non-finite
+→ null), run-id supersession, the error boundary preserving each Yahoo/FMP/
+bad-ticker `kind`, the async task handle + progress/done/error push protocol
+against a fake engine, and config get/set. The pure frontend logic (formatters,
+sorting, screener predicate) is tested with Node's built-in runner — no npm:
+
+```bash
+node --test "tests/js/*.test.mjs"
+```
 
 ## Caveats
 
