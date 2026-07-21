@@ -114,64 +114,28 @@ def build_conclusion(metrics: Mapping[str, Any]) -> list[Sentence]:
             )
         emit("beta", text)
 
-    # 3. Volatility / drawdown.
+    # 3. Volatility / drawdown / tracking error — the risk posture vs benchmark.
     volatility = _pct(metrics.get("volatility"), signed=False)
     drawdown = _pct(metrics.get("max_drawdown"))
+    tracking = _pct(metrics.get("tracking_error"), signed=False)
     if volatility:
         text = f"Annualized volatility over the window was {volatility}"
         if drawdown:
             text += f", and the deepest peak-to-trough decline was {drawdown}"
+        if tracking and primary:
+            text += f"; its tracking error versus {primary} was {tracking}"
         emit("volatility", text + ".")
 
-    # 4. Concentration.
+    # 4. Concentration (weight-based only; correlation removed in v4.1).
     effective_n = metrics.get("effective_n")
     if effective_n is not None:
-        text = (
+        emit(
+            "effective_n",
             f"Measured on the analyzed holdings, the portfolio's effective "
-            f"number of positions is approximately {effective_n:.1f}"
-        )
-        correlation = metrics.get("avg_correlation")
-        if correlation is not None:
-            text += (
-                f", and the average pairwise return correlation among the "
-                f"largest holdings is {correlation:.2f}; a higher figure means "
-                "the positions move together more than a raw count suggests"
-            )
-        emit("effective_n", text + ".")
-
-    # 5. Valuation, explicitly on the harmonic basis.
-    fund_pe = _num(metrics.get("fund_pe"), 1)
-    bench_pe = _num(metrics.get("benchmark_pe"), 1)
-    if fund_pe and primary and bench_pe:
-        emit(
-            "fund_pe",
-            f"On a weighted-harmonic basis the fund's forward price/earnings "
-            f"ratio of {fund_pe} compares with {bench_pe} for {primary}; "
-            "loss-making holdings are excluded from both figures.",
-        )
-    elif fund_pe:
-        emit(
-            "fund_pe",
-            f"On a weighted-harmonic basis the fund's forward price/earnings "
-            f"ratio is {fund_pe}, excluding loss-making holdings.",
+            f"number of positions is approximately {effective_n:.1f}.",
         )
 
-    # 6. Profitability.
-    roe = _pct(metrics.get("fund_roe"), signed=False)
-    roa = _pct(metrics.get("fund_roa"), signed=False)
-    if roe:
-        text = f"Weighted return on equity across covered holdings is {roe}"
-        if roa:
-            text += f" and return on assets is {roa}"
-        excluded = metrics.get("roe_excluded")
-        if excluded:
-            text += (
-                f"; {excluded} holding(s) with negative or unreported equity "
-                "are excluded, since the ratio is undefined for them"
-            )
-        emit("fund_roe", text + ".")
-
-    # 7. Analyst targets — explicitly third-party opinion.
+    # 5. Analyst targets — explicitly third-party opinion.
     upside = _pct(metrics.get("blended_upside"))
     if upside:
         dispersion = metrics.get("dispersion_label", "mixed")
@@ -185,35 +149,7 @@ def build_conclusion(metrics: Mapping[str, Any]) -> list[Sentence]:
             text += f" and target coverage of {coverage} of the analyzed weight"
         emit("blended_upside", text + ". Price targets are third-party opinion, not guarantees.")
 
-    # 8. Income, flagged as indicated rather than promised.
-    yield_value = _pct(metrics.get("dividend_yield"), 2, signed=False)
-    if yield_value:
-        text = (
-            f"Based on indicated (most recently declared) rates, the "
-            f"holdings-weighted dividend yield is {yield_value}"
-        )
-        income = metrics.get("income_per_10k")
-        if income is not None:
-            text += f", equivalent to about ${income:,.0f} per $10,000 on an illustrative basis"
-        emit("dividend_yield", text + ". Indicated dividends are estimates and can be reduced or suspended.")
-
-    # 9. Signals (v3), carrying its own screen-not-forecast framing.
-    insider = metrics.get("insider_buying_count")
-    institutional = metrics.get("institutional_rising_count")
-    total_scored = metrics.get("signals_scored")
-    if insider is not None and total_scored:
-        text = (
-            f"{insider} of {total_scored} scored holdings show net insider "
-            "buying over the reported window"
-        )
-        if institutional is not None:
-            quarter = metrics.get("institutional_quarter")
-            text += f" and {institutional} show rising institutional ownership"
-            if quarter:
-                text += f" (13F, as of {quarter})"
-        emit("signals", text + ". These are lagged filing-based measures of past positioning.")
-
-    # 10. Coverage / unanalyzed tail — the honesty closer.
+    # 6. Coverage / unanalyzed tail — the honesty closer.
     tail = _pct(metrics.get("unanalyzed_tail"), signed=False)
     if tail:
         emit(

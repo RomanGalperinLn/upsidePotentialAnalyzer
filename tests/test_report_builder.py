@@ -1,4 +1,4 @@
-"""Report builder / narrative / charts tests (§16) — offline, deterministic."""
+"""Report builder / narrative / charts tests (v4.1 reduced scope) — offline."""
 
 from __future__ import annotations
 
@@ -9,13 +9,25 @@ import pytest
 
 from fund_analyzer.benchmarks import Benchmark
 from fund_analyzer.engine import estimate_report_calls
-from fund_analyzer.providers.marketdata import resolve_yield
 from fund_analyzer.report import builder, charts
 from fund_analyzer.report.narrative import (
     BANNED_PHRASES,
     build_conclusion,
     check_compliance,
     render_conclusion_text,
+)
+
+#: Removed-content markers that must not appear anywhere in the reduced report
+#: (§9.1). Chosen to avoid colliding with legitimate surviving text — the
+#: mandated disclaimer contains the word "dividends", the total-return
+#: methodology note says "dividends reinvested", and the scenario caveat
+#: mentions "changing correlations"; none of those are removed content.
+REMOVED_TOKENS = (
+    "P/E", "ROE", "ROA", "EV/EBITDA", "RSI", "MACD", "Momentum",
+    "weighted harmonic", "Payout", "payout", "Indicated dividend",
+    "indicated dividend", "distribution yield", "Dividend Analysis",
+    "Composite", "percentile", "Insider", "Institutional", "DuPont",
+    "β vs fund", "correlation heatmap", "Technical", "net insider",
 )
 
 
@@ -27,26 +39,26 @@ def _prices(n=300, start=100.0, step=0.4, seed_offset=0.0) -> pd.Series:
 
 def _bundle(**overrides):
     rows_ext = [
-        {"symbol": "AAA", "weight": 0.30, "price": 100.0, "target": 120.0,
-         "upside": 0.20, "n_analysts": 20, "flags": [], "sector": "Technology",
-         "target_low": 90.0, "target_high": 150.0, "dispersion": 0.5},
-        {"symbol": "BBB", "weight": 0.20, "price": 50.0, "target": 55.0,
-         "upside": 0.10, "n_analysts": 2, "flags": ["few-analysts"],
-         "sector": "Technology", "target_low": 45.0, "target_high": 70.0,
-         "dispersion": 0.45},
+        {"symbol": "AAA", "name": "Alpha Corp", "weight": 0.30, "price": 100.0,
+         "target": 120.0, "upside": 0.20, "n_analysts": 20, "flags": [],
+         "sector": "Technology", "target_low": 90.0, "target_high": 150.0,
+         "target_stat": "median", "dispersion": 0.5},
+        {"symbol": "BBB", "name": "Beta Inc", "weight": 0.20, "price": 50.0,
+         "target": 55.0, "upside": 0.10, "n_analysts": 2, "flags": ["few-analysts"],
+         "sector": "Technology", "target_low": None, "target_high": None,
+         "target_stat": "mean", "dispersion": None},
     ]
     bundle = {
         "fund": "TEST",
-        "generated_at": "2026-07-20 12:00",
+        "generated_at": "2026-07-21 12:00",
         "analysis": {
             "fund": "TEST", "rows_ext": rows_ext,
             "rows": [(r["symbol"], r["weight"], r["price"], r["target"], r["upside"]) for r in rows_ext],
             "blended_upside": 0.16, "coverage": 0.50, "top_n_weight": 0.50,
             "unanalyzed_tail": 0.50, "effective_n": 1.9, "hhi": 0.13,
             "holdings_source": "issuer file (test)", "holdings_as_of": "2026-07-17",
-            "warnings": [], "target_stats_used": ["median"],
+            "warnings": [], "target_stats_used": ["median", "mean"],
         },
-        "signals": {"available": False, "reason": "not fetched"},
         "fund_meta": {"name": "Test Fund", "category": "Large Blend",
                       "sector_weights": {"technology": 0.8, "energy": 0.2}},
         "benchmarks": [Benchmark("SPY", "broad US large-cap reference", "broad")],
@@ -55,27 +67,7 @@ def _bundle(**overrides):
                      "currency": "USD"},
             "SPY": {"total_return": _prices(step=0.25, seed_offset=2), "as_of": "2026-07-17"},
         },
-        "holding_history": {
-            "AAA": {"total_return": _prices(step=0.5, seed_offset=1)},
-            "BBB": {"total_return": _prices(step=0.3, seed_offset=3)},
-        },
-        "fundamentals": {
-            "AAA": {"pe_forward": 20.0, "pe_trailing": 25.0, "pb": 5.0, "roe": 0.30,
-                    "roa": 0.15, "equity_to_assets": 0.5, "net_margin": 0.22,
-                    "debt_equity": 0.8, "sector": "Technology", "ev_ebitda": 18.0},
-            "BBB": {"pe_forward": 100.0, "pe_trailing": None, "pb": 3.0, "roe": -2.0,
-                    "roa": 0.05, "equity_to_assets": None, "net_margin": 0.05,
-                    "debt_equity": 1.4, "sector": "Technology", "ev_ebitda": 30.0},
-        },
-        "dividends": {
-            "AAA": {"trailing_12m": 2.0, "indicated_annual": 2.2, "yield": 0.022,
-                    "payout_ratio": 0.3, "growth_years": 5, "indicated_source": "declared"},
-            "BBB": {"trailing_12m": 0.0, "indicated_annual": 0.0, "yield": 0.0,
-                    "indicated_source": "non-payer"},
-            "TEST": {"yield": 0.015},
-        },
         "benchmark_meta": {"SPY": {"sector_weights": {"technology": 0.35, "energy": 0.05}}},
-        "benchmark_fundamentals": {"SPY": {"pe_forward": 22.0, "pb": 4.0, "roe": 0.18}},
         "config": {"perf_window": "1Y", "return_frequency": "weekly",
                    "risk_free_annual": 0.04, "var_horizon_days": 5, "chart_dpi": 60},
     }
@@ -94,156 +86,169 @@ def rendered(computed):
 
 
 class TestComputeReport:
-    def test_core_blocks_present(self, computed):
-        for key in ("returns", "regressions", "risk", "scenarios", "weighted",
-                    "holding_betas", "correlation", "conclusion", "charts"):
+    def test_surviving_blocks_present(self, computed):
+        for key in ("returns", "regressions", "risk", "scenarios", "conclusion", "charts"):
             assert key in computed, key
+
+    def test_removed_blocks_absent(self, computed):
+        for key in ("fundamentals_rows", "dividend_rows", "weighted", "weighted_yield",
+                    "holding_betas", "correlation", "holding_technicals", "fund_technicals",
+                    "signals", "benchmark_fundamentals"):
+            assert key not in computed, key
 
     def test_beta_and_r2_computed(self, computed):
         regression = computed["regressions"]["SPY"]
-        assert regression.beta is not None
-        assert regression.r_squared is not None
-
-    def test_every_holding_has_a_beta_entry(self, computed):
-        assert set(computed["holding_betas"]) == {"AAA", "BBB"}
-        for entry in computed["holding_betas"].values():
-            assert "beta_benchmark" in entry and "beta_fund" in entry
-
-    def test_short_history_holding_flagged_not_invented(self):
-        bundle = _bundle()
-        bundle["holding_history"]["BBB"] = {"total_return": _prices(n=5)}
-        data = builder.compute_report(bundle)
-        entry = data["holding_betas"]["BBB"]
-        assert entry["beta_benchmark"] is None
-        assert "insufficient" in entry["note"]
-
-    def test_pe_uses_weighted_harmonic_not_mean(self, computed):
-        metric = computed["weighted"]["pe_forward"]
-        # 0.30 @ 20 and 0.20 @ 100 → harmonic = 0.5 / (0.3/20 + 0.2/100) = 29.41
-        assert metric.value == pytest.approx(0.5 / (0.30 / 20 + 0.20 / 100))
-        assert metric.value == pytest.approx(29.41, abs=0.01)
-        assert metric.method == "weighted harmonic mean"
-        naive = (20.0 + 100.0) / 2
-        assert abs(metric.value - naive) > 20
-
-    def test_negative_equity_roe_excluded_and_disclosed(self, computed):
-        roe = computed["weighted"]["roe"]
-        assert roe.value == pytest.approx(0.30)  # only AAA
-        assert "BBB" in roe.excluded_symbols
-
-    def test_non_payer_dilutes_yield_not_excluded(self, computed):
-        # AAA 2.2% at 0.30, BBB 0% at 0.20 → 0.022*0.3/0.5 = 1.32%
-        assert computed["weighted_yield"].value == pytest.approx(0.0132)
-        assert computed["income_per_10k"] == pytest.approx(132.0)
+        assert regression.beta is not None and regression.r_squared is not None
 
     def test_scenario_table_is_beta_times_grid(self, computed):
         beta = computed["regressions"]["SPY"].beta
         for row in computed["scenarios"]["SPY"]:
             assert row["fund_move"] == pytest.approx(beta * row["index_move"])
 
-    def test_all_nine_charts_render(self, computed):
-        assert len(computed["charts"]) == 9
+    def test_seven_charts_render(self, computed):
+        assert set(computed["charts"]) == {
+            "performance", "excess", "drawdown", "beta", "scenarios", "upside", "sectors"
+        }
         for name, encoded in computed["charts"].items():
             assert isinstance(encoded, str) and len(encoded) > 100, name
 
     def test_missing_data_yields_placeholder_not_crash(self):
         bundle = _bundle()
-        bundle["history"] = {}  # no price history at all
-        bundle["holding_history"] = {}
+        bundle["history"] = {}
         data = builder.compute_report(bundle)
-        assert data["charts"]["performance"]  # placeholder image, not an exception
+        assert data["charts"]["performance"]  # placeholder, not an exception
         assert data["regressions"] == {}
+
+    def test_conclusion_metrics_are_surviving_only(self, computed):
+        metrics = computed["conclusion_metrics"]
+        assert "fund_pe" not in metrics and "fund_roe" not in metrics
+        assert "dividend_yield" not in metrics and "insider_buying_count" not in metrics
+        assert "tracking_error" in metrics  # newly surfaced in the risk sentence
 
 
 class TestRenderHtml:
     def test_self_contained_no_external_requests(self, rendered):
         assert not re.search(r"https?://", rendered)
-        external = re.findall(r'(?:src|href)="(?!data:|#)([^"]+)"', rendered)
-        assert external == []
+        assert re.findall(r'(?:src|href)="(?!data:|#)([^"]+)"', rendered) == []
 
-    def test_charts_are_base64_embedded(self, rendered):
-        assert rendered.count("src=\"data:image/png;base64,") == 9
+    def test_seven_charts_base64_embedded(self, rendered):
+        assert rendered.count("src=\"data:image/png;base64,") == 7
 
-    def test_all_sections_and_toc(self, rendered):
+    def test_only_surviving_sections(self, rendered):
+        assert builder.SECTIONS == ("dashboard", "performance", "risk", "holdings",
+                                    "conclusion", "sources")
         for section in builder.SECTIONS:
-            assert f"id='{section}'" in rendered, section
-            assert f'href="#{section}"' in rendered
+            assert f"id='{section}'" in rendered and f'href="#{section}"' in rendered
+        for gone in ("id='fundamentals'", "id='dividends'", "id='technicals'", "id='signals'"):
+            assert gone not in rendered
 
-    def test_disclaimer_verbatim(self, rendered):
+    def test_removed_content_absent_everywhere(self, rendered):
+        # §9.1: none of the removed families appear in table/section/dashboard/
+        # chart-alt/conclusion/sources. Scan the VISIBLE text only: base64 PNG
+        # blobs contain arbitrary byte sequences (a random "P/E"/"ROA" inside
+        # image data is not report content), and the mandated disclaimer
+        # legitimately says "indicated dividends".
+        from fund_analyzer.report.templates import DISCLAIMER
+
+        visible = re.sub(r"data:image/png;base64,[A-Za-z0-9+/=]+", "", rendered)
+        visible = visible.replace(DISCLAIMER, "")
+        for token in REMOVED_TOKENS:
+            assert token not in visible, f"removed token leaked: {token!r}"
+
+    def test_holdings_table_is_identity_plus_upside_only(self, rendered):
+        holdings = rendered.split("id='holdings'")[1].split("id='conclusion'")[0]
+        assert ">Identity<" in holdings and ">Analyst upside<" in holdings
+        assert ">Symbol<" in holdings and ">Target source<" in holdings
+        assert ">Dispersion (low–high)<" in holdings
+        # No valuation/quality/sensitivity/technical/signal headers.
+        for gone in (">Fwd P/E<", ">ROE<", ">ROA<", ">RSI<", ">β vs", ">Pctile<"):
+            assert gone not in holdings
+
+    def test_holdings_na_safe(self, rendered):
+        # BBB has no low/high targets → dispersion cell renders n/a, not a crash.
+        holdings = rendered.split("id='holdings'")[1].split("id='conclusion'")[0]
+        assert "n/a" in holdings
+
+    def test_fund_vs_benchmark_intact(self, rendered):
+        assert "broad US large-cap reference" in rendered  # benchmark + rationale
+        assert "total-return" in rendered
+        assert "Beta" in rendered and "R²" in rendered
+        assert "Index sensitivity" in rendered
+        assert "linear approximation" in rendered
+        assert "Sharpe" in rendered and "VaR" in rendered
+        assert "Sector allocation" in rendered
+
+    def test_risk_free_stated(self, rendered):
+        assert "Risk-free rate used: 4.00%" in rendered
+
+    def test_disclaimer_and_print_css(self, rendered):
         from fund_analyzer.report.templates import DISCLAIMER
 
         assert DISCLAIMER.split(".")[0] in rendered
-
-    def test_print_css_rules_present(self, rendered):
         assert "@media print" in rendered
-        assert "display: table-header-group" in rendered  # repeating headers
+        assert "display: table-header-group" in rendered
         assert "break-inside: avoid" in rendered
 
-    def test_benchmark_rationale_printed(self, rendered):
-        assert "broad US large-cap reference" in rendered
-
-    def test_section_toggle_omits_sections(self, computed):
+    def test_section_toggle_still_supported(self, computed):
         partial = builder.render_html(computed, sections=["dashboard", "conclusion"])
         assert "id='dashboard'" in partial
-        assert "id='holdings'" not in partial
-        assert "id='sources'" not in partial
+        assert "id='holdings'" not in partial and "id='risk'" not in partial
 
-    def test_provenance_table_has_sources_and_formulas(self, rendered):
-        assert "Sources &amp; methodology" in rendered
-        assert "weighted harmonic mean" in rendered
-        assert "Refinitiv/LSEG" in rendered  # honest target attribution
-        assert "45 days" in rendered  # 13F lag disclosed
-
-    def test_holdings_flag_legend(self, rendered):
-        assert "insufficient price history" in rendered
+    def test_provenance_reduced_but_honest(self, rendered):
+        sources = rendered.split("id='sources'")[1]
+        assert "Beta / alpha / R²" in sources
+        assert "Risk suite" in sources
+        assert "Refinitiv/LSEG" in sources  # honest analyst-target attribution
+        # removed provenance rows:
+        assert "Dividends" not in sources and "Fundamentals" not in sources
+        assert "13F" not in sources and "Insider" not in sources
 
     def test_determinism_modulo_timestamp(self, computed):
         first = builder.render_html(computed)
         second = builder.render_html(builder.compute_report(_bundle()))
-        strip = lambda t: t.replace("2026-07-20 12:00", "T")  # noqa: E731
+        strip = lambda t: t.replace("2026-07-21 12:00", "T")  # noqa: E731
         assert strip(first) == strip(second)
 
 
 class TestNarrative:
     def test_conclusion_has_no_banned_phrase(self, computed):
-        text = render_conclusion_text(computed["conclusion"])
-        assert check_compliance(text) == []
+        assert check_compliance(render_conclusion_text(computed["conclusion"])) == []
 
-    def test_every_sentence_traces_to_a_metric(self, computed):
+    def test_every_sentence_traces_to_surviving_metric(self, computed):
         metrics = computed["conclusion_metrics"]
+        emitted = {s.metric for s in computed["conclusion"]}
+        assert emitted <= set(metrics)
         for sentence in computed["conclusion"]:
-            assert sentence.metric in metrics
             assert metrics[sentence.metric] is not None
+        # None of the removed metric families produce a sentence.
+        assert emitted.isdisjoint({"fund_pe", "fund_roe", "dividend_yield", "signals"})
+
+    def test_risk_sentence_includes_tracking_error(self):
+        sentences = build_conclusion({
+            "fund": "X", "window": "1Y", "primary_benchmark": "SPY",
+            "volatility": 0.24, "max_drawdown": -0.33, "tracking_error": 0.06,
+        })
+        text = " ".join(s.text for s in sentences)
+        assert "tracking error" in text and "6.0%" in text
 
     def test_banned_phrases_detected(self):
         assert "buy" in check_compliance("You should buy this fund")
-        assert "undervalued" in check_compliance("The fund looks undervalued")
         assert check_compliance("The fund returned 12% versus 10%.") == []
 
     def test_advisory_sentence_never_emitted(self):
-        # Even if a metric label were adversarial, the guard drops the sentence.
-        sentences = build_conclusion({"fund": "buy recommendation", "window": "1Y",
-                                      "fund_return": 0.10})
-        for sentence in sentences:
+        for sentence in build_conclusion({"fund": "buy this now", "window": "1Y",
+                                          "fund_return": 0.10}):
             assert check_compliance(sentence.text) == []
 
-    def test_missing_metrics_skip_sentences_not_invent(self):
+    def test_missing_metrics_skip_sentences(self):
         assert build_conclusion({"fund": "X", "window": "1Y"}) == []
 
-    def test_performance_sentence_carries_past_performance_note(self):
+    def test_performance_sentence_has_past_performance_note(self):
         sentences = build_conclusion({
             "fund": "X", "window": "1Y", "fund_return": 0.10,
             "benchmark_return": 0.08, "active_return": 0.02, "primary_benchmark": "SPY",
         })
         assert "Past performance does not indicate future results" in sentences[0].text
-
-    def test_beta_sentence_qualifies_with_r2(self):
-        sentences = build_conclusion({
-            "fund": "X", "window": "1Y", "primary_benchmark": "SPY",
-            "beta": 1.36, "r_squared": 0.83,
-        })
-        text = " ".join(s.text for s in sentences)
-        assert "R²" in text and "explains" in text
 
     def test_banned_list_covers_core_verbs(self):
         for verb in ("buy", "sell", "hold", "should", "recommend"):
@@ -251,47 +256,44 @@ class TestNarrative:
 
 
 class TestChartsAndCost:
-    def test_placeholder_is_valid_png_base64(self):
+    def test_only_seven_chart_functions_exist(self):
+        assert not hasattr(charts, "chart_correlation")
+        assert not hasattr(charts, "chart_fundamentals")
+        for name in ("chart_rebased_performance", "chart_excess_return", "chart_drawdown",
+                     "chart_beta_scatter", "chart_scenarios", "chart_holding_upside",
+                     "chart_sector_allocation"):
+            assert hasattr(charts, name)
+
+    def test_placeholder_is_valid_png(self):
         import base64
 
-        encoded = charts.placeholder("T", "no data", dpi=50)
-        assert base64.b64decode(encoded)[:4] == b"\x89PNG"
-
-    def test_series_color_stable_for_fund(self):
-        charts.reset_palette()
-        assert charts.series_color("XLK", "XLK") == charts.FUND_COLOR
-        first = charts.series_color("SPY", "XLK")
-        assert charts.series_color("SPY", "XLK") == first
+        assert base64.b64decode(charts.placeholder("T", "no data", dpi=50))[:4] == b"\x89PNG"
 
     def test_chart_bytes_deterministic(self):
         charts.reset_palette()
         one = charts.chart_scenarios("F", "B", [{"index_move": 0.1, "fund_move": 0.13}], 1.3, dpi=50)
         charts.reset_palette()
         two = charts.chart_scenarios("F", "B", [{"index_move": 0.1, "fund_move": 0.13}], 1.3, dpi=50)
-        assert one == two  # no timestamps or randomness in the PNG
+        assert one == two
 
-    def test_cost_estimator_matches_formula(self):
-        assert estimate_report_calls(10, 2) == 10 * 3 + 2 * 2 + 3
+    def test_cost_estimator_reduced_formula(self):
+        # v4.1: n_holdings + n_benchmarks*2 + 2 (no per-holding market data).
+        assert estimate_report_calls(10, 2) == 10 + 2 * 2 + 2
 
 
-class TestYieldUnits:
-    """The 100× trap that made a tech fund report a 43% dividend yield."""
+def test_analytics_no_longer_exposes_removed_functions():
+    from fund_analyzer import analytics as an
 
-    def test_percent_field_divided(self):
-        assert resolve_yield({"dividendYield": 0.32}, 333.74) == pytest.approx(0.0032)
+    for gone in ("weighted_harmonic", "weighted_mean", "correlation_matrix",
+                 "technicals", "rsi", "sma", "macd", "momentum_12_1", "dupont",
+                 "expected_income_per_10k"):
+        assert not hasattr(an, gone), gone
 
-    def test_etf_fraction_field_used_as_is(self):
-        assert resolve_yield({"yield": 0.033, "dividendYield": 3.30}) == pytest.approx(0.033)
 
-    def test_sub_one_percent_not_mistaken_for_fraction(self):
-        # 0.42 means 0.42%, NOT 42% — the case a magnitude heuristic gets wrong.
-        assert resolve_yield({"dividendYield": 0.42}) == pytest.approx(0.0042)
+def test_marketdata_no_longer_exposes_removed_methods():
+    from fund_analyzer.providers.marketdata import MarketDataProvider
 
-    def test_derived_from_rate_and_price(self):
-        assert resolve_yield({"dividendRate": 4.0}, 100.0) == pytest.approx(0.04)
-
-    def test_unreliable_trailing_is_last_resort(self):
-        assert resolve_yield({"trailingAnnualDividendYield": 0.025}) == pytest.approx(0.025)
-
-    def test_nothing_available(self):
-        assert resolve_yield({}, None) is None
+    provider = MarketDataProvider()
+    assert not hasattr(provider, "get_dividends")
+    assert not hasattr(provider, "get_fundamentals")
+    assert hasattr(provider, "get_price_history") and hasattr(provider, "get_fund_meta")
