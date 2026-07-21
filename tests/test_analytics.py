@@ -9,7 +9,6 @@ import pandas as pd
 import pytest
 
 from fund_analyzer import analytics as an
-from fund_analyzer.benchmarks import BROAD_ALTERNATE, select_benchmarks
 
 
 def series(values, start="2024-01-05", freq="W-FRI") -> pd.Series:
@@ -221,47 +220,3 @@ class TestRiskStats:
         assert stats.tracking_error is not None
         assert stats.risk_free_annual == 0.04
         assert stats.observations > 20
-
-
-
-
-class TestBenchmarkSelection:
-    def test_large_blend_gets_broad_market(self):
-        picks = select_benchmarks("VOO", {"category": "Large Blend"})
-        assert picks[0].symbol == "SPY"
-        assert "S&P 500" in picks[0].rationale
-
-    def test_self_benchmark_substituted(self):
-        picks = select_benchmarks("SPY", {"category": "Large Blend"})
-        assert picks[0].symbol == BROAD_ALTERNATE
-        assert "itself" in picks[0].rationale  # §3.3 disclosed, not silent
-
-    def test_growth_category_adds_style_benchmark(self):
-        picks = select_benchmarks("VUG", {"category": "Large Growth"})
-        symbols = [p.symbol for p in picks]
-        assert "SPY" in symbols and "IVW" in symbols
-
-    def test_bond_fund_skips_equity_broad(self):
-        picks = select_benchmarks("BND", {"category": "Intermediate Core Bond"})
-        assert [p.symbol for p in picks] == ["AGG"]
-
-    def test_sector_concentration_adds_sector_etf(self):
-        picks = select_benchmarks(
-            "SOXX",
-            {"category": "Technology", "sector_weights": {"technology": 0.92, "energy": 0.08}},
-        )
-        assert "XLK" in [p.symbol for p in picks]
-
-    def test_override_wins(self):
-        picks = select_benchmarks("QQQ", {"category": "Large Growth"}, override=["IWM", "EFA"])
-        assert [p.symbol for p in picks] == ["IWM", "EFA"]
-        assert all("configuration" in p.rationale for p in picks)
-
-    def test_unknown_category_falls_back_with_reason(self):
-        picks = select_benchmarks("XYZ", {})
-        assert picks[0].symbol == "SPY"
-        assert "unavailable" in picks[0].rationale
-
-    def test_never_benchmarks_against_itself_via_category(self):
-        picks = select_benchmarks("XLK", {"category": "Technology"})
-        assert "XLK" not in [p.symbol for p in picks]

@@ -581,7 +581,7 @@ def generate_report(
     """
     import datetime as _dt
 
-    from .benchmarks import select_benchmarks
+    from .benchmarks import select_with_detection
     from .providers.marketdata import MarketDataProvider
     from .report import builder
 
@@ -616,11 +616,15 @@ def generate_report(
         if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
     ]
 
-    # 2. Fund metadata drives benchmark selection.
+    # 2. Fund metadata + holdings drive size/style benchmark selection.
     step("Fetching fund metadata")
     meta = market.get_fund_meta(ticker) or {}
     override = benchmarks or _configured_benchmarks(config, ticker)
-    selected = select_benchmarks(ticker, meta, override=override)
+    selected, detection = select_with_detection(
+        ticker, meta, holdings=rows_ext, override=override,
+        cap_tier_bounds=getattr(config, "cap_tier_bounds", None),
+        benchmark_matrix=getattr(config, "benchmark_matrix", None),
+    )
 
     estimate = estimate_report_calls(len(rows_ext), len(selected))
     if estimate > config.fmp_call_budget and not confirm_over_budget:
@@ -661,6 +665,7 @@ def generate_report(
         "analysis": analysis,
         "fund_meta": meta,
         "benchmarks": selected,
+        "benchmark_detection": detection,
         "history": history,
         "benchmark_meta": benchmark_meta,
         "config": {
@@ -949,6 +954,7 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
             "in_blend": r.in_blend,
             "trailing_pe": r.quote.trailing_pe,
             "forward_pe": r.quote.forward_pe,
+            "market_cap": r.quote.market_cap,  # holdings-weighted cap-tier detection
             "dispersion": r.quote.dispersion,
             "error": r.quote.error,
         }

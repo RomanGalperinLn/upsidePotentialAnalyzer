@@ -324,10 +324,35 @@ n/a-safe with a flag legend.
 scatter, index-sensitivity response, per-holding upside with dispersion
 whiskers, and sector allocation.
 
-**Benchmarks** are auto-selected from the fund's category and sector mix, and
-the report always prints which were used and why. Analyzing SPY against SPY
-is detected and substituted (beta 1.0 / R² 1.0 against oneself is not
-insight). Override with `"benchmarks"` in config, globally or per fund.
+**Benchmarks are size × style aware.** Because every relative figure (beta,
+alpha, R², tracking error, active return, the sensitivity table, sector
+comparison) is measured against the benchmark, the report resolves the fund's
+**cap tier** (large/mid/small/micro/total-market/multi) and **style**
+(value/blend/growth) as two independent axes and picks the primary benchmark
+from their intersection — so a **mid-cap fund is compared to a mid-cap index
+(e.g. IJH), a small-cap fund to a small-cap index (e.g. IJR), never to the
+S&P 500**. A broad total-market secondary (VTI) is added for context but
+labeled as such; it never drives the headline metrics.
+
+Tier is read from the fund's stated category and cross-checked against the
+**holdings-weighted median market cap** (median, not mean — a few megacaps
+would drag a mean upward). Because the analyzed holdings are a fund's
+top-*weighted* names, that median skews larger, so it can override the stated
+category only when it points to a *smaller* tier (a credible signal that
+survives the bias); a larger reading is disclosed as a sampling artifact and
+the stated category is kept. The report prints the detected tier, style,
+detection method (with the cap value), the primary and secondary benchmarks,
+and any discrepancy or SMID/multi-cap compromise. Analyzing an index fund
+against its own index is detected and substituted. Everything is overridable:
+
+- `"benchmarks"` — manual override (per-fund `{"VB": ["IWM"]}` or global
+  `["SPY"]`), always highest priority;
+- `"cap_tier_bounds"` — `{"micro": 3e8, "small": 2e9, "mid": 1e10}` USD upper
+  bounds;
+- `"benchmark_matrix"` — `{tier: {value/blend/growth: symbol}}`, e.g. swap the
+  iShares defaults (IVV/IJH/IJR…) for Russell (IWB/IWR/IWM…).
+
+Malformed config falls back to the documented defaults.
 
 **Compliance.** The report is descriptive and never advisory. The conclusion
 is assembled deterministically from computed numbers by templated rules in

@@ -102,6 +102,7 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
             {"symbol": b.symbol, "rationale": b.rationale, "role": b.role}
             for b in benchmark_objects
         ],
+        "benchmark_detection": bundle.get("benchmark_detection"),
         "analysis": analysis,
         "warnings": list(analysis.get("warnings") or []),
         "charts": {},
@@ -276,17 +277,49 @@ def _render_header(data: Mapping[str, Any]) -> list[str]:
     if meta.get("category"):
         bits.append(_esc(meta["category"]))
     rows = "".join(
-        f"<li><b>{_esc(b['symbol'])}</b> — {_esc(b['rationale'])}</li>"
+        f"<li><b>{_esc(b['symbol'])}</b> "
+        f"<span class='ctx' style='color:#5a6472'>[{_esc(b.get('role', ''))}]</span> "
+        f"— {_esc(b['rationale'])}</li>"
         for b in data.get("benchmarks") or []
     )
     return [
         f"<h1>{_esc(data['fund'])} — Fund Research Report</h1>",
         f"<div class='sub'>{_esc(name) if name else ''}</div>",
         f"<div class='sub'>{' · '.join(bits)}</div>",
+        *_render_detection(data.get("benchmark_detection")),
         f"<h3>Benchmarks used</h3><ul style='font-size:13px'>{rows}</ul>"
         f"<div class='caveat'>{_esc(BENCHMARK_FIT_CAVEAT)}</div>",
         f"<div class='disclaimer'>{_esc(DISCLAIMER)}</div>",
     ]
+
+
+def _render_detection(detection: Any) -> list[str]:
+    """Size/style detection disclosure block (§4)."""
+    if detection is None:
+        return [
+            "<div class='caveat'>Benchmarks were supplied by configuration "
+            "override; automatic size/style detection was not used.</div>"
+        ]
+    cap = detection.median_cap
+    cap_text = f", holdings-weighted median market cap {_fmt_cap(cap)}" if cap else ""
+    style_text = detection.style if detection.style_resolved else f"{detection.style} (style undetermined)"
+    parts = [
+        "<h3>Size &amp; style detection</h3>",
+        f"<div class='sub'>Detected tier: <b>{_esc(detection.tier)}-cap</b> · "
+        f"style: <b>{_esc(style_text)}</b> · determined via {_esc(detection.method)}"
+        f"{_esc(cap_text)}.</div>",
+    ]
+    if detection.discrepancy:
+        parts.append(f"<div class='warn'>⚠ {_esc(detection.discrepancy)}</div>")
+    if detection.compromise:
+        parts.append(f"<div class='caveat'>Note: {_esc(detection.compromise)}.</div>")
+    return parts
+
+
+def _fmt_cap(cap: float | None) -> str:
+    from ..benchmarks import _fmt_cap as _f
+
+    return _f(cap)
 
 
 def _render_toc(enabled: set[str]) -> list[str]:
