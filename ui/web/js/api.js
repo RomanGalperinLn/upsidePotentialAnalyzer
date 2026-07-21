@@ -1,0 +1,188 @@
+// Bridge client. Wraps window.pywebview.api and the async push protocol.
+//
+// The backend's async methods (start_analyze, start_compare, …) return
+// {task_id, channel} immediately and stream {type: progress|done|error} via
+// window.__bridge.push(). This module routes each channel's stream to the
+// callbacks registered for the *current* task, dropping superseded ones — the
+// client half of the run-id guard (the backend also drops stale pushes).
+//
+// In a normal browser (no pywebview) it falls back to a mock so the UI can be
+// developed and iterated without rebuilding the app (dev workflow §9.6).
+
+const channels = new Map(); // channel -> { taskId, handlers }
+
+// Backend calls this via evaluate_js. It is the ONLY entry from Python.
+window.__bridge = {
+  push(msg) {
+    const ch = channels.get(msg.channel);
+    if (!ch || ch.taskId !== msg.task_id) return; // stale / superseded — drop
+    const h = ch.handlers;
+    if (msg.type === "progress") h.onProgress && h.onProgress(msg);
+    else if (msg.type === "done") { h.onDone && h.onDone(msg.data); channels.delete(msg.channel); }
+    else if (msg.type === "error") { h.onError && h.onError(msg); channels.delete(msg.channel); }
+  },
+};
+
+function backend() {
+  return (window.pywebview && window.pywebview.api) || MOCK;
+}
+
+// Start an async task; register handlers keyed to the returned task id so a
+// newer start on the same channel supersedes this one client-side.
+export async function startTask(method, args, handlers) {
+  const res = await backend()[method](...args);
+  if (!res || res.ok === false) { handlers.onError && handlers.onError(res || { error: "bridge error" }); return; }
+  channels.set(res.channel, { taskId: res.task_id, handlers });
+  return res;
+}
+
+export async function call(method, ...args) {
+  const res = await backend()[method](...args);
+  return res;
+}
+
+export const isNative = () => !!(window.pywebview && window.pywebview.api);
+
+// ---- browser-dev mock (deterministic canned data) --------------------------
+// Lets the whole UI run in a plain browser. Pushes to window.__bridge just like
+// the real backend so the async path is exercised identically.
+
+function mockPush(channel, taskId, msg) {
+  window.__bridge.push({ ...msg, channel, task_id: taskId });
+}
+let _mockId = 1000;
+const MOCK = {
+  _analysis(ticker) {
+    const syms = ["NVDA", "AAPL", "MSFT", "AMZN", "GOOGL", "AVGO", "META", "TSLA"];
+    const rows_ext = syms.map((s, i) => ({
+      symbol: s, name: s + " Corp", sector: "Technology", weight: 0.09 - i * 0.006,
+      price: 100 + i * 20, target: 120 + i * 22, upside: 0.3 - i * 0.04,
+      target_low: 90 + i * 18, target_high: 150 + i * 25, target_stat: "median",
+      n_analysts: 40 - i * 3, flags: i === 7 ? ["few-analysts"] : [], dispersion: 0.4 + i * 0.05,
+    }));
+    return {
+      fund: ticker.toUpperCase(), holdings_source: "issuer file (mock)", holdings_as_of: "2026-07-17",
+      blended_upside: 0.18, coverage: 0.45, top_n_weight: 0.5, unanalyzed_tail: 0.5,
+      effective_n: 6.4, hhi: 0.14, rows_ext, warnings: [], target_stats_used: ["median"],
+      modes: {
+        analyst: { key: "analyst", directional: true, blended: 0.18, caveat: "" },
+        valuation: { key: "valuation", directional: true, blended: 0.11, caveat: "Valuation-implied upside from forward P/E reversion (mock)." },
+        implied_move: { key: "implied_move", directional: false, blended: 0.09, caveat: "Options-implied 1σ move by next monthly expiry (mock)." },
+      },
+      rows: rows_ext.map(r => [r.symbol, r.weight, r.price, r.target, r.upside]),
+    };
+  },
+  async start_analyze(ticker) {
+    const id = ++_mockId;
+    setTimeout(() => { mockPush("analyze", id, { type: "progress", i: 1, n: 2, label: ticker }); }, 60);
+    setTimeout(() => { mockPush("analyze", id, { type: "done", data: this._analysis(ticker) }); }, 220);
+    return { ok: true, task_id: id, channel: "analyze" };
+  },
+  async start_compare(a, b) {
+    const id = ++_mockId;
+    setTimeout(() => mockPush("compare", id, { type: "done", data: {
+      fund_a: a.toUpperCase(), fund_b: b.toUpperCase(), weighted_overlap: 0.42, n_shared: 6,
+      shared: [["NVDA", 0.08, 0.06, 0.06], ["AAPL", 0.07, 0.05, 0.05], ["MSFT", 0.05, 0.04, 0.04]],
+      depth_caveat: null, warnings: [], methodology_note: "mock", source_a: "mock", source_b: "mock",
+    } }), 180);
+    return { ok: true, task_id: id, channel: "compare" };
+  },
+  async start_signals(ticker) {
+    const id = ++_mockId;
+    const a = this._analysis(ticker);
+    const scores = {}; a.rows_ext.forEach((r, i) => scores[r.symbol] = {
+      symbol: r.symbol, composite: 0.5 - i * 0.1, percentile: 90 - i * 10,
+      weights_used: { analyst: 0.5, insider: 0.5 },
+      components: [{ key: "analyst", score: 0.6, available: true }, { key: "insider", score: 0.4 - i * 0.1, available: true }],
+    });
+    setTimeout(() => mockPush("signals", id, { type: "done", data: {
+      available: true, fund: ticker.toUpperCase(), source: "Mock signals", metered: false,
+      weights: { analyst: 1, insider: 1, institutional: 1, fundamentals: 1, momentum: 1 },
+      rollup: { avg_percentile: 55, n_scored: 8, insider_buying_count: 5, institutional_rising_count: 6, bullish_consensus_count: 7 },
+      scores,
+    } }), 200);
+    return { ok: true, task_id: id, channel: "signals" };
+  },
+  async start_screen(funds) {
+    const id = ++_mockId;
+    setTimeout(() => mockPush("screen", id, { type: "done", data: {
+      available: true, funds: funds.map(f => f.toUpperCase()), universe_size: 40, matched: 3, actual_calls: 0, warnings: [],
+      rows: [
+        { symbol: "NVDA", funds: funds, aggregate_weight: 0.14, upside: 0.45, percentile: 99, insider: 0.9, institutional: 1, sector: "Technology" },
+        { symbol: "AAPL", funds: funds, aggregate_weight: 0.13, upside: 0.05, percentile: 60, insider: 0.1, institutional: 1, sector: "Technology" },
+      ],
+    } }), 200);
+    return { ok: true, task_id: id, channel: "screen" };
+  },
+  async start_benchmark_debug(ticker) {
+    const id = ++_mockId;
+    setTimeout(() => mockPush("benchmark", id, { type: "done", data: {
+      fund: ticker.toUpperCase(), fund_name: ticker.toUpperCase() + " (mock)", category: "Small Growth",
+      family: "russell", validation_margin: 0.03, validation_min_obs: 52,
+      resolution: {
+        primary: "IWO", primary_name: "Russell 2000 Growth", stated: "IWM", stated_name: "Russell 2000",
+        secondary: "VTI", secondary_name: "CRSP US Total Market",
+        region: "us", tier: "small", style: "growth",
+        region_source: "registry (declared)", tier_source: "registry (declared)", style_source: "registry (declared)",
+        flags: [], disclosures: [], validated: true,
+        candidates: [
+          { symbol: "IWO", index_name: "Russell 2000 Growth", r_squared: 0.86, tracking_error: 0.081, observations: 157, plausible: true },
+          { symbol: "IWM", index_name: "Russell 2000", r_squared: 0.79, tracking_error: 0.098, observations: 157, plausible: true },
+          { symbol: "VTI", index_name: "CRSP US Total Market", r_squared: 0.73, tracking_error: 0.116, observations: 157, plausible: false },
+        ],
+      },
+    } }), 250);
+    return { ok: true, task_id: id, channel: "benchmark" };
+  },
+  async start_portfolio(csvText) {
+    const id = ++_mockId;
+    const fp = []; for (let i = 0; i < 20; i++) { const s = 0.10 + i * 0.006; fp.push({ std: s, mean: 0.001 + i * 0.0006 }); }
+    setTimeout(() => mockPush("portfolio", id, { type: "done", data: {
+      ok: true,
+      provenance: { window: "3y", frequency: "weekly", observations: 156, window_start: "2021-01-01", window_end: "2024-01-01",
+        market_proxy: "VTI", rf_annual: 0.04, shrinkage_intensity: 0.32, condition_number: 14, shrinkage_target: "constant_correlation" },
+      assets: [
+        { ticker: "AAPL", weight: 0.44, mean_annual: 0.44, se_annual: 0.17, sigma_annual: 0.30, beta: 1.15, sharpe: 1.3 },
+        { ticker: "MSFT", weight: 0.09, mean_annual: 0.20, se_annual: 0.15, sigma_annual: 0.26, beta: 1.05, sharpe: 0.7 },
+        { ticker: "XOM", weight: 0.23, mean_annual: 0.22, se_annual: 0.19, sigma_annual: 0.32, beta: 0.6, sharpe: 0.6 },
+        { ticker: "QQQ", weight: 0.24, mean_annual: 0.18, se_annual: 0.12, sigma_annual: 0.21, beta: 1.1, sharpe: 0.9 },
+      ],
+      portfolio: { mean_annual: 0.28, std_annual: 0.20, sharpe: 1.2, beta: 1.0, hhi: 0.31, effective_n: 3.2 },
+      correlation: { tickers: ["AAPL", "MSFT", "XOM", "QQQ"], matrix: [[1, .6, .3, .7], [.6, 1, .3, .7], [.3, .3, 1, .4], [.7, .7, .4, 1]] },
+      frontier: { points: fp, warnings: [] },
+      named_portfolios: {
+        current: { weights: { AAPL: .44, QQQ: .24, XOM: .23, MSFT: .09 }, mean: 0.0054, std: 0.028, sharpe: 1.2 },
+        mvp: { weights: { QQQ: .39, MSFT: .25, AAPL: .19, XOM: .17 }, mean: 0.004, std: 0.024, sharpe: 1.0 },
+        tangency: { weights: { QQQ: .57, AAPL: .28, XOM: .11, MSFT: .04 }, mean: 0.006, std: 0.03, sharpe: 1.4, note: "The tangency portfolio is highly sensitive to the estimated mean returns — small changes flip it entirely." },
+        equal_weight: { weights: { AAPL: .25, MSFT: .25, XOM: .25, QQQ: .25 }, mean: 0.005, std: 0.026, sharpe: 1.1 },
+      },
+      cml: [{ std: 0, mean: 0.00075 }, { std: 0.04, mean: 0.008 }],
+      efficiency_gap: { dominated: true, line: "Portfolios existed in the historical sample with the same volatility and 1.2 pp higher mean return." },
+      look_through: { line_item_effective_n: 3.2, look_through_effective_n: 2.7, diversification_gap: -0.5, unmapped_weight: 0,
+        exposures: [{ symbol: "AAPL", total_weight: 0.54, sources: [{ source: "direct", weight: 0.44 }, { source: "QQQ", weight: 0.10 }] },
+          { symbol: "MSFT", total_weight: 0.17, sources: [{ source: "MSFT", weight: 0.09 }, { source: "QQQ", weight: 0.08 }] }], sector_allocation: {}, pairwise_overlap: [], coverage: {}, warnings: [] },
+      resampled_cloud: { enabled: true, B: 40, frontiers: [fp.map(p => ({ std: p.std * 1.05, mean: p.mean })), fp.map(p => ({ std: p.std * 0.95, mean: p.mean }))] },
+      whatif_inputs: { tickers: ["AAPL", "MSFT", "XOM", "QQQ"], m: [0.0085, 0.0038, 0.0042, 0.0035],
+        C: [[.0009, .0004, .0002, .0005], [.0004, .0007, .0002, .0004], [.0002, .0002, .001, .0003], [.0005, .0004, .0003, .0005]],
+        rf_period: 0.00075, betas: [1.15, 1.05, 0.6, 1.1], periods_per_year: 52 },
+      narrative: ["In the historical sample the portfolio's mean return was 28% annualized with volatility 20%."],
+      disclosures: [], compliance: {
+        whatif: "Hypothetical allocation computed from historical sample statistics — not a recommendation.",
+        portfolio: "Frontier and named portfolios are artifacts of historical sample statistics with substantial estimation error; they are not predictions or advice.",
+        change_list_title: "Changes required to reach this hypothetical allocation", tangency_caveat: "The tangency portfolio is highly sensitive to the estimated mean returns." },
+    } }), 300);
+    return { ok: true, task_id: id, channel: "portfolio" };
+  },
+  async history_funds() { return { ok: true, data: ["QQQ", "SPY"] }; },
+  async history_runs() { return { ok: true, data: [
+    { ts_utc: "2026-06-01T10:00:00", blended_upside: 0.1, coverage: 0.4, depth_desc: "top 10" },
+    { ts_utc: "2026-07-01T10:00:00", blended_upside: 0.15, coverage: 0.45, depth_desc: "top 10" }] }; },
+  async list_screens() { return { ok: true, data: [] }; },
+  async get_config() { return { ok: true, data: { theme: "dark", default_window: [1180, 760], fmp_configured: false } }; },
+  async set_config(p) { return { ok: true, data: { ui: p } }; },
+  async save_dialog() { return { ok: true, data: "/tmp/mock_report.html" }; },
+  async start_export() { const id = ++_mockId;
+    setTimeout(() => mockPush("export", id, { type: "done", data: { available: true, fund: "MOCK", html_path: "/tmp/mock.html" } }), 300);
+    return { ok: true, task_id: id, channel: "export" }; },
+  async open_path() { return { ok: true, data: {} }; },
+};

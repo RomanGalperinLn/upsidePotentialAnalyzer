@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Fund Analyzer</title>
+  <link rel="stylesheet" href="css/tokens.css" />
+  <link rel="stylesheet" href="css/app.css" />
+  <!-- Chart.js bundled locally (no CDN); must load before the app module so
+       window.Chart exists when charts.js runs. -->
+  <script src="vendor/chart.umd.min.js"></script>
+</head>
+<body>
+  <div class="app">
+    <!-- ---- sidebar ---- -->
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="logo"></span>
+        <div><b>Fund Analyzer</b><br><span id="mode-badge"></span></div>
+      </div>
+      <nav class="nav">
+        <button data-tab="analyze" class="active"><span class="ico">◎</span><span class="label">Analyze</span></button>
+        <button data-tab="compare"><span class="ico">⇄</span><span class="label">Compare</span></button>
+        <button data-tab="history"><span class="ico">◷</span><span class="label">History</span></button>
+        <button data-tab="signals"><span class="ico">⚡</span><span class="label">Signals</span></button>
+        <button data-tab="screener"><span class="ico">▦</span><span class="label">Screener</span></button>
+        <button data-tab="portfolio"><span class="ico">◫</span><span class="label">Portfolio</span></button>
+      </nav>
+      <div class="spacer"></div>
+      <button id="theme-toggle" class="theme-toggle" title="Toggle theme">
+        <span class="label">Theme</span><span id="theme-label">Dark</span>
+      </button>
+    </aside>
+
+    <!-- ---- main ---- -->
+    <main class="main">
+
+      <!-- Analyze -->
+      <section class="view active" id="view-analyze">
+        <h2>Analyze a fund</h2>
+        <p class="lead">Weighted upside across a fund's holdings, blended by portfolio weight with coverage and concentration context.</p>
+        <div class="row">
+          <div class="field"><label>Ticker</label><input type="text" id="an-ticker" placeholder="QQQ" autocomplete="off" /></div>
+          <div class="field"><label>Mode</label>
+            <select id="an-mode">
+              <option value="analyst">Analyst</option>
+              <option value="valuation">Valuation</option>
+              <option value="implied_move">Implied ±</option>
+            </select>
+          </div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="an-run">Analyze</button></div>
+          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-report" disabled>Report</button></div>
+          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-pdf" disabled>PDF</button></div>
+          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-why">Why this benchmark?</button></div>
+        </div>
+        <div class="status" id="an-status"></div>
+        <div id="an-warnings"></div>
+        <div class="cards" id="an-cards"></div>
+        <div class="panel hidden" id="an-benchmark"></div>
+        <div class="split wide-table">
+          <div id="an-table"></div>
+          <div class="chart-wrap"><canvas id="an-chart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- Compare -->
+      <section class="view" id="view-compare">
+        <h2>Compare two funds</h2>
+        <p class="lead">Portfolio overlap by shared holdings and weight — how much of two funds is really the same book.</p>
+        <div class="row">
+          <div class="field"><label>Fund A</label><input type="text" id="cmp-a" placeholder="QQQ" autocomplete="off" /></div>
+          <div class="field"><label>Fund B</label><input type="text" id="cmp-b" placeholder="SPY" autocomplete="off" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="cmp-run">Compare</button></div>
+        </div>
+        <div class="status" id="cmp-status"></div>
+        <div class="headline" id="cmp-headline"></div>
+        <div id="cmp-caveat"></div>
+        <div class="split wide-table">
+          <div id="cmp-table"></div>
+          <div class="chart-wrap"><canvas id="cmp-chart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- History -->
+      <section class="view" id="view-history">
+        <h2>History</h2>
+        <p class="lead">Every analysis is logged. Track how a fund's blended upside and coverage move over time.</p>
+        <div class="row">
+          <div class="field"><label>Fund</label><select id="hist-fund"></select></div>
+        </div>
+        <div class="caveat hidden" id="hist-empty">No runs logged yet — analyze a fund and it will appear here.</div>
+        <div class="split wide-table">
+          <div id="hist-table"></div>
+          <div class="chart-wrap"><canvas id="hist-chart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- Signals -->
+      <section class="view" id="view-signals">
+        <h2>Signals</h2>
+        <p class="lead">Per-holding conviction — analyst consensus, insider buying, institutional flow — rolled up within the fund. Uses FMP when configured, else the free Yahoo source.</p>
+        <div class="row">
+          <div class="field"><label>Ticker</label><input type="text" id="sig-ticker" placeholder="QQQ" autocomplete="off" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="sig-run">Score</button></div>
+        </div>
+        <div class="status" id="sig-status"></div>
+        <div class="cards" id="sig-cards"></div>
+        <div class="split wide-table">
+          <div id="sig-table"></div>
+          <div class="chart-wrap"><canvas id="sig-chart"></canvas></div>
+        </div>
+      </section>
+
+      <!-- Screener -->
+      <section class="view" id="view-screener">
+        <h2>Screener</h2>
+        <p class="lead">Find high-conviction names across one or more funds. Click a column header to re-sort. FMP-metered; over-budget runs ask for confirmation.</p>
+        <div class="row">
+          <div class="field" style="flex:1 1 260px"><label>Funds (space or comma separated)</label><input type="text" id="scr-funds" placeholder="QQQ SPY ARKK" autocomplete="off" /></div>
+        </div>
+        <div class="row">
+          <label class="check"><input type="checkbox" id="scr-insider" /> Insider buying</label>
+          <label class="check"><input type="checkbox" id="scr-inst" /> Institutions rising</label>
+          <div class="field"><label>Min upside %</label><input type="number" id="scr-upside" placeholder="10" /></div>
+          <div class="field"><label>Min percentile</label><input type="number" id="scr-pctile" placeholder="70" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="scr-run">Run screen</button></div>
+        </div>
+        <div class="status" id="scr-status"></div>
+        <div id="scr-table"></div>
+      </section>
+
+      <!-- Portfolio -->
+      <section class="view" id="view-portfolio">
+        <h2>Portfolio analysis</h2>
+        <p class="lead">Upload your holdings CSV (ticker + shares, weight, or cost). Mean-variance
+          analysis, efficient frontier, and CAPM betas — descriptive, from historical-sample estimates.</p>
+        <div class="row">
+          <div class="field"><label>Holdings CSV</label><input type="file" id="pf-file" accept=".csv,text/csv" /></div>
+          <div class="field"><label>Window</label>
+            <select id="pf-window"><option value="3y">3y</option><option value="5y">5y</option>
+              <option value="1y">1y</option><option value="2y">2y</option></select></div>
+          <div class="field"><label>Frequency</label>
+            <select id="pf-freq"><option value="weekly">Weekly</option><option value="daily">Daily</option>
+              <option value="monthly">Monthly</option></select></div>
+          <div class="field"><label>Shorts</label>
+            <select id="pf-shorts"><option value="false">No shorts</option><option value="true">Allow shorts</option></select></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="pf-run" disabled>Analyze</button></div>
+        </div>
+        <div class="status" id="pf-status"></div>
+        <div class="caveat" id="pf-disclaimer"></div>
+        <div class="cards" id="pf-cards"></div>
+        <div class="split wide-table">
+          <div id="pf-assets"></div>
+          <div class="chart-wrap"><canvas id="pf-frontier"></canvas></div>
+        </div>
+        <div id="pf-named"></div>
+        <div class="panel hidden" id="pf-whatif"></div>
+        <div id="pf-lookthrough"></div>
+      </section>
+
+    </main>
+  </div>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
