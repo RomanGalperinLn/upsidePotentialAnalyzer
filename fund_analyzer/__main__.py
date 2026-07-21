@@ -8,7 +8,7 @@ import os
 import sys
 import traceback
 
-from . import __version__, cache, core, report
+from . import __version__, cache, core, history, report
 from .providers.yahoo import YahooProvider
 
 log = logging.getLogger(__name__)
@@ -297,7 +297,9 @@ def _portfolio_main(argv: list[str]) -> int:
         description="Mean-variance portfolio analysis of a holdings CSV "
                     "(descriptive; historical-sample estimates, not advice).",
     )
-    parser.add_argument("csv", help="path to a holdings CSV (ticker + shares|weight|cost)")
+    parser.add_argument("csv", nargs="?", help="path to a holdings CSV (ticker + shares|weight|cost)")
+    parser.add_argument("--save", metavar="NAME", help="save this portfolio (positions + snapshot)")
+    parser.add_argument("--load", metavar="NAME", help="re-run a saved portfolio instead of a CSV")
     parser.add_argument("--freq", choices=["daily", "weekly", "monthly"], default=None)
     parser.add_argument("--window", default=None, help="history window, e.g. 3y")
     parser.add_argument("--shorts", dest="allow_shorts", action="store_true", default=None)
@@ -309,11 +311,24 @@ def _portfolio_main(argv: list[str]) -> int:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     _configure_logging(args.verbose)
-    try:
-        with open(args.csv, "r", encoding="utf-8-sig") as fh:
-            csv_text = fh.read()
-    except OSError as exc:
-        print(f"Error: cannot read {args.csv}: {exc}", file=sys.stderr)
+    from . import paths
+
+    db = paths.history_db_path()
+    if args.load:
+        saved = history.load_portfolio(db, args.load)
+        if not saved:
+            print(f"Error: no saved portfolio named {args.load!r}", file=sys.stderr)
+            return 1
+        csv_text = _positions_to_csv(saved["positions"])
+    elif args.csv:
+        try:
+            with open(args.csv, "r", encoding="utf-8-sig") as fh:
+                csv_text = fh.read()
+        except OSError as exc:
+            print(f"Error: cannot read {args.csv}: {exc}", file=sys.stderr)
+            return 1
+    else:
+        print("Error: provide a CSV path or --load NAME", file=sys.stderr)
         return 1
 
     overrides = {k: getattr(args, k) for k in
@@ -321,7 +336,7 @@ def _portfolio_main(argv: list[str]) -> int:
                  if getattr(args, k) is not None}
     from .engine import analyze_portfolio_csv
 
-    print(f"Analyzing portfolio from {args.csv} — fetching market data…")
+    print("Analyzing portfolio — fetching market data…")
     result = analyze_portfolio_csv(
         csv_text, **overrides,
         progress=(lambda i, n, label: print(f"  [{i}] {label}", flush=True)) if args.verbose else None)
@@ -329,6 +344,14 @@ def _portfolio_main(argv: list[str]) -> int:
         print(f"Error: {result.get('error')}", file=sys.stderr)
         return 1
     _print_portfolio_summary(result)
+
+    if args.save:
+        history.save_portfolio(db, args.save, result["parsed"]["positions"],
+                               as_of=None, fmt=result["parsed"]["format"])
+        history.record_portfolio_snapshot(db, args.save, {
+            "total_value": result["parsed"].get("total_value"),
+            **{k: result["portfolio"].get(k) for k in ("mean_annual", "std_annual", "sharpe", "beta", "effective_n")}})
+        print(f"\nSaved portfolio {args.save!r} (+ snapshot) to the history DB.")
     if args.out:
         from .portfolio_report import render_html
 
@@ -343,6 +366,25 @@ def _portfolio_main(argv: list[str]) -> int:
                 fh.write(html_text)
             print(f"Report written to {args.out}")
     return 0
+
+
+def _positions_to_csv(positions: list[dict]) -> str:
+    """Reconstruct a minimal CSV from saved parsed positions (for --load).
+
+    Emits only the columns the data actually populates, so format detection on
+    reload matches the original (shares+cost→C, shares→A, weight→B)."""
+    has_shares = any(p.get("shares") is not None for p in positions)
+    has_cost = any(p.get("cost_basis") is not None for p in positions)
+    if has_shares and has_cost:
+        header, cols = "ticker,shares,cost", ("ticker", "shares", "cost_basis")
+    elif has_shares:
+        header, cols = "ticker,shares", ("ticker", "shares")
+    else:
+        header, cols = "ticker,weight", ("ticker", "weight")
+    lines = [header]
+    for p in positions:
+        lines.append(",".join(str(p.get(c) if p.get(c) is not None else "") for c in cols))
+    return "\n".join(lines)
 
 
 def _print_portfolio_summary(result: dict) -> None:

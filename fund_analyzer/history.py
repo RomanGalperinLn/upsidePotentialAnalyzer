@@ -25,10 +25,39 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
 MIGRATIONS: dict[int, list[str]] = {
+    3: [
+        # v6 portfolios: a saved portfolio (name → parsed positions + as-of) and
+        # a snapshot log joining the History machinery (value + stats over time).
+        """
+        CREATE TABLE IF NOT EXISTS portfolios (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE,
+            as_of TEXT,
+            format TEXT,
+            positions_json TEXT NOT NULL,
+            created_utc TEXT NOT NULL
+        )
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS portfolio_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            portfolio_id INTEGER NOT NULL REFERENCES portfolios(id) ON DELETE CASCADE,
+            ts_utc TEXT NOT NULL,
+            total_value REAL,
+            mean_annual REAL,
+            std_annual REAL,
+            sharpe REAL,
+            beta REAL,
+            effective_n REAL,
+            stats_json TEXT
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_psnap_portfolio_ts ON portfolio_snapshots(portfolio_id, ts_utc)",
+    ],
     2: [
         # v3 signals (§4.4): per-holding composite + component breakdown and
         # the fund roll-up, attached after the (optional) signal fetch.
@@ -322,5 +351,112 @@ def run_holdings(path: str | Path, run_id: int) -> list[dict[str, Any]]:
     except Exception:
         log.warning("history run_holdings failed", exc_info=True)
         return []
+    finally:
+        conn.close()
+
+
+# --- v6: saved portfolios (§10 persistence) --------------------------------
+
+
+def save_portfolio(path: str | Path, name: str, positions: list[dict[str, Any]],
+                   *, as_of: str | None = None, fmt: str | None = None) -> int:
+    """Upsert a named portfolio (its parsed positions + as-of). Returns its id."""
+    import json
+
+    conn = connect(path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO portfolios (name, as_of, format, positions_json, created_utc)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(name) DO UPDATE SET
+                as_of=excluded.as_of, format=excluded.format,
+                positions_json=excluded.positions_json
+            """,
+            (name, as_of, fmt, json.dumps(positions), utc_now_iso()),
+        )
+        conn.commit()
+        row = conn.execute("SELECT id FROM portfolios WHERE name = ?", (name,)).fetchone()
+        return int(row["id"])
+    finally:
+        conn.close()
+
+
+def load_portfolio(path: str | Path, name: str) -> dict[str, Any] | None:
+    """Load a saved portfolio by name (positions + as_of + format), or None."""
+    import json
+
+    try:
+        conn = connect(path)
+    except Exception:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT id, name, as_of, format, positions_json FROM portfolios WHERE name = ?",
+            (name,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"id": row["id"], "name": row["name"], "as_of": row["as_of"],
+                "format": row["format"], "positions": json.loads(row["positions_json"])}
+    finally:
+        conn.close()
+
+
+def list_portfolios(path: str | Path) -> list[str]:
+    """Names of saved portfolios (alphabetical). [] on failure."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return []
+    try:
+        return [r["name"] for r in conn.execute("SELECT name FROM portfolios ORDER BY name")]
+    finally:
+        conn.close()
+
+
+def record_portfolio_snapshot(path: str | Path, name: str, stats: dict[str, Any]) -> None:
+    """Append a stats snapshot for a saved portfolio (value + moments over time),
+    joining the History machinery. No-op if the portfolio isn't saved."""
+    import json
+
+    conn = connect(path)
+    try:
+        row = conn.execute("SELECT id FROM portfolios WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return
+        conn.execute(
+            """
+            INSERT INTO portfolio_snapshots
+                (portfolio_id, ts_utc, total_value, mean_annual, std_annual, sharpe, beta, effective_n, stats_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (row["id"], utc_now_iso(), stats.get("total_value"), stats.get("mean_annual"),
+             stats.get("std_annual"), stats.get("sharpe"), stats.get("beta"),
+             stats.get("effective_n"), json.dumps(stats)),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def portfolio_snapshots(path: str | Path, name: str) -> list[dict[str, Any]]:
+    """All snapshots for a saved portfolio, oldest first. [] on failure."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return []
+    try:
+        row = conn.execute("SELECT id FROM portfolios WHERE name = ?", (name,)).fetchone()
+        if row is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT ts_utc, total_value, mean_annual, std_annual, sharpe, beta, effective_n
+            FROM portfolio_snapshots WHERE portfolio_id = ? ORDER BY ts_utc
+            """,
+            (row["id"],),
+        ).fetchall()
+        return [dict(r) for r in rows]
     finally:
         conn.close()
