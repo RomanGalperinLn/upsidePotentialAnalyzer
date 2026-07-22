@@ -337,3 +337,58 @@ class TestEngineWiring:
         monkeypatch.setenv("FMP_API_KEY", "ENVKEY")
         assert resolve_fmp_key(Config()) == "ENVKEY"
         assert resolve_fmp_key(Config(fmp_api_key="CFG")) == "CFG"
+
+
+class TestStockReportEndpoints:
+    """Phase 1: profile / peers / earnings fetch for the per-stock report (§1,§5,§6)."""
+
+    def test_get_profile_parses_identity(self):
+        client, _ = _client({"profile": [{
+            "symbol": "AAPL", "companyName": "Apple Inc.", "description": "Makes phones.",
+            "image": "https://img.example.com/AAPL.png", "exchangeShortName": "NASDAQ",
+            "sector": "Technology", "industry": "Consumer Electronics", "mktCap": 3.0e12,
+            "price": 200.0, "beta": 1.2, "range": "150-260", "currency": "USD",
+            "country": "US", "website": "https://apple.com", "isEtf": False, "isFund": False,
+        }]})
+        prof = client.get_profile("AAPL")
+        assert prof["name"] == "Apple Inc." and prof["logo_url"].endswith("AAPL.png")
+        assert prof["exchange"] == "NASDAQ" and prof["sector"] == "Technology"
+        assert prof["market_cap"] == 3.0e12 and prof["beta"] == 1.2
+        assert prof["currency"] == "USD" and prof["is_etf"] is False
+
+    def test_get_profile_none_when_empty(self):
+        client, _ = _client({})  # unmatched → "[]" → no rows
+        assert client.get_profile("ZZZZ") is None
+
+    def test_get_peers(self):
+        client, _ = _client({"stock-peers": [{"symbol": "AAPL", "peersList": ["MSFT", "goog", "DELL"]}]})
+        assert client.get_peers("AAPL") == ["MSFT", "GOOG", "DELL"]
+
+    def test_get_peers_none_when_empty(self):
+        client, _ = _client({"stock-peers": [{"symbol": "AAPL", "peersList": []}]})
+        assert client.get_peers("AAPL") is None
+
+    def test_get_earnings_history_surprises_and_next_date(self):
+        client, _ = _client({
+            "income-statement": [
+                {"date": "2023-09-30", "revenue": 383000.0, "epsdiluted": 6.13},
+                {"date": "2022-09-30", "revenue": 394000.0, "epsdiluted": 6.11},
+            ],
+            "earnings": [
+                {"date": "2024-11-01", "epsActual": None, "epsEstimated": 1.6},   # future
+                {"date": "2024-08-01", "epsActual": 1.40, "epsEstimated": 1.35},  # past
+                {"date": "2024-05-01", "epsActual": 1.53, "epsEstimated": 1.50},
+            ],
+        })
+        earn = client.get_earnings("AAPL")
+        # history reversed to chronological
+        assert [h["date"] for h in earn["history"]] == ["2022-09-30", "2023-09-30"]
+        assert earn["history"][-1]["eps"] == 6.13
+        # only reported quarters become surprises; the null-actual row is the next date
+        assert earn["next_date"] == "2024-11-01"
+        assert [s["date"] for s in earn["surprises"]] == ["2024-08-01", "2024-05-01"]
+        assert earn["surprises"][0]["actual"] == 1.40
+
+    def test_get_earnings_none_when_all_empty(self):
+        client, _ = _client({})
+        assert client.get_earnings("ZZZZ") is None

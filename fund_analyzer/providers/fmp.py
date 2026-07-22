@@ -56,6 +56,9 @@ ENDPOINTS: dict[str, str] = {
     "ratios": "/stable/ratios",
     "profile": "/stable/profile",
     "screener": "/stable/company-screener",
+    "stock_peers": "/stable/stock-peers",
+    "income_statement": "/stable/income-statement",
+    "earnings": "/stable/earnings",
 }
 
 #: Default TTLs (seconds) per capability; overridable via config.
@@ -71,6 +74,9 @@ DEFAULT_TTLS: dict[str, float] = {
     "ratios": 24 * 3600.0,
     "profile": 24 * 3600.0,
     "screener": 3600.0,
+    "stock_peers": 24 * 3600.0,
+    "income_statement": 24 * 3600.0,
+    "earnings": 12 * 3600.0,
 }
 
 #: FMP vs Yahoo consensus targets diverging by more than this fraction of
@@ -359,6 +365,78 @@ class FmpClient:
             "ownership_pct": _num(row.get("ownershipPercent")),
             "as_of": row.get("date"),
         }
+
+    def get_profile(self, symbol: str) -> dict[str, Any] | None:
+        """Company identity: name, description, logo URL, exchange, sector,
+        industry, market cap, currency, beta, 52-week range (§1). None if the
+        endpoint is unavailable (graceful degradation)."""
+        row = _first(self._get("profile", symbol, symbol=symbol))
+        if row is None:
+            return None
+        return {
+            "symbol": symbol, "name": row.get("companyName"), "description": row.get("description"),
+            "logo_url": row.get("image"), "exchange": row.get("exchangeShortName") or row.get("exchange"),
+            "sector": row.get("sector"), "industry": row.get("industry"),
+            "market_cap": _num(row.get("mktCap") or row.get("marketCap")),
+            "price": _num(row.get("price")), "changes": _num(row.get("changes")),
+            "currency": row.get("currency"), "beta": _num(row.get("beta")),
+            "range_52w": row.get("range"), "avg_volume": _num(row.get("volAvg") or row.get("averageVolume")),
+            "shares_outstanding": _num(row.get("sharesOutstanding")),
+            "last_dividend": _num(row.get("lastDiv") or row.get("lastDividend")),
+            "is_etf": bool(row.get("isEtf")), "is_fund": bool(row.get("isFund")),
+            "country": row.get("country"), "website": row.get("website"),
+        }
+
+    def get_logo_bytes(self, symbol: str, logo_url: str | None = None) -> bytes | None:  # pragma: no cover - network
+        """Fetch the company logo image bytes (for base64 embedding). None on 404."""
+        url = logo_url or (self.get_profile(symbol) or {}).get("logo_url")
+        if not url:
+            return None
+        try:
+            import urllib.request
+
+            with urllib.request.urlopen(url, timeout=10) as resp:
+                if resp.status == 200:
+                    data = resp.read()
+                    return data or None
+        except Exception:
+            log.debug("logo fetch failed for %s", symbol, exc_info=True)
+        return None
+
+    def get_peers(self, symbol: str) -> list[str] | None:
+        """Peer symbols via FMP's stock-peers endpoint (§5.2). None if gated."""
+        row = _first(self._get("stock_peers", symbol, symbol=symbol))
+        if row is None:
+            return None
+        peers = row.get("peersList") or row.get("peers") or []
+        return [str(p).upper() for p in peers if p] or None
+
+    def get_earnings(self, symbol: str) -> dict[str, Any] | None:
+        """5-year revenue/EPS history, recent EPS surprises, and next earnings
+        date (§6.2). Any missing piece → omitted; None if nothing available."""
+        income = self._get("income_statement", symbol, symbol=symbol, limit=5) or []
+        history = [{"date": r.get("date"), "revenue": _num(r.get("revenue")),
+                    "eps": _num(r.get("epsdiluted") or r.get("eps") or r.get("epsDiluted"))}
+                   for r in income if isinstance(r, dict)]
+        # /stable/earnings: past rows carry epsActual; future rows have nulls.
+        rows = self._get("earnings", symbol, symbol=symbol) or []
+        rows = rows if isinstance(rows, list) else []
+        surprise_rows, next_date = [], None
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            actual = _num(r.get("epsActual"))
+            estimated = _num(r.get("epsEstimated"))
+            if actual is None:
+                # Future/unreported quarter → candidate next earnings date.
+                if r.get("date") and next_date is None:
+                    next_date = r.get("date")
+                continue
+            surprise_rows.append({"date": r.get("date"), "actual": actual, "estimated": estimated})
+        surprise_rows = surprise_rows[:8]
+        if not history and not surprise_rows and not next_date:
+            return None
+        return {"history": list(reversed(history)), "surprises": surprise_rows, "next_date": next_date}
 
     def get_fundamentals(self, symbol: str) -> dict[str, Any] | None:
         """Key ratios for scoring/screener + sector (valuation-seam data)."""
