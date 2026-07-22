@@ -128,6 +128,19 @@ class Config:
             "fundamentals": 24.0,
         }
     )
+    #: Per-stock checklist thresholds (§4.1) — configurable *descriptive* checks,
+    #: never a score or recommendation. Shown on the page verbatim. Comparators
+    #: are fixed in code (min_* = "≥", max_* = "≤"); only the numbers live here.
+    stock_checklist: dict[str, Any] = field(
+        default_factory=lambda: {
+            "min_analysts": 5,
+            "min_roe": 0.10,
+            "max_debt_equity": 1.0,
+            "max_dispersion": 0.30,
+            "min_revenue_growth": 0.0,
+            "min_eps": 0.0,
+        }
+    )
 
 
 _RAW_KEYS = {
@@ -185,6 +198,7 @@ _RAW_KEYS = {
     "full_holdings_default_count",
     "full_holdings_coverage",
     "holding_detail_history_window",
+    "stock_checklist",
 }
 
 
