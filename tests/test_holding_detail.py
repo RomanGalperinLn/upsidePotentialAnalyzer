@@ -182,3 +182,88 @@ class TestHoldingsSplit:
         assert hd.is_row_analyzable({"symbol": "NVDA", "weight": 0.05, "quote_type": "EQUITY"})
         assert not hd.is_row_analyzable({"symbol": "", "weight": 0.05})
         assert not hd.is_row_analyzable({"symbol": "CASH", "flags": ["non-equity"]})
+
+
+# --- Phase 5 (§8.3): cross-fund context reuses look-through math ------------
+
+class TestCrossFund:
+    def test_combined_exposure_equals_lookthrough_sum(self):
+        from fund_analyzer import portfolio_lookthrough as plt
+        # user holds AAPL directly 15% and via QQQ (50% × 0.4) — look-through sum
+        pos = {"AAPL": 0.15, "QQQ": 0.50, "VOO": 0.35}
+        funds = {"QQQ": [{"symbol": "AAPL", "weight": 0.4}, {"symbol": "MSFT", "weight": 0.6}],
+                 "VOO": [{"symbol": "AAPL", "weight": 0.2}, {"symbol": "MSFT", "weight": 0.8}]}
+        lt = plt.look_through(pos, funds)
+        aapl_exp = next(e for e in lt.exposures if e.symbol == "AAPL")
+        exposure = {"total_weight": aapl_exp.total_weight,
+                    "sources": [{"source": s.source, "weight": s.weight} for s in aapl_exp.sources]}
+        ctx = hd.cross_fund_context("AAPL", current_fund="__none__", portfolio_exposure=exposure)
+        # combined = 0.15 direct + 0.50*0.4 via QQQ + 0.35*0.2 via VOO = 0.15+0.20+0.07 = 0.42
+        assert ctx["combined_exposure"] == pytest.approx(0.42)
+        assert "QQQ" in ctx["funds"] and "VOO" in ctx["funds"]
+
+    def test_session_funds_lists_other_funds(self):
+        session = {"QQQ": {"NVDA": 0.08, "AAPL": 0.09}, "SPY": {"NVDA": 0.05}}
+        ctx = hd.cross_fund_context("NVDA", current_fund="QQQ", session_funds=session)
+        assert ctx["funds"] == ["SPY"]          # QQQ excluded (current), SPY listed
+        assert ctx["combined_exposure"] is None  # no fabricated number without weights
+
+    def test_only_in_current_fund_returns_none(self):
+        ctx = hd.cross_fund_context("XYZ", current_fund="QQQ",
+                                    session_funds={"QQQ": {"XYZ": 0.1}, "SPY": {"AAA": 0.1}})
+        assert ctx is None
+
+
+# --- Phase 4/5 (§8.5 stale-view guard, §8.6 compliance) --------------------
+
+import json as _json
+import threading as _threading
+import time as _time
+
+from fund_analyzer.api import Api
+
+
+class TestStaleViewGuard:
+    def test_switching_symbols_drops_the_stale_one(self, monkeypatch):
+        # open A (slow) then B on the "holding" channel → A's result is dropped (§3.7)
+        gate = _threading.Event()
+
+        def slow(fund, symbol, **k):
+            if symbol == "SLOW":
+                gate.wait(timeout=5)
+            return {"symbol": symbol, "analyzable": True}
+
+        monkeypatch.setattr("fund_analyzer.engine.analyze_holding", slow)
+        messages = []
+        done = _threading.Event()
+
+        def cap(script):
+            payload = _json.loads(script[len("window.__bridge.push("):-1])
+            messages.append(payload)
+            if payload.get("type") in ("done", "error"):
+                done.set()
+
+        api = Api(max_workers=2)
+        api.set_evaluate_js(cap)
+        try:
+            first = api.start_holding_detail("QQQ", "SLOW")
+            _time.sleep(0.05)
+            api.start_holding_detail("QQQ", "FAST")   # supersedes on the holding channel
+            assert done.wait(timeout=5)
+            gate.set()
+            _time.sleep(0.1)
+            # nothing from the superseded first (stale) task reached the view
+            assert all(m["task_id"] != first["task_id"] for m in messages)
+            assert messages[-1]["data"]["symbol"] == "FAST"
+        finally:
+            api.shutdown()
+
+
+class TestComplianceStrings:
+    def test_all_detail_and_attribution_boilerplate_clean(self):
+        from fund_analyzer import attribution as at
+        strings = [hd.TARGET_CAVEAT, hd.R2_CAVEAT, hd.PAST_PERF_CAVEAT,
+                   at.ATTRIBUTION_CAVEAT, at.contributor_label("1Y"), at.detractor_label("1Y")]
+        for s in strings:
+            assert check_compliance(s) == [], s
+            assert "best" not in s.lower() and "top pick" not in s.lower()
