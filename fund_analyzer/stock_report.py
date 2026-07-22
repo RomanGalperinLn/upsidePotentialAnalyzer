@@ -22,14 +22,23 @@ is a percentile among sector peers, never a star/letter/buy-sell label (§2).
 from __future__ import annotations
 
 import base64
+import statistics
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 import pandas as pd
 
 from . import analytics as an
-from .core import UpsideQuote, score_holdings
+from .core import MIN_SECTOR_PEERS, UpsideQuote, score_holdings
 from .report.narrative import check_compliance
+
+#: Fundamentals shown in the valuation/quality dimensions and key points. Each
+#: is either a valuation multiple (lower = cheaper) or a quality metric; the
+#: report only ever *describes* the value and its standing vs the peer median.
+DISPLAY_METRICS = (
+    "pe", "forward_pe", "peg", "roe", "gross_margin",
+    "net_margin", "debt_equity", "revenue_growth",
+)
 
 # --- fixed, descriptive boilerplate (never advice) ---------------------------
 
@@ -260,6 +269,26 @@ def _returns(prices: pd.Series | None, window: str, frequency: str) -> pd.Series
     return an.to_returns(an.window_slice(prices, window), frequency)
 
 
+def _peer_medians(
+    peer_funds: Sequence[Mapping[str, Any]]
+) -> tuple[dict[str, float], dict[str, int]]:
+    """Median of each display metric across peers (self excluded).
+
+    Mirrors the fund report's "no median of one" rule (§13.5): a median is
+    published only with ≥ :data:`MIN_SECTOR_PEERS` peer observations; the count
+    is always returned so the report can disclose how many peers backed it.
+    """
+    medians: dict[str, float] = {}
+    counts: dict[str, int] = {}
+    for metric in DISPLAY_METRICS:
+        values = [float(f[metric]) for f in peer_funds
+                  if f and isinstance(f.get(metric), (int, float))]
+        counts[metric] = len(values)
+        if len(values) >= MIN_SECTOR_PEERS:
+            medians[metric] = float(statistics.median(values))
+    return medians, counts
+
+
 # --- the composed model -------------------------------------------------------
 
 
@@ -303,6 +332,13 @@ class StockReportData:
     n_analysts: int | None = None
     dispersion: float | None = None
     flags: list[str] = field(default_factory=list)
+    trailing_pe: float | None = None
+    forward_pe: float | None = None
+
+    # -- peer cross-section (valuation/quality dimensions + key points) --------
+    own_metrics: dict[str, float] = field(default_factory=dict)
+    peer_medians: dict[str, float] = field(default_factory=dict)
+    peer_metric_counts: dict[str, int] = field(default_factory=dict)
 
     # -- sensitivity (reused analytics) ---------------------------------------
     benchmark_symbol: str | None = None
@@ -337,6 +373,8 @@ class StockReportData:
             "logo_is_monogram",
             "price", "target", "upside", "target_low", "target_high",
             "target_stat", "n_analysts", "dispersion", "flags",
+            "trailing_pe", "forward_pe", "own_metrics", "peer_medians",
+            "peer_metric_counts",
             "benchmark_symbol", "window", "frequency", "beta_to_benchmark",
             "r2_to_benchmark", "volatility_annual", "observations",
             "composite", "percentile", "components", "weights_used",
@@ -414,6 +452,21 @@ def compose_stock_report(
     data.n_analysts = quote.n_analysts
     data.dispersion = quote.dispersion
     data.flags = list(quote.flags)
+    data.trailing_pe = quote.trailing_pe
+    data.forward_pe = quote.forward_pe
+
+    # -- peer cross-section: own metrics + peer medians (§2 valuation/quality) -
+    own_metrics = {k: float(v) for k, v in (fundamentals or {}).items()
+                   if isinstance(v, (int, float)) and k in DISPLAY_METRICS}
+    if quote.forward_pe is not None:
+        own_metrics["forward_pe"] = float(quote.forward_pe)
+    if quote.trailing_pe is not None:
+        own_metrics.setdefault("pe", float(quote.trailing_pe))
+    data.own_metrics = own_metrics
+    peer_funds = [dict(b.get("fundamentals") or {}) for b in peer_bundles]
+    medians, counts = _peer_medians(peer_funds)
+    data.peer_medians = medians
+    data.peer_metric_counts = counts
 
     # -- sensitivity: beta/vol vs the benchmark (reused analytics) ------------
     sym_ret = _returns(symbol_prices, window, frequency)
