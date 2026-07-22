@@ -418,6 +418,58 @@ def _print_portfolio_summary(result: dict) -> None:
     print(f"\n{result['compliance']['portfolio']}")
 
 
+def _active_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer active FUND`` — allocation vs benchmark (§4).
+
+    Prints active share, the expense-ratio pairing + fee-drag illustration, and
+    top over/underweights. Descriptive; not a rebalancing proposal."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer active",
+        description="Allocation vs benchmark: active share, fee pairing, and top "
+                    "over/underweights (descriptive, not advice).")
+    parser.add_argument("fund", help="fund ticker, e.g. ARTSX")
+    parser.add_argument("--top", type=int, default=10, metavar="N")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import fund_active_weights
+
+        print(f"Analyzing {args.fund.upper()} vs its benchmark — fetching holdings…")
+        a = fund_active_weights(args.fund)
+    except (core.FundAnalyzerError, ValueError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    _print_active(a, args.top)
+    return 0
+
+
+def _print_active(a: dict, top: int) -> None:
+    print(f"\nAllocation vs benchmark — {a['fund']} vs {a['benchmark_symbol']}"
+          + (f" ({a['benchmark_name']})" if a.get("benchmark_name") else ""))
+    print(f"  {a['summary_line']}")
+    if a.get("active_share") is not None:
+        print(f"  Active share {a['active_share'] * 100:.0f}% — {a['active_share_read']} "
+              "(0% = identical, 100% = no overlap)")
+    fd = a.get("fee_drag")
+    if fd:
+        print(f"  Fee drag: {fd['illustration_note']}")
+    print(f"\n  Top overweights (fund − benchmark):")
+    for w in a["overweights"][:top]:
+        print(f"    {w['symbol']:<8} {w['active_weight'] * 100:+.2f}pp  "
+              f"(fund {w['w_fund'] * 100:.2f}% vs bench {w['w_benchmark'] * 100:.2f}%)")
+    print(f"  Top underweights:")
+    for w in a["underweights"][:top]:
+        print(f"    {w['symbol']:<8} {w['active_weight'] * 100:+.2f}pp  "
+              f"(fund {w['w_fund'] * 100:.2f}% vs bench {w['w_benchmark'] * 100:.2f}%)")
+    if a.get("fund_as_of") or a.get("benchmark_as_of"):
+        print(f"\n  As of: fund {a.get('fund_as_of') or 'n/a'} · benchmark {a.get('benchmark_as_of') or 'n/a'}")
+    for c in a.get("caveats", []):
+        print(f"  · {c}")
+
+
 def _holding_main(argv: list[str]) -> int:
     """``python -m fund_analyzer holding TICKER --in-fund FUND [--window 1Y]`` —
     single-security detail composed from the fund's holdings analysis (§6)."""
@@ -697,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
         return _attribution_main(argv[1:])
     if argv and argv[0] == "holding":
         return _holding_main(argv[1:])
+    if argv and argv[0] == "active":
+        return _active_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:

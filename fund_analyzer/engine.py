@@ -815,6 +815,83 @@ def analyze_holding(
     return detail.to_dict()
 
 
+def fund_active_weights(
+    fund: str,
+    *,
+    top_n_holdings: int = 25,
+    analysis: dict[str, Any] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Allocation vs benchmark: active weights, active share, fee pairing (§3).
+
+    Fetches the resolved benchmark ETF's holdings through the existing issuer
+    provider path (the one new fetch), reuses fund meta for expense ratios, and
+    computes everything with the pure :mod:`fund_analyzer.active_weights` math.
+    """
+    from . import active_weights as aw
+    from . import benchmark as bench
+    from .core import canonical_symbol
+    from .providers.marketdata import MarketDataProvider
+
+    try:
+        ticker = normalize_ticker(fund)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    config = get_config()
+    if analysis is None:
+        if progress:
+            progress(1, 4, f"Analyzing {ticker}")
+        analysis = analyze_fund(ticker, top_n=top_n_holdings, max_workers=config.max_workers,
+                                record_history=False)
+    fund_rows = list(analysis.get("rows_ext") or [])
+
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    provider = YahooProvider(cache=cache)
+    chain = build_holdings_chain(provider, cache, config.holdings_providers)
+
+    # resolve the benchmark; the stated/prospectus proxy is the natural "vs
+    # benchmark" target (degenerate self-benchmark handled by the resolver).
+    if progress:
+        progress(2, 4, "Resolving benchmark")
+    resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {},
+                               holdings=fund_rows, config=bench.ResolverConfig.from_config(config))
+    benchmark_symbol = resolution.stated or resolution.primary
+    if not benchmark_symbol:
+        raise ValueError(f"could not resolve a benchmark for {ticker}")
+
+    if progress:
+        progress(3, 4, f"Fetching {benchmark_symbol} holdings")
+    if canonical_symbol(benchmark_symbol) == canonical_symbol(ticker):
+        bench_result = None
+        bench_rows = list(fund_rows)                    # self-benchmark → identical
+        bench_full, bench_as_of = True, analysis.get("holdings_as_of")
+    else:
+        bench_result = resolve_holdings(benchmark_symbol, provider, chain, [])
+        bench_rows = [{"symbol": h.symbol, "weight": h.weight, "name": h.name,
+                       "sector": getattr(h, "sector", None)} for h in bench_result.holdings]
+        bench_full, bench_as_of = bench_result.full, bench_result.as_of
+
+    fund_meta = market.get_fund_meta(ticker) or {}
+    bench_meta = market.get_fund_meta(benchmark_symbol) or {}
+
+    result = aw.compute_active_analysis(
+        ticker, benchmark_symbol, fund_rows, bench_rows,
+        benchmark_name=bench_meta.get("name"), benchmark_full=bench_full,
+        fund_as_of=analysis.get("holdings_as_of"), benchmark_as_of=bench_as_of,
+        fund_expense=fund_meta.get("expense_ratio"), benchmark_expense=bench_meta.get("expense_ratio"),
+        fund_sector_weights=fund_meta.get("sector_weights"),
+        benchmark_sector_weights=bench_meta.get("sector_weights"),
+        unanalyzed_tail=analysis.get("unanalyzed_tail"),
+        min_coverage=float(getattr(config, "active_share_min_coverage", 0.9)),
+        fee_years=int(getattr(config, "fee_drag_years", 10)),
+        fee_principal=float(getattr(config, "fee_drag_principal", 10_000.0)),
+        canonicalize=canonical_symbol,
+    )
+    return result.to_dict()
+
+
 def fund_attribution(
     fund: str,
     window: str | None = None,

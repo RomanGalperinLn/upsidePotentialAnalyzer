@@ -109,6 +109,13 @@ class Config:
     )
     # --- v7: holding detail + attribution + full-holdings table -------------
     attribution_window: str = "1Y"              # 1M/3M/6M/YTD/1Y/3Y
+    # --- CIO-class visual analytics (bubble map / matrix / active weights) ---
+    bubble_top_n: int = 30                       # holdings plotted before grey-tail
+    bubble_window: str = ""                      # "" = use attribution_window
+    matrix_risk_axis: str = "vol"               # vol | beta
+    active_share_min_coverage: float = 0.9       # benchmark coverage required
+    fee_drag_years: int = 10
+    fee_drag_principal: float = 10_000.0
     full_holdings_default_count: int = 25       # rows shown before "show all"
     full_holdings_coverage: float = 0.90        # or ≥ this weight fraction
     holding_detail_history_window: str = "1Y"   # detail-view price chart window
@@ -169,6 +176,12 @@ _RAW_KEYS = {
     "frontier_resampling",
     "shrinkage",
     "attribution_window",
+    "bubble_top_n",
+    "bubble_window",
+    "matrix_risk_axis",
+    "active_share_min_coverage",
+    "fee_drag_years",
+    "fee_drag_principal",
     "full_holdings_default_count",
     "full_holdings_coverage",
     "holding_detail_history_window",
