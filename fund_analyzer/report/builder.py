@@ -102,7 +102,8 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
             {"symbol": b.symbol, "rationale": b.rationale, "role": b.role}
             for b in benchmark_objects
         ],
-        "benchmark_detection": bundle.get("benchmark_detection"),
+        "benchmark_resolution": bundle.get("benchmark_resolution"),
+        "attribution": bundle.get("attribution"),
         "analysis": analysis,
         "warnings": list(analysis.get("warnings") or []),
         "charts": {},
@@ -242,6 +243,7 @@ def render_html(data: Mapping[str, Any], sections: Sequence[str] | None = None) 
         parts.extend(_render_risk(data))
     if "holdings" in enabled:
         parts.extend(_render_holdings(data))
+        parts.extend(_render_attribution(data))
     if "conclusion" in enabled:
         parts.extend(_render_conclusion(data))
     if "sources" in enabled:
@@ -286,34 +288,100 @@ def _render_header(data: Mapping[str, Any]) -> list[str]:
         f"<h1>{_esc(data['fund'])} — Fund Research Report</h1>",
         f"<div class='sub'>{_esc(name) if name else ''}</div>",
         f"<div class='sub'>{' · '.join(bits)}</div>",
-        *_render_detection(data.get("benchmark_detection")),
+        *_render_benchmark_rationale(data.get("benchmark_resolution")),
         f"<h3>Benchmarks used</h3><ul style='font-size:13px'>{rows}</ul>"
         f"<div class='caveat'>{_esc(BENCHMARK_FIT_CAVEAT)}</div>",
         f"<div class='disclaimer'>{_esc(DISCLAIMER)}</div>",
     ]
 
 
-def _render_detection(detection: Any) -> list[str]:
-    """Size/style detection disclosure block (§4)."""
-    if detection is None:
+#: Human labels for the resolver flags (glossary shown next to a raised flag).
+_FLAG_LABELS = {
+    "UNRESOLVED": "no metadata resolved — total-market fallback (never large-cap)",
+    "UNVALIDATED": "too little return history to validate empirically",
+    "METADATA_CONFLICT": "fund returns track a different-region index than metadata implies",
+    "AUTO_SWITCH": "benchmark switched empirically to the best-fitting candidate",
+    "PROXY_GAP": "the proxy approximates the stated index (no exact single-ETF match)",
+    "UNSUPPORTED_ASSET_CLASS": "bond/allocation mandate — equity relative metrics suppressed",
+}
+
+
+def _render_benchmark_rationale(resolution: Any) -> list[str]:
+    """Benchmark-resolution disclosure: sources, choice, validation table, flags (§3)."""
+    if not resolution:
         return [
             "<div class='caveat'>Benchmarks were supplied by configuration "
-            "override; automatic size/style detection was not used.</div>"
+            "override; the four-layer resolver was not used.</div>"
         ]
-    cap = detection.median_cap
-    cap_text = f", holdings-weighted median market cap {_fmt_cap(cap)}" if cap else ""
-    style_text = detection.style if detection.style_resolved else f"{detection.style} (style undetermined)"
+    res = dict(resolution)
+    region = res.get("region")
+    tier = res.get("tier")
+    style = res.get("style")
+    cap = res.get("median_cap")
+    cap_text = f" · holdings-weighted median cap {_fmt_cap(cap)}" if cap else ""
     parts = [
-        "<h3>Size &amp; style detection</h3>",
-        f"<div class='sub'>Detected tier: <b>{_esc(detection.tier)}-cap</b> · "
-        f"style: <b>{_esc(style_text)}</b> · determined via {_esc(detection.method)}"
+        "<h3>Benchmark rationale</h3>",
+        "<div class='sub'>"
+        f"Region <b>{_esc(region)}</b> <span class='ctx'>({_esc(res.get('region_source'))})</span> · "
+        f"tier <b>{_esc(tier or '—')}</b> <span class='ctx'>({_esc(res.get('tier_source'))})</span> · "
+        f"style <b>{_esc(style or '—')}</b> <span class='ctx'>({_esc(res.get('style_source'))})</span>"
         f"{_esc(cap_text)}.</div>",
+        "<div class='sub'>Primary <b>"
+        f"{_esc(res.get('primary'))}</b> ({_esc(res.get('primary_name'))})"
+        + (f" · stated <b>{_esc(res.get('stated'))}</b> ({_esc(res.get('stated_name'))})"
+           if res.get("stated") else "")
+        + (f" · context <b>{_esc(res.get('secondary'))}</b> ({_esc(res.get('secondary_name'))})"
+           if res.get("secondary") else "")
+        + (" · <b>empirically validated</b>" if res.get("validated") else "")
+        + ".</div>",
     ]
-    if detection.discrepancy:
-        parts.append(f"<div class='warn'>⚠ {_esc(detection.discrepancy)}</div>")
-    if detection.compromise:
-        parts.append(f"<div class='caveat'>Note: {_esc(detection.compromise)}.</div>")
+    # disclosures (auto-switch / conflict / proxy-gap / unresolved / unsupported)
+    for line in res.get("disclosures") or []:
+        cls = "warn" if any(f in line for f in ("CONFLICT", "UNRESOLVED", "UNSUPPORTED")) else "caveat"
+        glyph = "⚠ " if cls == "warn" else "Note: "
+        parts.append(f"<div class='{cls}'>{glyph}{_esc(line)}</div>")
+    # flags glossary
+    flags = [f for f in (res.get("flags") or []) if f in _FLAG_LABELS]
+    if flags:
+        chips = " ".join(
+            f"<span class='pill' title='{_esc(_FLAG_LABELS[f])}'>{_esc(f)}</span>" for f in flags
+        )
+        parts.append(f"<div class='sub' style='margin-top:4px'>Flags: {chips}</div>")
+    # Layer-3 empirical validation table (top 5 candidates by R²)
+    parts.extend(_render_validation_table(res.get("candidates") or []))
     return parts
+
+
+def _render_validation_row(c: dict) -> str:
+    te = c.get("tracking_error")
+    te_cell = f"{te * 100:.1f}%" if te is not None else "—"
+    fit = "✓" if c.get("plausible") else "·"
+    return (
+        f"<tr><td>{_esc(c.get('symbol'))}</td><td>{_esc(c.get('index_name'))}</td>"
+        f"<td style='text-align:right'>{c.get('r_squared'):.2f}</td>"
+        f"<td style='text-align:right'>{te_cell}</td>"
+        f"<td style='text-align:right'>{c.get('observations')}</td>"
+        f"<td style='text-align:center'>{fit}</td></tr>"
+    )
+
+
+def _render_validation_table(candidates: list) -> list[str]:
+    """Top-5 candidate R²/tracking-error table (the evidence the user can see)."""
+    scored = [c for c in candidates if c.get("r_squared") is not None][:5]
+    if not scored:
+        return ["<div class='caveat'>Empirical validation unavailable "
+                "(insufficient overlapping return history).</div>"]
+    body = "".join(_render_validation_row(c) for c in scored)
+    return [
+        "<h3 style='margin-top:10px'>Empirical fit (fund vs candidate benchmarks)</h3>",
+        "<table style='font-size:12px;border-collapse:collapse' class='validation'>"
+        "<thead><tr><th>Proxy</th><th>Index</th><th>R²</th><th>Tracking error</th>"
+        "<th>Obs</th><th>Region-fit</th></tr></thead>"
+        f"<tbody>{body}</tbody></table>",
+        "<div class='caveat'>R² and tracking error on weekly total returns over the "
+        "longest common window; the primary is the like-for-like benchmark, validated "
+        "here against the fund's own returns.</div>",
+    ]
 
 
 def _fmt_cap(cap: float | None) -> str:
@@ -505,6 +573,7 @@ def _render_holdings(data: Mapping[str, Any]) -> list[str]:
             f"<td class='txt'>{_esc(row.get('name') or '—')}</td>"
             f"<td class='txt'>{_esc(row.get('sector') or '—')}</td>"
             f"<td>{_pct(row.get('weight'), 2)}</td>"
+            f"{_signed_cell(row.get('contribution'))}"      # v7: realized contribution
             f"<td>{_num(row.get('price'))}</td>"
             f"<td>{_num(row.get('target'))}</td>"
             f"{_signed_cell(row.get('upside'))}"
@@ -513,13 +582,16 @@ def _render_holdings(data: Mapping[str, Any]) -> list[str]:
             f"<td class='txt'>{_esc(source)}</td>"
             "</tr>"
         )
+    attr_window = ((data.get("attribution") or {}).get("window")) or "window"
     groups = (
         "<tr><th class='group' colspan='4'>Identity</th>"
-        "<th class='group' colspan='6'>Analyst upside</th></tr>"
+        "<th class='group' colspan='1'>Realized</th>"
+        "<th class='group' colspan='6'>Analyst upside (forward)</th></tr>"
     )
     header = (
         "<tr><th class='txt'>Symbol</th><th class='txt'>Name</th>"
         "<th class='txt'>Sector</th><th>Weight</th>"
+        f"<th>Contribution ({_esc(attr_window)})</th>"
         "<th>Price</th><th>Target</th><th>Upside</th><th>Dispersion (low–high)</th>"
         "<th>Analysts</th><th class='txt'>Target source</th></tr>"
     )
@@ -536,6 +608,45 @@ def _render_holdings(data: Mapping[str, Any]) -> list[str]:
         _chart(data, "upside", "Per-holding upside"),
         _chart(data, "sectors", "Sector allocation vs benchmark"),
     ]
+
+
+def _render_attribution(data: Mapping[str, Any]) -> list[str]:
+    """Return-attribution panel (§6): top contributors/detractors + caveat."""
+    att = data.get("attribution")
+    if not att or not (att.get("top_contributors") or att.get("top_detractors")):
+        return []
+
+    def _rows(items):
+        return "".join(
+            f"<tr><td class='txt'>{_esc(c.get('symbol'))}</td>"
+            f"{_signed_cell(c.get('contribution'))}"
+            f"{_signed_cell(c.get('window_return'))}"
+            f"{_signed_cell(c.get('upside'))}</tr>"
+            for c in items
+        )
+
+    header = ("<tr><th class='txt'>Symbol</th><th>Contribution</th>"
+              "<th>Return</th><th>Upside (fwd)</th></tr>")
+    win = _esc(att.get("window"))
+    fund_ret = att.get("fund_window_return")
+    return [
+        "<h2 class='section'>Return attribution</h2>",
+        f"<div class='sub'>Fund return over {win}: {_signed(fund_ret)}. Backward "
+        "contribution shown beside forward analyst upside — neither is advice.</div>",
+        f"<h3 style='font-size:14px'>{_esc(_cap(att.get('contributor_label')))}</h3>",
+        f"<table><thead>{header}</thead><tbody>{_rows(att.get('top_contributors') or [])}</tbody></table>",
+        f"<h3 style='font-size:14px'>{_esc(_cap(att.get('detractor_label')))}</h3>",
+        f"<table><thead>{header}</thead><tbody>{_rows(att.get('top_detractors') or [])}</tbody></table>",
+        f"<div class='caveat'>{_esc(att.get('caveat'))}</div>",
+    ]
+
+
+def _signed(v):
+    return "n/a" if v is None else f"{v * 100:+.1f}%"
+
+
+def _cap(s):
+    return s[:1].upper() + s[1:] if s else s
 
 
 def _render_conclusion(data: Mapping[str, Any]) -> list[str]:

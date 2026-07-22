@@ -155,11 +155,13 @@ class TestRenderHtml:
         for token in REMOVED_TOKENS:
             assert token not in visible, f"removed token leaked: {token!r}"
 
-    def test_holdings_table_is_identity_plus_upside_only(self, rendered):
+    def test_holdings_table_is_identity_realized_and_upside(self, rendered):
         holdings = rendered.split("id='holdings'")[1].split("id='conclusion'")[0]
-        assert ">Identity<" in holdings and ">Analyst upside<" in holdings
+        assert ">Identity<" in holdings and ">Analyst upside (forward)<" in holdings
+        assert ">Realized<" in holdings                       # v7 contribution group
         assert ">Symbol<" in holdings and ">Target source<" in holdings
         assert ">Dispersion (low–high)<" in holdings
+        assert ">Contribution (" in holdings                  # v7 contribution column
         # No valuation/quality/sensitivity/technical/signal headers.
         for gone in (">Fwd P/E<", ">ROE<", ">ROA<", ">RSI<", ">β vs", ">Pctile<"):
             assert gone not in holdings

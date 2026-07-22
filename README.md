@@ -703,6 +703,66 @@ value/stat snapshots persist to the History SQLite DB (schema v3).
 Dependencies stay light: **scipy** (SLSQP for the constrained frontier — not
 cvxpy), numpy/pandas, and the in-house Ledoit–Wolf (no scikit-learn).
 
+## Holding detail, full holdings & return attribution (v7)
+
+Three connected capabilities that **surface and compose** the per-holding
+analytics the engine already produces — no new scoring, no forecast, no data
+provider (§4). All descriptive, never a recommendation.
+
+**Click any holding for a detail view.** In the web UI's Analyze tab every
+equity row is clickable/keyboard-activatable (hover, focus ring, a `›` cue); it
+opens a modal analyzing that one security — analyst view (target/upside/
+dispersion/count/flags, drawn as a low–median–high bar vs price), sensitivity
+(its beta to the fund AND to the benchmark with R², plus volatility — "how it
+moved, not a forecast"), a price history **rebased against the fund and its
+benchmark**, the holding's **contribution** to the fund's return, a fundamentals
+block (only when a provider like FMP is configured — otherwise quote-level
+metrics with a note), and cross-fund context ("you also hold this via QQQ, VOO —
+combined exposure X%", reusing the look-through math). Opening/switching is
+run-id-guarded so a slow fetch never renders a stale symbol, and each symbol is
+cached for instant reopen. The detail's analyst numbers are copied **verbatim**
+from the holdings row, so they can never diverge from the table (a regression
+test enforces this). Headless equivalent:
+
+```bash
+python -m fund_analyzer holding NVDA --in-fund QQQ --window 1Y
+```
+
+**Full-holdings show-more.** The table shows a readable default (top ~25, or the
+≥90%-weight set) with a **"Show all N holdings"** expander, always disclosing the
+unanalyzed tail ("top 25 shown = 78% of fund; 312 more holdings = 22%"). Never
+dumps hundreds of rows unprompted; never hides that they exist. Non-equity/cash
+rows render `n/a` and are not clickable.
+
+**Return attribution.** Which holdings drove the fund's *past* return over a
+**selectable window** (`attribution_window`, default 1Y; 1M/3M/6M/YTD/1Y/3Y):
+
+```bash
+python -m fund_analyzer attribution QQQ --window 1Y
+```
+
+Contributionᵢ ≈ weightᵢ × window-returnᵢ; **top contributors AND top detractors**
+(both directions — attribution, not a highlight reel), reconciled against the
+fund's window return with a residual/"other" line, and shown beside each
+holding's forward analyst upside so the backward-vs-forward tension is visible.
+
+*Methodology & honesty (§2.2):* it is a **first-order approximation** — current
+weights applied to window returns, because holdings-weight *history* is not
+available; that is stated, not hidden. Holdings with insufficient window history
+are excluded and disclosed, and the window is always shown and adjustable (the
+top contributor over 1M differs from 1Y). The report's holdings table gains a
+**Contribution (window)** column and a return-attribution panel; the detail view
+is interactive-only.
+
+*Compliance (§5):* strictly retrospective and descriptive — "top contributor
+(past 1Y)", never "best" / "top pick" / a return prediction. Analyst targets are
+third-party opinion, contribution is past performance, beta/R² carry the model
+caveat, and the app-wide banned-phrase test extends to every new heading, label,
+and string.
+
+**Config keys:** `attribution_window` (1Y), `full_holdings_default_count` (25) /
+`full_holdings_coverage` (0.90), `holding_detail_history_window` (1Y).
+
 ## Building the Windows app
 
 The desktop app packages into a double-click Windows executable with
