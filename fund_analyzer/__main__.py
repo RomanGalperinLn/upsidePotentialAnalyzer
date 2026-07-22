@@ -418,6 +418,62 @@ def _print_portfolio_summary(result: dict) -> None:
     print(f"\n{result['compliance']['portfolio']}")
 
 
+def _attribution_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer attribution FUND [--window 1Y]`` — top
+    contributors/detractors to the fund's PAST return (§6, descriptive)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer attribution",
+        description="Return attribution: which holdings contributed most/least to "
+                    "the fund's return over a window (retrospective, not advice).")
+    parser.add_argument("fund", help="fund ticker, e.g. QQQ")
+    parser.add_argument("--window", default=None, help="1M/3M/6M/YTD/1Y/3Y (default from config)")
+    parser.add_argument("--top", type=int, default=5, metavar="N")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import fund_attribution
+
+        print(f"Computing attribution for {args.fund.upper()} — fetching history…")
+        att = fund_attribution(args.fund, window=args.window, top_n=args.top)
+    except (core.FundAnalyzerError, ValueError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    _print_attribution(att)
+    return 0
+
+
+def _pctv(v, signed=True):
+    return "n/a" if v is None else f"{v * 100:{'+' if signed else ''}.1f}%"
+
+
+def _print_attribution(att: dict) -> None:
+    print(f"\n{att['fund']} — return attribution over {att['window']} "
+          f"(as of {att.get('as_of') or 'n/a'})")
+    fr = att.get("fund_window_return")
+    print(f"Fund return over window: {_pctv(fr)} · analyzed coverage "
+          f"{_pctv(att.get('analyzed_coverage'), signed=False)}")
+
+    def row(c):
+        fwd = f"  [analysts see {_pctv(c['upside'])} ahead]" if c.get("upside") is not None else ""
+        return (f"  {c['symbol']:<8} contribution {_pctv(c['contribution'])} "
+                f"(weight {_pctv(c['weight'], signed=False)} × return {_pctv(c['window_return'])}){fwd}")
+
+    print(f"\n{att['contributor_label'].title()}:")
+    for c in att["top_contributors"]:
+        print(row(c))
+    print(f"\n{att['detractor_label'].title()}:")
+    for c in att["top_detractors"]:
+        print(row(c))
+    if att.get("residual") is not None:
+        print(f"\nOther (unanalyzed tail / residual): {_pctv(att['residual'])}")
+    if att.get("excluded"):
+        print(f"Excluded (insufficient history): {', '.join(e['symbol'] for e in att['excluded'])}")
+    print(f"\n{att['caveat']}")
+
+
 def _benchmark_debug_main(argv: list[str]) -> int:
     """``python -m fund_analyzer benchmark-debug TICKER`` — print the full trace (§5)."""
     parser = argparse.ArgumentParser(
@@ -572,6 +628,10 @@ def main(argv: list[str] | None = None) -> int:
         return _benchmark_debug_main(argv[1:])
     if argv and argv[0] == "portfolio":
         return _portfolio_main(argv[1:])
+    if argv and argv[0] == "attribution":
+        return _attribution_main(argv[1:])
+    if argv and argv[0] == "holding":
+        return _holding_main(argv[1:])
     args = build_parser().parse_args(argv)
     _configure_logging(args.verbose)
     try:
