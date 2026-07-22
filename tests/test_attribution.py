@@ -96,3 +96,31 @@ class TestCompliance:
         assert d["window"] == "3M" and "top_contributors" in d and "top_detractors" in d
         assert d["caveat"] == attribution.ATTRIBUTION_CAVEAT
         assert d["residual"] is not None
+
+
+# --- Phase 6 (§8.7): report attribution panel + contribution column ---------
+
+class TestReportPanel:
+    def test_attribution_panel_renders_and_is_clean(self):
+        from fund_analyzer.report import builder
+        att = attribution.compute_attribution(
+            ROWS, {"AAA": 0.25, "BBB": -0.10, "CCC": 0.05, "DDD": 0.40},
+            window="1Y", fund_window_return=0.15).to_dict(n=3)
+        html = "".join(builder._render_attribution({"attribution": att}))
+        assert "Return attribution" in html
+        assert "Top contributors (past 1Y)" in html and "Top detractors" in html
+        assert "AAA" in html                      # top contributor present
+        assert check_compliance(html) == []       # no banned phrases in the panel
+        assert "best" not in html.lower()
+
+    def test_panel_absent_without_data(self):
+        from fund_analyzer.report import builder
+        assert builder._render_attribution({}) == []
+
+    def test_contribution_column_in_holdings_header(self):
+        from fund_analyzer.report import builder
+        data = {"analysis": {"rows_ext": [{"symbol": "AAA", "weight": 0.4, "contribution": 0.1,
+                                           "upside": 0.05, "price": 10, "target": 11}]},
+                "attribution": {"window": "1Y"}}
+        html = "".join(builder._render_holdings(data))
+        assert ">Contribution (1Y)<" in html and ">Realized<" in html

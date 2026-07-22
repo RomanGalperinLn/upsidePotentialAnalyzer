@@ -633,7 +633,8 @@ def generate_report(
     pool, _pi = bench.build_candidate_pool(
         ticker, meta_only.primary, meta_only.stated, meta_only.region,
         meta_only.tier, meta_only.style, resolver_cfg.matrix, resolver_cfg.family)
-    estimate = estimate_report_calls(len(rows_ext), 3, len(pool))
+    # +len(rows_ext) for the v7 per-holding attribution history fetches (cached).
+    estimate = estimate_report_calls(len(rows_ext), 3, len(pool)) + len(rows_ext)
     if estimate > config.fmp_call_budget and not confirm_over_budget:
         return {
             "available": False,
@@ -686,6 +687,28 @@ def generate_report(
     # none of the per-holding market-data fetching those needed happens here.
     # The report's incremental data is just fund + benchmark price history and
     # metadata; holdings data comes from the analyze_fund pipeline above.
+    # v7: return attribution over the configured window (adds the per-holding
+    # contribution column + the report's attribution panel). Reuses the market
+    # provider and the pure attribution math; histories are cached.
+    from . import attribution as _attrib
+    from .analytics import period_return as _period_return
+
+    attr_window = str(getattr(config, "attribution_window", "1Y"))
+    returns_by_symbol: dict[str, float | None] = {}
+    for r in rows_ext:
+        sym = r.get("symbol")
+        if not sym or "non-equity" in (r.get("flags") or []) or (r.get("weight") or 0) <= 0:
+            continue
+        step(f"Attribution: {sym}")
+        ser = (market.get_price_history(sym) or {}).get("total_return")
+        ret = _period_return(ser, attr_window) if ser is not None else None
+        returns_by_symbol[sym] = ret
+        r["contribution"] = (float(r["weight"]) * ret) if (ret is not None and r.get("weight") is not None) else None
+    _fund_ser = (history.get(ticker) or {}).get("total_return")
+    _fund_win_ret = _period_return(_fund_ser, attr_window) if _fund_ser is not None else None
+    attribution_data = _attrib.compute_attribution(
+        rows_ext, returns_by_symbol, window=attr_window, fund_window_return=_fund_win_ret).to_dict(n=5)
+
     bundle = {
         "fund": ticker,
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
@@ -693,6 +716,7 @@ def generate_report(
         "fund_meta": meta,
         "benchmarks": selected,
         "benchmark_resolution": resolution.to_dict(),
+        "attribution": attribution_data,
         "history": history,
         "benchmark_meta": benchmark_meta,
         "config": {
