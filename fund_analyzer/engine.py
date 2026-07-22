@@ -850,6 +850,86 @@ def analyze_holding(
     return detail.to_dict()
 
 
+def fund_visual_analytics(
+    fund: str,
+    *,
+    window: str | None = None,
+    y_axis: str = "return",
+    risk_axis: str | None = None,
+    top_n_holdings: int = 30,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Compute the three CIO-class visuals for a fund in one fetch pass (§1/§2/§3):
+    the risk/return bubble map, the quality/risk matrix (if the composite is
+    available), and the allocation-vs-benchmark panel. Reuses one analysis and
+    one set of per-holding histories; the math is pure."""
+    from . import benchmark as bench
+    from . import visual_analytics as va
+    from .providers.marketdata import MarketDataProvider
+
+    try:
+        ticker = normalize_ticker(fund)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+    config = get_config()
+    win = str(window or getattr(config, "bubble_window", "") or getattr(config, "attribution_window", "1Y"))
+    freq = str(getattr(config, "return_frequency", "weekly"))
+    r_axis = str(risk_axis or getattr(config, "matrix_risk_axis", "vol"))
+
+    if progress:
+        progress(1, 4, f"Analyzing {ticker}")
+    analysis = analyze_fund(ticker, top_n=top_n_holdings, max_workers=config.max_workers, record_history=False)
+    rows_ext = list(analysis.get("rows_ext") or [])
+
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    equities = [r for r in rows_ext if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
+                and (r.get("weight") or 0) > 0]
+    price_series: dict[str, Any] = {}
+    for i, r in enumerate(equities):
+        if progress:
+            progress(2, 4, f"history {r['symbol']}")
+        price_series[r["symbol"]] = (market.get_price_history(r["symbol"]) or {}).get("total_return")
+    fund_prices = (market.get_price_history(ticker) or {}).get("total_return")
+
+    resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {}, holdings=rows_ext,
+                               config=bench.ResolverConfig.from_config(config))
+    bench_sym = resolution.primary
+    bench_prices = (market.get_price_history(bench_sym) or {}).get("total_return") if bench_sym else None
+
+    min_obs = int(getattr(config, "portfolio_min_obs", 52) // 2 or 20)
+    bubble = va.compute_bubble_map(
+        rows_ext, {s: p for s, p in price_series.items() if p is not None}, fund_prices,
+        window=win, frequency=freq, min_obs=min_obs, top_n=int(getattr(config, "bubble_top_n", 30)),
+        y_axis=y_axis, benchmark_symbol=bench_sym, benchmark_prices=bench_prices).to_dict()
+
+    composite_by_symbol: dict[str, float] = {}
+    if resolve_fmp_key(config):
+        if progress:
+            progress(3, 4, "Composite (signals)")
+        try:
+            sig = fetch_signals(analysis, confirm_over_budget=True)
+            if sig.get("available"):
+                composite_by_symbol = {s: v["percentile"] for s, v in (sig.get("scores") or {}).items()
+                                       if v.get("percentile") is not None}
+        except Exception:  # noqa: BLE001
+            log.debug("signals unavailable for matrix", exc_info=True)
+    risk_by_symbol = {p["symbol"]: p.get("volatility") for p in bubble["points"]}
+    matrix = va.compute_quality_matrix(rows_ext, composite_by_symbol or None, risk_by_symbol,
+                                       risk_axis=r_axis, signals_available=bool(composite_by_symbol)).to_dict()
+
+    if progress:
+        progress(4, 4, "Allocation vs benchmark")
+    try:
+        active = fund_active_weights(ticker, analysis=analysis)
+    except Exception:  # noqa: BLE001
+        active = None
+        log.debug("active weights unavailable", exc_info=True)
+
+    return {"fund": ticker, "window": win, "y_axis": y_axis, "risk_axis": r_axis,
+            "bubble_map": bubble, "quality_matrix": matrix, "active": active}
+
+
 def fund_active_weights(
     fund: str,
     *,

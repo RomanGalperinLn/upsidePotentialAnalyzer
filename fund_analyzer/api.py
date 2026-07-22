@@ -326,6 +326,19 @@ class Api:
 
         return self._run("holding", work)
 
+    def start_visual_analytics(self, fund: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Bubble map + quality/risk matrix + allocation-vs-benchmark. Channel
+        ``visual`` (CIO-class analytics, §1/§2/§3)."""
+        opts = opts or {}
+        from . import engine
+
+        def work(progress):
+            return engine.fund_visual_analytics(
+                fund, window=opts.get("window"), y_axis=opts.get("y_axis", "return"),
+                risk_axis=opts.get("risk_axis"), progress=progress)
+
+        return self._run("visual", work)
+
     def start_attribution(self, fund: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
         """Return attribution over a window. Channel ``attribution``."""
         opts = opts or {}

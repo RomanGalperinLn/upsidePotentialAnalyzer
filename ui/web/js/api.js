@@ -196,6 +196,35 @@ const MOCK = {
     } }), 220);
     return { ok: true, task_id: id, channel: "holding" };
   },
+  async start_visual_analytics(fund, opts) {
+    const id = ++_mockId; const ya = (opts && opts.y_axis) || "return";
+    const syms = ["NVDA", "AAPL", "MSFT", "XOM", "QQQ"];
+    const points = syms.map((s, i) => ({ symbol: s, name: s, sector: i === 3 ? "Energy" : "Tech",
+      weight: 0.3 - i * 0.04, volatility: 0.25 + i * 0.03,
+      y_value: ya === "upside" ? 0.3 - i * 0.05 : 0.4 - i * 0.08, correlation: 0.8 - i * 0.25 }));
+    setTimeout(() => mockPush("visual", id, { type: "done", data: {
+      fund: fund.toUpperCase(), window: "1Y", y_axis: ya, risk_axis: "vol",
+      bubble_map: { points, tail_weight: 0.06, tail_count: 12, window: "1Y", frequency: "weekly", y_axis: ya,
+        analyzed_weight: 0.9, excluded: [], fund_point: { symbol: "FUND", volatility: 0.20, y_value: 0.18 },
+        benchmark_point: { symbol: "VTI", volatility: 0.16, y_value: 0.12 },
+        subtitle: `holdings by realized volatility and ${ya === "upside" ? "analyst upside" : "return"}, 1Y · weekly · 90% of fund weight`,
+        caveat: "Realized volatility and total return over the window shown — past performance, not a forecast.", caveats: [] },
+      quality_matrix: { available: true, reason: null, risk_axis: "vol", y_source: "composite",
+        risk_median: 0.28, composite_median: 62,
+        points: syms.map((s, i) => ({ symbol: s, name: s, weight: 0.3 - i * 0.04, risk: 0.25 + i * 0.03, composite_percentile: 88 - i * 14, y_source: "composite" })),
+        quadrant_labels: { tl: "higher composite · lower volatility", tr: "higher composite · higher volatility", bl: "lower composite · lower volatility", br: "lower composite · higher volatility" },
+        caveat: "The composite is a relative, lagged screen; volatility/beta are historical. Coordinates, not verdicts.", caveats: [] },
+      active: {
+        fund: fund.toUpperCase(), benchmark_symbol: "IWM", benchmark_name: "Russell 2000",
+        active_share: 0.34, active_share_read: "moderately different from the benchmark", suppressed: false,
+        overweights: [{ symbol: "NVDA", w_fund: 0.09, w_benchmark: 0.01, active_weight: 0.08 }, { symbol: "AAPL", w_fund: 0.08, w_benchmark: 0.02, active_weight: 0.06 }],
+        underweights: [{ symbol: "XOM", w_fund: 0.0, w_benchmark: 0.05, active_weight: -0.05 }],
+        fund_as_of: "2024-01-01", benchmark_as_of: "2023-12-29", fund_expense: 0.0095, benchmark_expense: 0.0019,
+        fee_drag: { years: 10, cumulative_cost: 720, illustration_note: "Illustration only: on $10,000 over 10 years, assuming both funds earn the same gross return, the expense-ratio difference alone compounds to about $720. Not a prediction of returns." },
+        summary_line: "expense ratio 0.95% vs 0.19% for IWM; active share 34%", caveats: [] },
+    } }), 260);
+    return { ok: true, task_id: id, channel: "visual" };
+  },
   async start_attribution(fund, opts) {
     const id = ++_mockId; const w = (opts && opts.window) || "1Y";
     const mk = (s, wt, r, up) => ({ symbol: s, name: s, weight: wt, window_return: r, contribution: wt * r, upside: up });
