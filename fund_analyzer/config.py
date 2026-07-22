@@ -107,6 +107,11 @@ class Config:
     shrinkage: dict[str, Any] = field(
         default_factory=lambda: {"enabled": True, "target": "constant_correlation"}
     )
+    # --- v7: holding detail + attribution + full-holdings table -------------
+    attribution_window: str = "1Y"              # 1M/3M/6M/YTD/1Y/3Y
+    full_holdings_default_count: int = 25       # rows shown before "show all"
+    full_holdings_coverage: float = 0.90        # or ≥ this weight fraction
+    holding_detail_history_window: str = "1Y"   # detail-view price chart window
     #: Signal cache TTLs (hours): grades 6h, insider 12h, 13F 24h, funds 24h.
     signal_ttls_hours: dict[str, Any] = field(
         default_factory=lambda: {
@@ -163,6 +168,10 @@ _RAW_KEYS = {
     "portfolio_market_proxy",
     "frontier_resampling",
     "shrinkage",
+    "attribution_window",
+    "full_holdings_default_count",
+    "full_holdings_coverage",
+    "holding_detail_history_window",
 }
 
 

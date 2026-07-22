@@ -715,6 +715,55 @@ def generate_report(
     }
 
 
+def fund_attribution(
+    fund: str,
+    window: str | None = None,
+    top_n: int = 5,
+    *,
+    top_n_holdings: int = 10,
+    depth: dict[str, Any] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Return-attribution for a fund over a window (§2). Reuses analyze_fund's
+    analyzed rows + the market provider's price history; the math is pure."""
+    from . import attribution as attrib
+    from .analytics import period_return
+    from .providers.marketdata import MarketDataProvider
+
+    try:
+        ticker = normalize_ticker(fund)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    config = get_config()
+    win = str(window or getattr(config, "attribution_window", "1Y"))
+    analysis = analyze_fund(ticker, top_n=top_n_holdings, depth=depth,
+                            max_workers=config.max_workers, record_history=False)
+    rows = [r for r in analysis.get("rows_ext", []) if r.get("symbol")]
+
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    returns_by_symbol: dict[str, float | None] = {}
+    equities = [r for r in rows if "non-equity" not in (r.get("flags") or []) and (r.get("weight") or 0) > 0]
+    for i, r in enumerate(equities):
+        sym = r["symbol"]
+        if progress:
+            progress(i + 1, len(equities), f"history {sym}")
+        hist = market.get_price_history(sym)
+        series = (hist or {}).get("total_return")
+        returns_by_symbol[sym] = period_return(series, win) if series is not None else None
+    fund_hist = market.get_price_history(ticker)
+    fund_ret = period_return((fund_hist or {}).get("total_return"), win) if fund_hist else None
+
+    att = attrib.compute_attribution(rows, returns_by_symbol, window=win, fund_window_return=fund_ret)
+    return {
+        "fund": ticker, "fund_name": analysis.get("fund"),
+        "as_of": (fund_hist or {}).get("as_of"),
+        "analyzed_coverage": analysis.get("top_n_weight"),
+        **att.to_dict(n=top_n),
+    }
+
+
 def analyze_portfolio_csv(
     csv_text: str,
     *,
