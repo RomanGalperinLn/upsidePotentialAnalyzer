@@ -59,6 +59,7 @@ ENDPOINTS: dict[str, str] = {
     "stock_peers": "/stable/stock-peers",
     "income_statement": "/stable/income-statement",
     "earnings": "/stable/earnings",
+    "dividends": "/stable/dividends",
 }
 
 #: Default TTLs (seconds) per capability; overridable via config.
@@ -77,6 +78,7 @@ DEFAULT_TTLS: dict[str, float] = {
     "stock_peers": 24 * 3600.0,
     "income_statement": 24 * 3600.0,
     "earnings": 12 * 3600.0,
+    "dividends": 24 * 3600.0,
 }
 
 #: FMP vs Yahoo consensus targets diverging by more than this fraction of
@@ -437,6 +439,67 @@ class FmpClient:
         if not history and not surprise_rows and not next_date:
             return None
         return {"history": list(reversed(history)), "surprises": surprise_rows, "next_date": next_date}
+
+    def get_key_metrics(self, symbol: str) -> dict[str, Any] | None:
+        """Extended key figures for §6.1, merged from key-metrics + ratios and
+        mapped to canonical names. Every field is optional (n/a-safe downstream).
+
+        FMP field names drift across plans/versions, so each canonical key tries
+        several source names via :func:`_pick`.
+        """
+        km = _first(self._get("key_metrics", symbol, symbol=symbol, limit=1)) or {}
+        ra = _first(self._get("ratios", symbol, symbol=symbol, limit=1)) or {}
+        if not km and not ra:
+            return None
+
+        def pick(*names: str) -> float | None:
+            for src in (km, ra):
+                for name in names:
+                    if name in src and src[name] is not None:
+                        return _num(src[name])
+            return None
+
+        figures = {
+            "enterprise_value": pick("enterpriseValue"),
+            "pe": pick("peRatio", "priceToEarningsRatio"),
+            "peg": pick("pegRatio", "priceToEarningsGrowthRatio", "forwardPriceToEarningsGrowthRatio"),
+            "pb": pick("pbRatio", "priceToBookRatio"),
+            "ps": pick("priceToSalesRatio", "priceToSalesRatioTTM"),
+            "ev_ebitda": pick("evToEBITDA", "enterpriseValueOverEBITDA", "enterpriseValueMultiple"),
+            "gross_margin": pick("grossProfitMargin", "grossProfitMarginTTM"),
+            "operating_margin": pick("operatingProfitMargin", "operatingIncomeMargin"),
+            "net_margin": pick("netProfitMargin", "netIncomeMargin"),
+            "roe": pick("returnOnEquity", "roe"),
+            "roa": pick("returnOnAssets", "roa"),
+            "debt_equity": pick("debtToEquityRatio", "debtToEquity"),
+            "current_ratio": pick("currentRatio"),
+            "fcf_yield": pick("freeCashFlowYield"),
+            "dividend_yield": pick("dividendYield"),
+            "payout_ratio": pick("dividendPayoutRatio", "payoutRatio"),
+        }
+        figures = {k: v for k, v in figures.items() if v is not None}
+        if km.get("date") or ra.get("date"):
+            figures["as_of"] = km.get("date") or ra.get("date")
+        return figures or None
+
+    def get_dividends(self, symbol: str, limit: int = 8) -> dict[str, Any] | None:
+        """Recent dividend history → most-recent ex-date + a payer flag (§9).
+
+        None when the endpoint is empty; ``{"pays": False}`` is never fabricated
+        here — a non-payer simply yields no rows and the caller states that.
+        """
+        rows = self._get("dividends", symbol, symbol=symbol, limit=limit) or []
+        rows = [r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+        if not rows:
+            return None
+        recent = rows[0]
+        return {
+            "ex_date": recent.get("date") or recent.get("recordDate"),
+            "last_dividend": _num(recent.get("dividend") or recent.get("adjDividend")),
+            "frequency": recent.get("frequency"),
+            "history": [{"date": r.get("date"), "dividend": _num(r.get("dividend") or r.get("adjDividend"))}
+                        for r in rows],
+        }
 
     def get_fundamentals(self, symbol: str) -> dict[str, Any] | None:
         """Key ratios for scoring/screener + sector (valuation-seam data)."""
