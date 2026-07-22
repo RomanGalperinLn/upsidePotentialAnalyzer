@@ -1,0 +1,69 @@
+/* Design tokens — the single source of truth for colour, space, type, radius,
+   shadow. Every component reads these variables; no view hardcodes a colour.
+   Dark is the default; [data-theme="light"] overrides the palette only. */
+
+:root {
+  /* ---- palette (dark, default) ---- */
+  --bg:        #0f1216;
+  --bg-elev:   #161b22;
+  --panel:     #1b222b;
+  --panel-2:   #212a35;
+  --border:    #2b3542;
+  --border-2:  #3a4757;
+  --ink:       #e6edf3;
+  --ink-dim:   #9aa7b4;
+  --ink-faint: #6b7887;
+  --accent:    #4c8dff;
+  --accent-ink:#ffffff;
+  --pos:       #3fb37f;
+  --neg:       #e5687a;
+  --warn:      #e0a13c;
+  --warn-bg:   #2a2312;
+  --chart-grid:#28323e;
+
+  /* ---- spacing scale (4px base) ---- */
+  --s-1: 4px;  --s-2: 8px;  --s-3: 12px; --s-4: 16px;
+  --s-5: 24px; --s-6: 32px; --s-7: 48px; --s-8: 64px;
+
+  /* ---- radius ---- */
+  --r-1: 6px; --r-2: 10px; --r-3: 14px; --r-pill: 999px;
+
+  /* ---- shadow ---- */
+  --shadow-1: 0 1px 2px rgba(0,0,0,.3);
+  --shadow-2: 0 4px 16px rgba(0,0,0,.35);
+
+  /* ---- fluid type (clamp: comfortable at 900px … 1440px+) ---- */
+  --t-xs:  clamp(11px, 0.72rem, 12px);
+  --t-sm:  clamp(12px, 0.82rem, 13px);
+  --t-md:  clamp(13px, 0.9rem, 15px);
+  --t-lg:  clamp(16px, 1.15rem, 19px);
+  --t-xl:  clamp(20px, 1.6rem, 26px);
+  --t-2xl: clamp(24px, 2.1rem, 34px);
+
+  --font: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --mono: "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+
+  --nav-w: 208px;
+  --topbar-h: 60px;
+}
+
+:root[data-theme="light"] {
+  --bg:        #f2f4f7;
+  --bg-elev:   #ffffff;
+  --panel:     #ffffff;
+  --panel-2:   #f7f9fc;
+  --border:    #dde3ea;
+  --border-2:  #c7d0da;
+  --ink:       #1c2530;
+  --ink-dim:   #566372;
+  --ink-faint: #8a96a4;
+  --accent:    #1f6feb;
+  --accent-ink:#ffffff;
+  --pos:       #1a7f4b;
+  --neg:       #c0364b;
+  --warn:      #9a6a12;
+  --warn-bg:   #fff5e0;
+  --chart-grid:#e5eaf0;
+  --shadow-1: 0 1px 2px rgba(20,30,45,.08);
+  --shadow-2: 0 6px 20px rgba(20,30,45,.12);
+}

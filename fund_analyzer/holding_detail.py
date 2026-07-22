@@ -37,6 +37,70 @@ PAST_PERF_CAVEAT = (
 )
 
 
+def is_row_analyzable(row: Mapping[str, Any]) -> bool:
+    """True if a holdings row supports a security-level detail view (§1.2/1.3):
+    an equity line with a symbol and positive weight. Cash/derivative/negative
+    lines are not clickable and get a short 'no analysis' state instead."""
+    symbol = str(row.get("symbol") or "").strip()
+    if not symbol:
+        return False
+    if "non-equity" in (row.get("flags") or []):
+        return False
+    qt = str(row.get("quote_type") or "").upper()
+    if qt and qt not in ("EQUITY",):
+        return False
+    weight = row.get("weight")
+    return weight is None or weight > 0
+
+
+def holdings_table_split(
+    rows: list[Mapping[str, Any]],
+    *,
+    default_count: int = 25,
+    coverage: float = 0.90,
+    use_coverage: bool = False,
+    total_holdings_count: int | None = None,
+    unanalyzed_tail: float | None = None,
+) -> dict[str, Any]:
+    """Split the analyzed rows into a readable default + a "show all" remainder
+    (§1.1). Discloses both the analyzed shown/hidden weight AND the unanalyzed
+    tail (holdings the fund has but v2 depth never analyzed). Never dumps every
+    row unprompted; never hides that they exist.
+    """
+    ordered = sorted(rows, key=lambda r: -(r.get("weight") or 0.0))
+    n = len(ordered)
+    if use_coverage:
+        cum = 0.0
+        k = 0
+        for r in ordered:
+            cum += r.get("weight") or 0.0
+            k += 1
+            if cum >= coverage:
+                break
+        k = max(1, min(k, n))
+    else:
+        k = min(default_count, n)
+    shown, hidden = ordered[:k], ordered[k:]
+    shown_weight = sum(r.get("weight") or 0.0 for r in shown)
+    hidden_weight = sum(r.get("weight") or 0.0 for r in hidden)
+    # unanalyzed tail = fund holdings that were never analyzed (beyond the depth)
+    tail_count = (total_holdings_count - n) if (total_holdings_count and total_holdings_count > n) else 0
+    note = f"top {len(shown)} shown = {shown_weight * 100:.0f}% of fund"
+    if hidden:
+        note += f"; {len(hidden)} more analyzed = {hidden_weight * 100:.0f}%"
+    if tail_count > 0 and unanalyzed_tail:
+        note += f"; {tail_count} more holdings not analyzed = {unanalyzed_tail * 100:.0f}%"
+    return {
+        "shown": [dict(r) for r in shown],
+        "hidden": [dict(r) for r in hidden],
+        "shown_count": len(shown), "hidden_count": len(hidden),
+        "analyzed_count": n, "shown_weight": shown_weight, "hidden_weight": hidden_weight,
+        "unanalyzed_count": tail_count, "unanalyzed_tail": unanalyzed_tail,
+        "coverage_note": note,
+        "analyzable": {str(r.get("symbol")): is_row_analyzable(r) for r in ordered if r.get("symbol")},
+    }
+
+
 @dataclass
 class HoldingDetail:
     """Composed descriptive analytics for one security within a fund (§3)."""

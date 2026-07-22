@@ -43,6 +43,30 @@ export function destroyAll() {
   registry.clear();
 }
 
+// Destroy just the holding-detail chart (modal close).
+export function destroyDetail() {
+  const c = registry.get("hd-chart");
+  if (c) { c.destroy(); registry.delete("hd-chart"); }
+}
+
+// Rebased price history for the holding vs its fund and benchmark (§3.3).
+export function detailChart(canvasId, rebased) {
+  const t = theme();
+  const colors = [t.accent, t.pos, t.dim];
+  const datasets = (rebased.order || []).map((key, i) => ({
+    label: key, data: rebased[key], borderColor: colors[i % colors.length],
+    backgroundColor: "transparent", borderWidth: i === 0 ? 2 : 1.3,
+    pointRadius: 0, tension: 0.1,
+  }));
+  render(canvasId, {
+    type: "line",
+    data: { labels: rebased.dates, datasets },
+    options: { ...base(t), plugins: { ...base(t).plugins,
+      legend: { labels: { color: t.dim, boxWidth: 10, font: { size: 10 } } } },
+      scales: { ...base(t).scales, x: { ...base(t).scales.x, ticks: { color: t.dim, maxTicksLimit: 6, font: { size: 9 } } } } },
+  });
+}
+
 // Redraw everything on theme change (colours are read at build time).
 export function retheme(redraw) {
   destroyAll();

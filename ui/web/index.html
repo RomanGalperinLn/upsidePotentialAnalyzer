@@ -61,6 +61,18 @@
           <div id="an-table"></div>
           <div class="chart-wrap"><canvas id="an-chart"></canvas></div>
         </div>
+        <div id="an-showmore"></div>
+        <!-- return attribution (§2) -->
+        <div class="panel hidden" id="an-attribution">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <h3 style="margin:0">Return attribution</h3>
+            <div class="field"><label>Window</label>
+              <select id="attr-window"><option>1M</option><option>3M</option><option>6M</option>
+                <option>YTD</option><option selected>1Y</option><option>3Y</option></select></div>
+          </div>
+          <div class="status" id="attr-status"></div>
+          <div id="attr-body"></div>
+        </div>
       </section>
 
       <!-- Compare -->
@@ -159,6 +171,14 @@
       </section>
 
     </main>
+  </div>
+
+  <!-- holding detail modal (§3), hidden until a row is clicked -->
+  <div class="modal-overlay hidden" id="holding-modal" role="dialog" aria-modal="true" aria-label="Holding detail">
+    <div class="modal">
+      <button class="modal-close" id="hd-close" aria-label="Close">✕</button>
+      <div id="hd-body"></div>
+    </div>
   </div>
 
   <script type="module" src="js/app.js"></script>

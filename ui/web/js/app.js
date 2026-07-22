@@ -13,6 +13,17 @@ const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls)
 
 let CONFIG = { theme: "dark" };
 const state = {}; // per-tab last result, preserved across tab switches
+const DEFAULT_HOLDING_ROWS = 25;
+const holdingCache = new Map();   // fund:symbol:window -> detail (§3.7 instant reopen)
+
+// A holdings row supports a detail view only if it's an equity line (§1.2/1.3).
+function isAnalyzable(r) {
+  if (!r || !r.symbol) return false;
+  if ((r.flags || []).includes("non-equity")) return false;
+  const qt = (r.quote_type || "").toUpperCase();
+  if (qt && qt !== "EQUITY") return false;
+  return r.weight == null || r.weight > 0;
+}
 
 // ---- boot ------------------------------------------------------------------
 
@@ -39,6 +50,7 @@ async function boot() {
     $("#an-ticker").value = demo === "1" ? "QQQ" : demo;
     Views.analyze.run();
     if (params.get("why")) setTimeout(() => Views.analyze.whyBenchmark(), 400);
+    if (params.get("hd")) setTimeout(() => openHolding("QQQ", params.get("hd")), 700);
   }
   if (params.get("pf")) {                       // demo: drive the Portfolio tab (mock)
     switchTab("portfolio");
@@ -116,6 +128,14 @@ Views.analyze = {
     $("#an-report").addEventListener("click", () => exportReport(state.analyze?.fund, "html", $("#an-status")));
     $("#an-pdf").addEventListener("click", () => exportReport(state.analyze?.fund, "pdf", $("#an-status")));
     $("#an-why").addEventListener("click", () => this.whyBenchmark());
+    $("#attr-window").addEventListener("change", () => this.attribution());
+    // delegated: click / Enter / Space on an equity row opens its detail (§3)
+    const open = e => { const tr = e.target.closest("tr.clickable"); if (tr && tr.dataset.symbol) openHolding(state.analyze.fund, tr.dataset.symbol); };
+    $("#an-table").addEventListener("click", open);
+    $("#an-table").addEventListener("keydown", e => {
+      if ((e.key === "Enter" || e.key === " ") && e.target.closest("tr.clickable")) { e.preventDefault(); open(e); }
+    });
+    initHoldingModal();
   },
   whyBenchmark() {
     const ticker = (state.analyze?.fund || $("#an-ticker").value).trim();
@@ -136,7 +156,7 @@ Views.analyze = {
     $("#an-run").disabled = true;
     startTask("start_analyze", [ticker, { mode: $("#an-mode").value }], {
       onProgress: m => status(st, `Fetching ${m.label} (${m.i}/${m.n})…`),
-      onDone: data => { $("#an-run").disabled = false; state.analyze = data; this.render(data); status(st, `Done — ${data.fund}.`); },
+      onDone: data => { $("#an-run").disabled = false; state.analyze = data; state.analyzeShowAll = false; this.render(data); status(st, `Done — ${data.fund}.`); },
       onError: m => { $("#an-run").disabled = false; onErr(st, m); },
     });
   },
@@ -171,11 +191,60 @@ Views.analyze = {
       tr.appendChild(td(fmt.num(r.n_analysts, 0)));
       return tr;
     });
-    const headers = [{ label: "Symbol", cls: "l" }, { label: "Name", cls: "l col-lo" }, { label: "Sector", cls: "l col-lo" },
-      { label: "Weight" }, { label: "Price" }, { label: "Target" }, { label: "Upside" }, { label: "Dispersion", cls: "col-lo" }, { label: "Analysts" }];
-    const host = $("#an-table"); host.innerHTML = ""; host.appendChild(tableFromRows(headers, rows));
+    void rows;   // full row set rebuilt with the show-more split below
+    this.renderTable(d);
     this.redraw();
     $("#an-report").disabled = $("#an-pdf").disabled = false;
+    // attribution panel (§2): compute for the current window
+    $("#an-attribution").classList.remove("hidden");
+    this.attribution();
+  },
+  renderTable(d) {
+    const all = (d.rows_ext || []).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0));
+    const shown = state.analyzeShowAll ? all : all.slice(0, DEFAULT_HOLDING_ROWS);
+    const headers = [{ label: "Symbol", cls: "l" }, { label: "Name", cls: "l col-lo" }, { label: "Sector", cls: "l col-lo" },
+      { label: "Weight" }, { label: "Price" }, { label: "Target" }, { label: "Upside" }, { label: "Dispersion", cls: "col-lo" }, { label: "Analysts" }];
+    const trs = shown.map(r => {
+      const tr = el("tr");
+      const clickable = isAnalyzable(r);
+      tr.className = clickable ? "clickable" : "not-clickable";
+      if (clickable) { tr.dataset.symbol = r.symbol; tr.tabIndex = 0; tr.setAttribute("role", "button");
+        tr.setAttribute("aria-label", `Open detail for ${r.symbol}`); }
+      tr.appendChild(td((r.symbol || "") + fmt.flagGlyphs(r.flags), "l"));
+      tr.appendChild(td(r.name || "—", "l col-lo"));
+      tr.appendChild(td(r.sector || "—", "l col-lo"));
+      tr.appendChild(td(fmt.pct(r.weight, 2)));
+      tr.appendChild(td(fmt.money(r.price)));
+      tr.appendChild(td(fmt.money(r.target)));
+      tr.appendChild(tdSigned(r.upside));
+      tr.appendChild(td((r.target_low != null && r.target_high != null) ? `${fmt.money(r.target_low)}–${fmt.money(r.target_high)}` : "n/a", "col-lo"));
+      tr.appendChild(td(fmt.num(r.n_analysts, 0)));
+      return tr;
+    });
+    const host = $("#an-table"); host.innerHTML = ""; host.appendChild(tableFromRows(headers, trs));
+    // show-more + coverage disclosure (§1.1)
+    const shownW = shown.reduce((a, r) => a + (r.weight || 0), 0);
+    const hiddenN = all.length - shown.length;
+    const tailN = d.total_holdings_count ? Math.max(0, d.total_holdings_count - all.length) : 0;
+    let note = `top ${shown.length} shown = ${fmt.pct(shownW)} of fund`;
+    if (hiddenN > 0) note += `; ${hiddenN} more analyzed`;
+    if (tailN > 0 && d.unanalyzed_tail) note += `; ${tailN} more holdings not analyzed = ${fmt.pct(d.unanalyzed_tail)}`;
+    const sm = $("#an-showmore"); sm.innerHTML = "";
+    sm.appendChild(el("span", "caveat", note + ". "));
+    if (all.length > DEFAULT_HOLDING_ROWS) {
+      const btn = el("button", "btn ghost small", state.analyzeShowAll ? "Show fewer" : `Show all ${all.length} holdings`);
+      btn.addEventListener("click", () => { state.analyzeShowAll = !state.analyzeShowAll; this.renderTable(state.analyze); });
+      sm.appendChild(btn);
+    }
+  },
+  attribution() {
+    const fund = state.analyze?.fund; if (!fund) return;
+    const st = $("#attr-status"); status(st, `Attributing ${$("#attr-window").value} return…`);
+    startTask("start_attribution", [fund, { window: $("#attr-window").value }], {
+      onProgress: m => status(st, `${m.label}…`),
+      onDone: a => { state.attribution = a; renderAttribution($("#attr-body"), a); status(st, ""); },
+      onError: m => onErr(st, m),
+    });
   },
   redraw() { if (state.analyze) charts.upsideChart("an-chart", state.analyze.rows_ext || []); },
 };
@@ -459,6 +528,140 @@ Views.portfolio = {
   },
   redraw() { if (state.portfolio) charts.frontierChart("pf-frontier", state.portfolio); },
 };
+
+// ---- return attribution panel (§2) -----------------------------------------
+function renderAttribution(host, a) {
+  host.innerHTML = "";
+  const fr = a.fund_window_return;
+  host.appendChild(el("div", "caveat",
+    `Fund return over ${a.window}: ${fmt.pct(fr, 1, true)}. ${a.caveat}`));
+  const list = (title, items, sign) => {
+    const wrap = el("div"); wrap.appendChild(el("h4", null, title));
+    const rows = items.map(c => { const tr = el("tr");
+      tr.appendChild(td(c.symbol, "l"));
+      tr.appendChild(tdSigned(c.contribution));
+      tr.appendChild(td(fmt.pct(c.window_return, 1, true), "col-lo"));
+      tr.appendChild(td(c.upside != null ? fmt.pct(c.upside, 1, true) : "—"));  // forward
+      return tr; });
+    wrap.appendChild(tableFromRows([{ label: "Symbol", cls: "l" }, { label: "Contribution" },
+      { label: "Return", cls: "col-lo" }, { label: "Upside (fwd)" }], rows));
+    return wrap;
+  };
+  const split = el("div", "split");
+  split.appendChild(list(cap(a.contributor_label), a.top_contributors));
+  split.appendChild(list(cap(a.detractor_label), a.top_detractors));
+  host.appendChild(split);
+  host.appendChild(el("div", "caveat",
+    `Backward (contribution, past ${a.window}) vs forward (analyst upside) shown side by side — neither is advice.`));
+}
+function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+
+// ---- holding detail modal (§3) ---------------------------------------------
+function initHoldingModal() {
+  if (initHoldingModal._done) return; initHoldingModal._done = true;
+  const overlay = $("#holding-modal");
+  const close = () => { overlay.classList.add("hidden"); state.holdingOpen = null; charts.destroyDetail(); };
+  $("#hd-close").addEventListener("click", close);
+  overlay.addEventListener("click", e => { if (e.target === overlay) close(); });
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && !overlay.classList.contains("hidden")) close(); });
+  window.__closeHolding = close;
+}
+
+function openHolding(fund, symbol) {
+  const overlay = $("#holding-modal"), body = $("#hd-body");
+  const window_ = (state.analyze && state.analyze.mode) || "1Y";
+  const key = `${fund}:${symbol}:${window_}`;
+  overlay.classList.remove("hidden");
+  state.holdingOpen = symbol;
+  const cached = holdingCache.get(key);
+  if (cached) { renderHoldingDetail(body, cached); return; }   // instant reopen
+  body.innerHTML = `<div class="hd-head"><b>${symbol}</b></div><div class="status">Loading ${symbol}…</div>`;
+  // start on the "holding" channel — a newer open supersedes this one (stale guard, §3.7)
+  startTask("start_holding_detail", [fund, symbol, {}], {
+    onProgress: m => { if (state.holdingOpen === symbol) body.querySelector(".status").textContent = `${m.label}…`; },
+    onDone: d => {
+      holdingCache.set(key, d);
+      if (state.holdingOpen === symbol) renderHoldingDetail(body, d);   // ignore if user switched
+    },
+    onError: m => { if (state.holdingOpen === symbol) body.innerHTML = `<div class="status err">${fmt.errorHint(m.kind, m.error || "error")}</div>`; },
+  });
+}
+
+function renderHoldingDetail(body, d) {
+  body.innerHTML = "";
+  const head = el("div", "hd-head");
+  head.innerHTML = `<b>${d.symbol}</b> <span class="sub">${d.name || ""}</span>`
+    + `<span class="pill">${d.sector || "—"}</span>`;
+  body.appendChild(head);
+  body.appendChild(el("div", "sub", `weight in ${d.fund_symbol} ${fmt.pct(d.weight_in_fund, 2)} · `
+    + `price ${fmt.money(d.price)} · as of ${d.as_of || "n/a"}`));
+  if (!d.analyzable) { body.appendChild(el("div", "caveat", (d.caveats || [])[0] || "No analysis available.")); return; }
+
+  // analyst view + dispersion bar (§3.2)
+  const analyst = block("Analyst view (third-party opinion, backward-looking targets)");
+  analyst.appendChild(kv([["Target", `${fmt.money(d.target)} (${d.target_stat || "—"})`],
+    ["Upside", fmt.pct(d.upside, 1, true)], ["Analysts", fmt.num(d.n_analysts, 0)],
+    ["Dispersion", d.dispersion != null ? fmt.pct(d.dispersion) : "—"],
+    ["Flags", (d.flags || []).join(", ") || "none"]]));
+  if (d.target_low != null && d.target_high != null && d.price) analyst.appendChild(dispersionBar(d));
+  body.appendChild(analyst);
+
+  // sensitivity (§3.4)
+  const sens = block("Sensitivity (how it moved vs fund/market — past, not a forecast)");
+  sens.appendChild(kv([["β vs fund", `${fmt.num(d.beta_to_fund)} (R² ${fmt.num(d.r2_to_fund)})`],
+    ["β vs " + (d.benchmark_symbol || "mkt"), `${fmt.num(d.beta_to_benchmark)} (R² ${fmt.num(d.r2_to_benchmark)})`],
+    ["Volatility", fmt.pct(d.volatility_annual)]]));
+  body.appendChild(sens);
+
+  // price history rebased + contribution (§3.3)
+  const hist = block(`Price history vs fund & benchmark (rebased, ${d.window})`);
+  const wrap = el("div", "chart-wrap"); wrap.style.minHeight = "260px";
+  const cv = el("canvas"); cv.id = "hd-chart"; wrap.appendChild(cv); hist.appendChild(wrap);
+  hist.appendChild(el("div", "sub", `Contribution to ${d.fund_symbol} over ${d.window}: `
+    + `${fmt.pct(d.contribution, 1, true)} (return ${fmt.pct(d.window_return, 1, true)} × weight)`));
+  body.appendChild(hist);
+
+  // fundamentals (§3.5, reuse-only)
+  const fund = block("Fundamentals");
+  if (d.fundamentals) {
+    const f = d.fundamentals;
+    fund.appendChild(kv([["P/E", fmt.num(f.pe)], ["ROE", fmt.num(f.roe)],
+      ["Net margin", fmt.num(f.net_margin)], ["D/E", fmt.num(f.debt_equity)],
+      ["Fwd P/E", fmt.num(d.forward_pe)], ["Market cap", fmt.money(d.market_cap, 0)]]));
+  } else {
+    fund.appendChild(kv([["Fwd P/E", fmt.num(d.forward_pe)], ["Trailing P/E", fmt.num(d.trailing_pe)],
+      ["Market cap", fmt.money(d.market_cap, 0)]]));
+    if (d.fundamentals_note) fund.appendChild(el("div", "sub", d.fundamentals_note));
+  }
+  body.appendChild(fund);
+
+  // cross-fund context (§3.6)
+  if (d.also_held_in && d.also_held_in.length) {
+    const cf = block("Cross-fund exposure");
+    cf.appendChild(el("div", "sub", `You also hold ${d.symbol} via ${d.also_held_in.join(", ")} — `
+      + `combined exposure ${fmt.pct(d.combined_exposure, 2)}.`));
+    body.appendChild(cf);
+  }
+  (d.caveats || []).forEach(c => body.appendChild(el("div", "caveat", c)));
+  if (d.rebased) charts.detailChart("hd-chart", d.rebased);
+}
+
+function block(title) { const b = el("div", "hd-block"); b.appendChild(el("h4", null, title)); return b; }
+function kv(pairs) {
+  const d = el("div", "hd-kv");
+  pairs.forEach(([k, v]) => { const s = el("span"); s.innerHTML = `${k}: <b>${v}</b>`; d.appendChild(s); });
+  return d;
+}
+function dispersionBar(d) {
+  const lo = d.target_low, hi = d.target_high, med = d.target, px = d.price;
+  const min = Math.min(lo, px) * 0.95, max = Math.max(hi, px) * 1.05, span = max - min || 1;
+  const pos = v => `${((v - min) / span) * 100}%`;
+  const bar = el("div", "dispersion-bar");
+  bar.innerHTML = `<i style="left:${pos(lo)};right:calc(100% - ${pos(hi)})"></i>`
+    + `<u style="left:${pos(med)};background:var(--accent)" title="median target"></u>`
+    + `<u style="left:${pos(px)};background:var(--ink)" title="current price"></u>`;
+  return bar;
+}
 
 // ---- export (report / pdf) -------------------------------------------------
 async function exportReport(fund, format, statusNode) {
