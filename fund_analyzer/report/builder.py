@@ -188,6 +188,17 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
         (bundle.get("benchmark_meta") or {}).get(primary, {}).get("sector_weights") if primary else None,
         dpi,
     )
+    # §4A: CIO-class visual analytics carried from the bundle + static renderings
+    result["active"] = bundle.get("active")
+    result["bubble_map"] = bundle.get("bubble_map")
+    result["quality_matrix"] = bundle.get("quality_matrix")
+    if result["active"] and (result["active"].get("sector_active")):
+        result["charts"]["active_sectors"] = charts.chart_active_sectors(
+            result["active"]["sector_active"], dpi)
+    if result["bubble_map"]:
+        result["charts"]["bubble"] = charts.chart_bubble_map(result["bubble_map"], dpi)
+    if result["quality_matrix"]:
+        result["charts"]["matrix"] = charts.chart_quality_matrix(result["quality_matrix"], dpi)
 
     # -- conclusion inputs (surviving metrics only) --------------------------
     one_year = next((r for r in result["returns"] if r["window"] == window), None) or {}
@@ -220,6 +231,16 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
         ),
         "unanalyzed_tail": analysis.get("unanalyzed_tail"),
     }
+    # §4A.4 — active-share + expense conclusion inputs
+    active = result.get("active") or {}
+    if active:
+        metrics.update({
+            "active_share": active.get("active_share"),
+            "active_share_read": active.get("active_share_read"),
+            "active_benchmark": active.get("benchmark_symbol"),
+            "fund_expense": active.get("fund_expense"),
+            "benchmark_expense": active.get("benchmark_expense"),
+        })
     result["conclusion_metrics"] = metrics
     result["conclusion"] = build_conclusion(metrics)
     return result
@@ -244,6 +265,10 @@ def render_html(data: Mapping[str, Any], sections: Sequence[str] | None = None) 
     if "holdings" in enabled:
         parts.extend(_render_holdings(data))
         parts.extend(_render_attribution(data))
+        parts.extend(_render_allocation_vs_benchmark(data))
+        parts.extend(_render_costs(data))
+        parts.extend(_render_risk_return_map(data))
+        parts.extend(_render_composite_matrix(data))
     if "conclusion" in enabled:
         parts.extend(_render_conclusion(data))
     if "sources" in enabled:
@@ -438,6 +463,23 @@ def _render_dashboard(data: Mapping[str, Any]) -> list[str]:
         _metric(_num(analysis.get("effective_n"), 1), "Effective holdings (N)",
                 f"HHI {_num(analysis.get('hhi'), 4)}"),
     ]
+    # §4A.1 — active share, expense pairing, and the fee-drag line as headline facts
+    active = data.get("active") or {}
+    if active:
+        bench = active.get("benchmark_symbol")
+        if active.get("suppressed") or active.get("active_share") is None:
+            cards.append(_metric("n/a", f"Active share vs {bench}",
+                                 "partial benchmark coverage — suppressed"))
+        else:
+            cards.append(_metric(_pct(active.get("active_share")), f"Active share vs {bench}",
+                                 _esc(active.get("active_share_read"))))
+        fe = active.get("fund_expense")
+        be = active.get("benchmark_expense")
+        drag = active.get("fee_drag") or {}
+        cards.append(_metric(
+            f"{_pct(fe, 2)} vs {_pct(be, 2)}", f"Expense ratio vs {bench}",
+            (f"fee difference ≈ ${drag['cumulative_cost']:,.0f} over {drag['years']}y (illustration)"
+             if drag else "expense ratio unavailable")))
     warnings = "".join(f"<div class='warn'>⚠ {_esc(w)}</div>" for w in data.get("warnings") or [])
     return [
         "<h2 id='dashboard' class='section'>Executive dashboard</h2>",
@@ -649,6 +691,105 @@ def _cap(s):
     return s[:1].upper() + s[1:] if s else s
 
 
+# --- §4A CIO-class sections --------------------------------------------------
+
+
+def _active_rows(items) -> str:
+    return "".join(
+        f"<tr><td class='txt'>{_esc(w.get('symbol'))}</td>"
+        f"<td class='txt'>{_esc(w.get('sector') or '—')}</td>"
+        f"<td>{_pct(w.get('w_fund'), 2)}</td><td>{_pct(w.get('w_benchmark'), 2)}</td>"
+        f"{_signed_cell(w.get('active_weight'), 2)}</tr>"
+        for w in items
+    )
+
+
+def _render_allocation_vs_benchmark(data: Mapping[str, Any]) -> list[str]:
+    """§4A.2 — active share, sector over/underweights, top over/underweight tables."""
+    active = data.get("active")
+    if not active:
+        return []
+    bench = _esc(active.get("benchmark_symbol"))
+    share = active.get("active_share")
+    share_txt = (f"<b>{_pct(share)}</b> — {_esc(active.get('active_share_read'))}"
+                 if share is not None else "<b>n/a</b> (suppressed — partial benchmark coverage)")
+    hdr = ("<tr><th class='txt'>Symbol</th><th class='txt'>Sector</th>"
+           "<th>Fund</th><th>Benchmark</th><th>Active</th></tr>")
+    parts = [
+        "<h2 class='section'>Allocation vs benchmark</h2>",
+        f"<div class='sub'>Active share versus {bench}: {share_txt}. "
+        "0% = identical to the benchmark, 100% = no overlap. Active weights are "
+        "shown, not proposed.</div>",
+        f"<div class='sub'>Holdings as of: fund {_esc(active.get('fund_as_of') or 'n/a')} · "
+        f"{bench} {_esc(active.get('benchmark_as_of') or 'n/a')}.</div>",
+        _chart(data, "active_sectors", "Sector allocation vs benchmark"),
+        "<h3 style='font-size:14px'>Top overweights</h3>",
+        f"<table><thead>{hdr}</thead><tbody>{_active_rows(active.get('overweights') or [])}</tbody></table>",
+        "<h3 style='font-size:14px'>Top underweights</h3>",
+        f"<table><thead>{hdr}</thead><tbody>{_active_rows(active.get('underweights') or [])}</tbody></table>",
+    ]
+    for c in active.get("caveats") or []:
+        parts.append(f"<div class='caveat'>{_esc(c)}</div>")
+    return parts
+
+
+def _render_costs(data: Mapping[str, Any]) -> list[str]:
+    """§4A.2 — expense ratios + fee-drag illustration + the one factual sentence."""
+    active = data.get("active")
+    if not active:
+        return []
+    bench = _esc(active.get("benchmark_symbol"))
+    fe, be = active.get("fund_expense"), active.get("benchmark_expense")
+    drag = active.get("fee_drag")
+    parts = [
+        "<h2 class='section'>Costs</h2>",
+        "<table><thead><tr><th class='txt'></th><th>Expense ratio</th></tr></thead><tbody>"
+        f"<tr><td class='txt'>{_esc(active.get('fund'))}</td><td>{_pct(fe, 2)}</td></tr>"
+        f"<tr><td class='txt'>{bench}</td><td>{_pct(be, 2)}</td></tr></tbody></table>",
+    ]
+    if drag:
+        parts.append(f"<div class='sub'>{_esc(drag.get('illustration_note'))}</div>")
+    else:
+        parts.append("<div class='caveat'>Expense ratio unavailable for one or both funds — "
+                     "fee-drag illustration omitted (n/a).</div>")
+    parts.append("<div class='sub'>The fee difference is a certain, compounding cost; most "
+                 "other figures in this report are estimates.</div>")
+    return parts
+
+
+def _render_risk_return_map(data: Mapping[str, Any]) -> list[str]:
+    """§4A.2 — the bubble map's static rendering (top-N + grey tail)."""
+    bubble = data.get("bubble_map")
+    if not bubble:
+        return []
+    parts = [
+        "<h2 class='section'>Holdings: risk &amp; return map</h2>",
+        _chart(data, "bubble", "Holdings: risk & return map"),
+        f"<div class='caveat'>{_esc(bubble.get('caveat'))}</div>",
+    ]
+    for c in bubble.get("caveats") or []:
+        parts.append(f"<div class='sub'>{_esc(c)}</div>")
+    return parts
+
+
+def _render_composite_matrix(data: Mapping[str, Any]) -> list[str]:
+    """§4A.2 — quality/risk matrix, only when the composite is available."""
+    matrix = data.get("quality_matrix")
+    if not matrix:
+        return []
+    if not matrix.get("available"):
+        return ["<h2 class='section'>Holdings: composite vs risk</h2>",
+                f"<div class='sub'>Not shown — {_esc(matrix.get('reason'))}.</div>"]
+    parts = [
+        "<h2 class='section'>Holdings: composite vs risk</h2>",
+        _chart(data, "matrix", "Holdings: composite vs risk"),
+        f"<div class='caveat'>{_esc(matrix.get('caveat'))}</div>",
+    ]
+    for c in matrix.get("caveats") or []:
+        parts.append(f"<div class='sub'>{_esc(c)}</div>")
+    return parts
+
+
 def _render_conclusion(data: Mapping[str, Any]) -> list[str]:
     sentences = data.get("conclusion") or []
     text = render_conclusion_text(sentences)
@@ -694,6 +835,32 @@ def _render_sources(data: Mapping[str, Any]) -> list[str]:
         ("Index sensitivity", "Computed", "—",
          "Fund move = beta × index move; first-order linear approximation, not a forecast."),
     ]
+    # §4A.3 — provenance for the CIO-class metric families (recomputable in-doc)
+    active = data.get("active")
+    if active:
+        bench = _esc(active.get("benchmark_symbol"))
+        rows.append(("Active weights vs benchmark",
+                     f"Fund holdings vs {bench} issuer holdings",
+                     f"fund {_esc(active.get('fund_as_of') or 'n/a')} / {bench} {_esc(active.get('benchmark_as_of') or 'n/a')}",
+                     "active weight = w_fund − w_benchmark, per holding and per sector."))
+        rows.append(("Active share", "Computed", "—",
+                     "Σ|w_fund − w_benchmark| / 2 over the union of holdings (0 = identical, 1 = no overlap)."))
+        rows.append(("Expense ratios", "Fund meta (issuer / Yahoo / FMP)",
+                     "as reported", "Annual expense ratio; shown for the fund and the benchmark ETF."))
+        if active.get("fee_drag"):
+            fd = active["fee_drag"]
+            rows.append(("Fee-drag illustration", "Computed", "—",
+                         f"principal·(1−exp_bench)^{fd['years']} − principal·(1−exp_fund)^{fd['years']}; "
+                         "isolates the fee difference, equal gross returns assumed."))
+    if data.get("bubble_map"):
+        bm = data["bubble_map"]
+        rows.append(("Risk/return map", "Computed", f"{_esc(bm.get('window'))} · {_esc(bm.get('frequency'))}",
+                     "x = annualized volatility, y = window total return (or analyst upside), "
+                     "size = weight, colour = correlation to the fund."))
+    if (data.get("quality_matrix") or {}).get("available"):
+        rows.append(("Composite vs risk", "Computed (v3 composite)", "—",
+                     "y = v3 composite percentile (reconstructable from its shown components); "
+                     "x = volatility or beta; gridlines at the medians."))
     body = "".join(
         f"<tr><td class='txt'>{name}</td><td class='txt'>{source}</td>"
         f"<td class='txt'>{as_of}</td><td class='txt'>{formula}</td></tr>"
