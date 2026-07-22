@@ -695,12 +695,14 @@ def generate_report(
 
     attr_window = str(getattr(config, "attribution_window", "1Y"))
     returns_by_symbol: dict[str, float | None] = {}
+    price_series: dict[str, Any] = {}          # captured for the §4A bubble map
     for r in rows_ext:
         sym = r.get("symbol")
         if not sym or "non-equity" in (r.get("flags") or []) or (r.get("weight") or 0) <= 0:
             continue
         step(f"Attribution: {sym}")
         ser = (market.get_price_history(sym) or {}).get("total_return")
+        price_series[sym] = ser
         ret = _period_return(ser, attr_window) if ser is not None else None
         returns_by_symbol[sym] = ret
         r["contribution"] = (float(r["weight"]) * ret) if (ret is not None and r.get("weight") is not None) else None
@@ -709,10 +711,43 @@ def generate_report(
     attribution_data = _attrib.compute_attribution(
         rows_ext, returns_by_symbol, window=attr_window, fund_window_return=_fund_win_ret).to_dict(n=5)
 
+    # --- §4A CIO-class visual analytics (compose already-fetched data) --------
+    from . import visual_analytics as _va
+
+    freq = str(getattr(config, "return_frequency", "weekly"))
+    bubble_window = str(getattr(config, "bubble_window", "") or attr_window)
+    try:
+        active_data = fund_active_weights(ticker, analysis=analysis)
+    except Exception:  # noqa: BLE001 — the panel is best-effort, never breaks the report
+        active_data = None
+        log.debug("active-weights unavailable for report", exc_info=True)
+    bubble = _va.compute_bubble_map(
+        rows_ext, {s: p for s, p in price_series.items() if p is not None}, _fund_ser,
+        window=bubble_window, frequency=freq, min_obs=int(getattr(config, "portfolio_min_obs", 52) // 2 or 20),
+        top_n=int(getattr(config, "bubble_top_n", 30)), y_axis="return").to_dict()
+    # quality matrix only when the v3 composite is available (§2.2 / §4A.2)
+    composite_by_symbol: dict[str, float] = {}
+    if resolve_fmp_key(config):
+        try:
+            sig = fetch_signals(analysis, confirm_over_budget=True)
+            if sig.get("available"):
+                composite_by_symbol = {s: v["percentile"] for s, v in (sig.get("scores") or {}).items()
+                                       if v.get("percentile") is not None}
+        except Exception:  # noqa: BLE001
+            log.debug("signals unavailable for report matrix", exc_info=True)
+    risk_by_symbol = {p["symbol"]: p.get("volatility") for p in bubble["points"]}
+    matrix = _va.compute_quality_matrix(
+        rows_ext, composite_by_symbol or None, risk_by_symbol,
+        risk_axis=str(getattr(config, "matrix_risk_axis", "vol")),
+        signals_available=bool(composite_by_symbol)).to_dict()
+
     bundle = {
         "fund": ticker,
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "analysis": analysis,
+        "active": active_data,
+        "bubble_map": bubble,
+        "quality_matrix": matrix,
         "fund_meta": meta,
         "benchmarks": selected,
         "benchmark_resolution": resolution.to_dict(),

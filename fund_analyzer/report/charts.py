@@ -401,3 +401,92 @@ def chart_sector_allocation(
     axes.set_yticklabels(labels, fontsize=8)
     axes.set_xlabel("Portfolio weight (%)", color=INK, fontsize=9)
     return _finish(figure, axes, title, source, dpi)
+
+
+# --- CIO-class visual analytics (static renderings, §4A) --------------------
+
+
+def chart_bubble_map(bubble: dict, dpi: int = DEFAULT_DPI) -> str:
+    """Static bubble map: x=volatility, y=return/upside, size=weight,
+    colour=correlation-to-fund. Numbers identical to the holdings table (§4A.2)."""
+    import numpy as np
+
+    points = [p for p in (bubble.get("points") or [])
+              if p.get("volatility") is not None and p.get("y_value") is not None]
+    if not points:
+        return placeholder("Holdings: risk & return map", "no plottable holdings")
+    figure, axes = _new_figure(9.0, 5.2)
+    xs = [p["volatility"] * 100 for p in points]
+    ys = [p["y_value"] * 100 for p in points]
+    sizes = [max(40, (p.get("weight") or 0) * 6000) for p in points]
+    corr = [p.get("correlation") if p.get("correlation") is not None else 0.0 for p in points]
+    sc = axes.scatter(xs, ys, s=sizes, c=corr, cmap="coolwarm", vmin=-1, vmax=1,
+                      alpha=0.75, edgecolors="white", linewidths=0.6)
+    for p, x, y in zip(points, xs, ys):
+        axes.annotate(p["symbol"], (x, y), fontsize=6.5, color=INK, xytext=(3, 3),
+                      textcoords="offset points")
+    # grey tail bubble + reference points
+    if bubble.get("tail_weight"):
+        axes.scatter([np.mean(xs)], [np.mean(ys)], s=max(40, bubble["tail_weight"] * 6000),
+                     c="#b8bec6", alpha=0.5, edgecolors="white",
+                     label=f"other: {bubble['tail_weight'] * 100:.0f}% of fund")
+    for ref, marker, label in [(bubble.get("fund_point"), "*", "fund"),
+                               (bubble.get("benchmark_point"), "D", "benchmark")]:
+        if ref and ref.get("volatility") is not None and ref.get("y_value") is not None:
+            axes.scatter([ref["volatility"] * 100], [ref["y_value"] * 100], marker=marker,
+                         s=120, c="#1c1e21", edgecolors="white", zorder=5, label=label)
+    axes.set_xlabel("Annualized volatility (%)", color=INK, fontsize=9)
+    axes.set_ylabel(("Total return (%)" if bubble.get("y_axis") == "return"
+                     else "Analyst upside (%)"), color=INK, fontsize=9)
+    cbar = figure.colorbar(sc, ax=axes, fraction=0.046, pad=0.04)
+    cbar.set_label("correlation to fund", fontsize=7)
+    axes.legend(fontsize=7, loc="best")
+    title = "Holdings: risk & return map"
+    return _finish(figure, axes, title, bubble.get("subtitle", ""), dpi)
+
+
+def chart_quality_matrix(matrix: dict, dpi: int = DEFAULT_DPI) -> str:
+    """Static quality/risk matrix: x=risk, y=v3 composite percentile, quadrant
+    gridlines at the medians. Quadrant labels metric-only (§2.3)."""
+    if not matrix.get("available"):
+        return placeholder("Holdings: composite vs risk", matrix.get("reason") or "unavailable")
+    points = [p for p in (matrix.get("points") or [])
+              if p.get("risk") is not None and p.get("composite_percentile") is not None]
+    if not points:
+        return placeholder("Holdings: composite vs risk", "no scored holdings")
+    figure, axes = _new_figure(8.4, 5.2)
+    xs = [p["risk"] * (100 if matrix.get("risk_axis") == "vol" else 1) for p in points]
+    ys = [p["composite_percentile"] for p in points]
+    sizes = [max(40, (p.get("weight") or 0) * 6000) for p in points]
+    axes.scatter(xs, ys, s=sizes, c="#2a9d8f", alpha=0.7, edgecolors="white", linewidths=0.6)
+    for p, x, y in zip(points, xs, ys):
+        axes.annotate(p["symbol"], (x, y), fontsize=6.5, color=INK, xytext=(3, 3), textcoords="offset points")
+    rm = matrix.get("risk_median")
+    cm = matrix.get("composite_median")
+    if rm is not None:
+        axes.axvline(rm * (100 if matrix.get("risk_axis") == "vol" else 1), color=NEUTRAL, linestyle="--", linewidth=0.9)
+    if cm is not None:
+        axes.axhline(cm, color=NEUTRAL, linestyle="--", linewidth=0.9)
+    axes.set_xlabel(("Volatility (%)" if matrix.get("risk_axis") == "vol" else "Beta"), color=INK, fontsize=9)
+    axes.set_ylabel("Composite percentile", color=INK, fontsize=9)
+    return _finish(figure, axes, "Holdings: composite vs risk",
+                   "quadrant gridlines at the medians; " + matrix.get("caveat", ""), dpi)
+
+
+def chart_active_sectors(sector_active: list, dpi: int = DEFAULT_DPI) -> str:
+    """Sector over/underweights vs benchmark (extends the sector comparison, §3.1)."""
+    rows = sorted([s for s in (sector_active or []) if s.get("sector")],
+                  key=lambda s: s.get("active_weight", 0.0))
+    if not rows:
+        return placeholder("Sector active weights", "no sector data")
+    figure, axes = _new_figure(8.4, max(3.0, 0.4 * len(rows)))
+    labels = [s["sector"] for s in rows]
+    vals = [s["active_weight"] * 100 for s in rows]
+    colors = [POSITIVE if v >= 0 else NEGATIVE for v in vals]
+    axes.barh(range(len(rows)), vals, color=colors, alpha=0.85)
+    axes.set_yticks(range(len(rows)))
+    axes.set_yticklabels(labels, fontsize=8)
+    axes.axvline(0, color=INK, linewidth=0.8)
+    axes.set_xlabel("Active weight vs benchmark (pp)", color=INK, fontsize=9)
+    return _finish(figure, axes, "Sector allocation vs benchmark",
+                   "positive = overweight, negative = underweight", dpi)

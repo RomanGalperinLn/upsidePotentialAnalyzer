@@ -149,6 +149,23 @@ def build_conclusion(metrics: Mapping[str, Any]) -> list[Sentence]:
             text += f" and target coverage of {coverage} of the analyzed weight"
         emit("blended_upside", text + ". Price targets are third-party opinion, not guarantees.")
 
+    # 5b. Active share vs benchmark + expense ratio (§4A.4) — factual, thresholds
+    #     disclosed, no recommendation verbs.
+    active_share = metrics.get("active_share")
+    bench_etf = metrics.get("active_benchmark")
+    if active_share is not None and bench_etf:
+        read = metrics.get("active_share_read", "different")
+        emit("active_share",
+             f"Active share versus {bench_etf} is {active_share * 100:.0f}%, indicating "
+             f"holdings that are {read} (0% would be identical, 100% no overlap).")
+    fund_exp = metrics.get("fund_expense")
+    bench_exp = metrics.get("benchmark_expense")
+    if fund_exp is not None and bench_exp is not None and bench_etf:
+        emit("expense",
+             f"The fund's expense ratio of {fund_exp * 100:.2f}% compares with "
+             f"{bench_exp * 100:.2f}% for {bench_etf}; the difference is a certain, "
+             "compounding cost rather than an estimate.")
+
     # 6. Coverage / unanalyzed tail — the honesty closer.
     tail = _pct(metrics.get("unanalyzed_tail"), signed=False)
     if tail:
