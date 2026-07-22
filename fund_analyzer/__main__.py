@@ -418,6 +418,67 @@ def _print_portfolio_summary(result: dict) -> None:
     print(f"\n{result['compliance']['portfolio']}")
 
 
+def _holding_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer holding TICKER --in-fund FUND [--window 1Y]`` —
+    single-security detail composed from the fund's holdings analysis (§6)."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer holding",
+        description="Descriptive analytics for one holding within a fund "
+                    "(analyst view, sensitivity, contribution) — not advice.")
+    parser.add_argument("symbol", help="the holding's ticker, e.g. NVDA")
+    parser.add_argument("--in-fund", required=True, dest="fund", help="the fund it is held in, e.g. QQQ")
+    parser.add_argument("--window", default=None, help="price-history window (default from config)")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import analyze_holding
+
+        print(f"Analyzing {args.symbol.upper()} within {args.fund.upper()}…")
+        d = analyze_holding(args.fund, args.symbol, window=args.window)
+    except (core.FundAnalyzerError, ValueError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    _print_holding_detail(d)
+    return 0
+
+
+def _print_holding_detail(d: dict) -> None:
+    print(f"\n{d['symbol']} — {d.get('name') or ''}  ({d.get('sector') or 'n/a'})")
+    print(f"  weight in {d['fund_symbol']}: {_pctv(d.get('weight_in_fund'), signed=False)} · "
+          f"price {_num(d.get('price'))} · as of {d.get('as_of') or 'n/a'}")
+    if not d.get("analyzable"):
+        print("  No security-level analysis available for this line (non-equity / cash).")
+        return
+    print("\n  Analyst view (third-party opinion, backward-looking targets):")
+    print(f"    target {_num(d.get('target'))} ({d.get('target_stat') or 'n/a'}) · "
+          f"upside {_pctv(d.get('upside'))} · range {_num(d.get('target_low'))}–{_num(d.get('target_high'))} · "
+          f"{d.get('n_analysts') or 0} analysts" + (f" · flags {','.join(d['flags'])}" if d.get("flags") else ""))
+    print("\n  Sensitivity (past co-movement, not a forecast):")
+    print(f"    beta vs fund {_num(d.get('beta_to_fund'))} (R² {_num(d.get('r2_to_fund'))}) · "
+          f"beta vs {d.get('benchmark_symbol')} {_num(d.get('beta_to_benchmark'))} (R² {_num(d.get('r2_to_benchmark'))}) · "
+          f"volatility {_pctv(d.get('volatility_annual'), signed=False)}")
+    print(f"\n  Contribution to {d['fund_symbol']} over {d['window']}: {_pctv(d.get('contribution'))} "
+          f"(return {_pctv(d.get('window_return'))} × weight)")
+    if d.get("upside") is not None and d.get("contribution") is not None:
+        print(f"    backward vs forward: contributed {_pctv(d['contribution'])} (past {d['window']}) · "
+              f"analysts see {_pctv(d['upside'])} upside ahead")
+    if d.get("also_held_in"):
+        print(f"\n  Also held via: {', '.join(d['also_held_in'])} · "
+              f"combined exposure {_pctv(d.get('combined_exposure'), signed=False)}")
+    if d.get("fundamentals"):
+        f = d["fundamentals"]
+        print(f"\n  Fundamentals: P/E {_num(f.get('pe'))} · ROE {_num(f.get('roe'))} · "
+              f"net margin {_num(f.get('net_margin'))} · D/E {_num(f.get('debt_equity'))}")
+    elif d.get("fundamentals_note"):
+        print(f"\n  {d['fundamentals_note']}")
+    print()
+    for c in d.get("caveats", []):
+        print(f"  · {c}")
+
+
 def _attribution_main(argv: list[str]) -> int:
     """``python -m fund_analyzer attribution FUND [--window 1Y]`` — top
     contributors/detractors to the fund's PAST return (§6, descriptive)."""
@@ -447,6 +508,10 @@ def _attribution_main(argv: list[str]) -> int:
 
 def _pctv(v, signed=True):
     return "n/a" if v is None else f"{v * 100:{'+' if signed else ''}.1f}%"
+
+
+def _num(v, places=2):
+    return "n/a" if v is None else f"{v:.{places}f}"
 
 
 def _print_attribution(att: dict) -> None:

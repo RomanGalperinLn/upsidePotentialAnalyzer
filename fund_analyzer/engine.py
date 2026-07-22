@@ -715,6 +715,82 @@ def generate_report(
     }
 
 
+def analyze_holding(
+    fund: str,
+    symbol: str,
+    window: str | None = None,
+    *,
+    top_n_holdings: int = 25,
+    cross_fund: dict[str, Any] | None = None,
+    analysis: dict[str, Any] | None = None,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Compose the single-security detail view for ``symbol`` within ``fund`` (§3).
+
+    Reuses the holdings row (analyst/fundamentals verbatim → consistency), the
+    benchmark resolver, and the market provider's history; the composition is
+    pure. Pass a prior ``analysis`` dict to skip re-analyzing the fund. Expected
+    failures surface as :class:`ValueError`.
+    """
+    from . import benchmark as bench
+    from . import holding_detail as hd
+    from .providers.marketdata import MarketDataProvider
+
+    try:
+        ticker = normalize_ticker(fund)
+        target = normalize_ticker(symbol)
+    except FundAnalyzerError as exc:
+        raise ValueError(str(exc)) from exc
+
+    config = get_config()
+    win = str(window or getattr(config, "holding_detail_history_window", "1Y"))
+    freq = str(getattr(config, "return_frequency", "weekly"))
+    if analysis is None:
+        analysis = analyze_fund(ticker, top_n=top_n_holdings, max_workers=config.max_workers,
+                                record_history=False)
+    row = next((r for r in analysis.get("rows_ext", [])
+                if str(r.get("symbol", "")).upper() == target.upper()), None)
+    if row is None:
+        raise ValueError(f"{target} is not among {ticker}'s analyzed holdings")
+
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+
+    def _prices(sym):
+        if progress:
+            progress(1, 3, f"history {sym}")
+        return (market.get_price_history(sym) or {}).get("total_return")
+
+    symbol_prices = _prices(target)
+    fund_prices = _prices(ticker)
+    # benchmark for the fund (metadata resolve is enough to pick the proxy)
+    resolver_cfg = bench.ResolverConfig.from_config(config)
+    resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {},
+                               holdings=analysis.get("rows_ext"), config=resolver_cfg)
+    benchmark_symbol = resolution.primary
+    benchmark_prices = _prices(benchmark_symbol) if benchmark_symbol else None
+
+    # fundamentals only if a provider is configured (reuse — never fetch anew here)
+    fundamentals = None
+    fundamentals_configured = bool(resolve_fmp_key(config))
+    if fundamentals_configured:
+        try:
+            client = build_signals_client(config, cache)
+            if client is not None and hasattr(client, "get_fundamentals"):
+                fundamentals = client.get_fundamentals(target)
+        except Exception:  # noqa: BLE001 — fundamentals are optional
+            log.debug("fundamentals fetch failed for %s", target, exc_info=True)
+
+    detail = hd.compose_holding_detail(
+        row, fund_symbol=ticker, benchmark_symbol=benchmark_symbol, window=win, frequency=freq,
+        symbol_prices=symbol_prices, fund_prices=fund_prices, benchmark_prices=benchmark_prices,
+        as_of=(market.get_price_history(target) or {}).get("as_of"),
+        fundamentals=fundamentals, fundamentals_configured=fundamentals_configured,
+        cross_fund=cross_fund,
+    )
+    return detail.to_dict()
+
+
 def fund_attribution(
     fund: str,
     window: str | None = None,
