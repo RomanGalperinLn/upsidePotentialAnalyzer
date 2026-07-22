@@ -392,3 +392,35 @@ class TestStockReportEndpoints:
     def test_get_earnings_none_when_all_empty(self):
         client, _ = _client({})
         assert client.get_earnings("ZZZZ") is None
+
+    def test_get_key_metrics_merges_and_maps(self):
+        client, _ = _client({
+            "key-metrics": [{"enterpriseValue": 3.3e12, "evToEBITDA": 40.0,
+                             "freeCashFlowYield": 0.02, "currentRatio": 3.5, "date": "2024-06-30"}],
+            "ratios": [{"priceToEarningsRatio": 55.0, "priceToBookRatio": 45.0,
+                        "priceToSalesRatio": 30.0, "netProfitMargin": 0.45,
+                        "returnOnEquity": 0.90, "returnOnAssets": 0.40,
+                        "debtToEquityRatio": 0.20, "dividendYield": 0.0004}],
+        })
+        km = client.get_key_metrics("NVDA")
+        assert km["enterprise_value"] == 3.3e12 and km["ev_ebitda"] == 40.0
+        assert km["pe"] == 55.0 and km["pb"] == 45.0 and km["ps"] == 30.0
+        assert km["net_margin"] == 0.45 and km["roe"] == 0.90 and km["roa"] == 0.40
+        assert km["as_of"] == "2024-06-30"
+
+    def test_get_key_metrics_none_when_empty(self):
+        client, _ = _client({})
+        assert client.get_key_metrics("ZZZZ") is None
+
+    def test_get_dividends_recent_and_history(self):
+        client, _ = _client({"dividends": [
+            {"date": "2024-05-10", "dividend": 0.10, "frequency": "Quarterly"},
+            {"date": "2024-02-10", "dividend": 0.10},
+        ]})
+        div = client.get_dividends("AAPL")
+        assert div["ex_date"] == "2024-05-10" and div["last_dividend"] == 0.10
+        assert len(div["history"]) == 2
+
+    def test_get_dividends_none_for_non_payer(self):
+        client, _ = _client({})
+        assert client.get_dividends("BRK-B") is None
