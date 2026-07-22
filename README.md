@@ -763,6 +763,68 @@ and string.
 **Config keys:** `attribution_window` (1Y), `full_holdings_default_count` (25) /
 `full_holdings_coverage` (0.90), `holding_detail_history_window` (1Y).
 
+## CIO-class visual analytics (v8 — transparent, descriptive)
+
+Three analytics inspired by institutional CIO tools, but with the two things
+those tools omit: **transparency** (every plotted value traces to shown inputs;
+the v3 composite is reconstructable) and **descriptive framing** (axes and
+quadrants are labeled by metrics, never by verdicts — no "attractive"/"avoid"/
+"proposal"). Built entirely from data the engine already fetches; the only new
+call is the *benchmark ETF's* holdings through the existing issuer path.
+
+**1. Risk / return / correlation bubble map.** Each holding plotted at x =
+annualized volatility, y = realized total return over a labeled window **or**
+analyst upside (a toggle that keeps backward and forward distinct, each with its
+own caveat); bubble size = weight, colour = correlation to the fund (diverging
+legend). Top-N by weight are drawn; the tail aggregates into one grey "other"
+bubble; short-history holdings are excluded and disclosed; the fund and benchmark
+appear as reference points. Clicking a bubble opens that holding's detail.
+
+**2. Quality / risk matrix.** x = risk (volatility, or beta with a toggle),
+y = **the v3 composite percentile** — the transparent, reconstructable score,
+used verbatim (a regression pins matrix = v3). Quadrant gridlines at the medians;
+quadrant labels are metric-only ("higher composite · lower volatility"). Without
+FMP signals it degrades to the fundamentals sub-score, else hides cleanly with a
+"requires signals (FMP)" note — never a fake score. Click a point for the
+composite breakdown (transparency one click away).
+
+**3. Allocation vs benchmark + active share + fees.**
+
+```bash
+python -m fund_analyzer active ARTSX
+```
+
+Active weight per holding = w_fund − w_benchmark over the union (sector-aggregated
+too); **active share** = Σ|w_fund − w_benchmark| / 2 (0% = identical, 100% = no
+overlap) with a plain-language read (thresholds disclosed). Expense ratios for
+the fund and the benchmark ETF are shown side by side with a deterministic
+**fee-drag illustration** (the fee difference compounded over 10 years on
+$10,000, labeled an illustration, not a prediction). The panel is titled
+"Allocation vs benchmark" — weights are *shown, never proposed*; no rebalancing
+suggestion lives here (the v6 what-if is the only hypothetical-allocation
+surface). Coverage is honest: a top-10-only benchmark caveats or suppresses
+active share (`active_share_min_coverage`), the fund's unanalyzed tail counts as
+"not comparable" (not zero), cash/non-equity are excluded with disclosure, and
+both holdings as-of dates are shown.
+
+**In the report — better than an institutional PDF, made testable.** The v4
+report gains, after the sector section: an "Allocation vs benchmark" section
+(active share, sector over/underweight bar, top over/underweight tables, both
+as-of dates, coverage caveat), a "Costs" section (expense pairing + fee-drag +
+"the fee difference is a certain, compounding cost; most other figures are
+estimates"), a "Holdings: risk & return map", and a "Holdings: composite vs risk"
+(only when the composite exists). The dashboard leads with active share, the
+expense pairing, and the fee-drag one-liner. Every new metric is in the
+provenance table with source, as-of, and formula — **active share written out as
+Σ|w_fund − w_bench|/2, recomputable from the tables in the same document**. A
+pinned acceptance test (§4A.6) asserts one report contains the active-share
+formula, the fee pairing, a caveat in each new section, and **zero advisory
+phrases** — transparency-plus-honesty as the measurable edge.
+
+**Config keys:** `bubble_top_n` (30), `bubble_window` (defaults to
+`attribution_window`), `matrix_risk_axis` (`vol`|`beta`), `active_share_min_coverage`
+(0.90), `fee_drag_years` (10), `fee_drag_principal` (10000).
+
 ## Building the Windows app
 
 The desktop app packages into a double-click Windows executable with
