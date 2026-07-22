@@ -25,10 +25,34 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
 MIGRATIONS: dict[int, list[str]] = {
+    4: [
+        # Per-stock report snapshots (§4.2): one row per generated stock report,
+        # enough to diff the next run (target/price/composite/checklist deltas).
+        # The full payload rides along as JSON for forward-compatible fields.
+        """
+        CREATE TABLE IF NOT EXISTS stock_reports (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            ts_utc TEXT NOT NULL,
+            as_of TEXT,
+            price REAL,
+            target REAL,
+            upside REAL,
+            composite REAL,
+            percentile REAL,
+            n_analysts INTEGER,
+            dispersion REAL,
+            grades_json TEXT,
+            checklist_json TEXT,
+            snapshot_json TEXT NOT NULL
+        )
+        """,
+        "CREATE INDEX IF NOT EXISTS idx_stock_reports_symbol_ts ON stock_reports(symbol, ts_utc)",
+    ],
     3: [
         # v6 portfolios: a saved portfolio (name → parsed positions + as-of) and
         # a snapshot log joining the History machinery (value + stats over time).
@@ -458,5 +482,87 @@ def portfolio_snapshots(path: str | Path, name: str) -> list[dict[str, Any]]:
             (row["id"],),
         ).fetchall()
         return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+# --- per-stock report snapshots (§4.2) ---------------------------------------
+
+
+def record_stock_snapshot(path: str | Path, snapshot: dict[str, Any]) -> bool:
+    """Persist one per-stock report snapshot for later change tracking.
+
+    ``snapshot`` is the pure payload from
+    :func:`stock_checklist.snapshot_from_data` (symbol, as_of, price, target,
+    upside, composite, percentile, n_analysts, dispersion, grades, checklist).
+    Never raises — a missing/locked DB just means the next run shows
+    "no prior report on record" (§4.2 degradation contract).
+    """
+    import json
+
+    symbol = str(snapshot.get("symbol") or "").upper()
+    if not symbol:
+        return False
+    try:
+        conn = connect(path)
+    except Exception:
+        log.warning("history DB unavailable — stock snapshot not persisted", exc_info=True)
+        return False
+    try:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO stock_reports
+                    (symbol, ts_utc, as_of, price, target, upside, composite,
+                     percentile, n_analysts, dispersion, grades_json, checklist_json, snapshot_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (symbol, utc_now_iso(), snapshot.get("as_of"), snapshot.get("price"),
+                 snapshot.get("target"), snapshot.get("upside"), snapshot.get("composite"),
+                 snapshot.get("percentile"), snapshot.get("n_analysts"), snapshot.get("dispersion"),
+                 json.dumps(snapshot.get("grades") or {}),
+                 json.dumps(snapshot.get("checklist") or {}),
+                 json.dumps(snapshot)),
+            )
+        return True
+    except Exception:
+        log.warning("failed to persist stock snapshot for %s", symbol, exc_info=True)
+        return False
+    finally:
+        conn.close()
+
+
+def latest_stock_snapshot(
+    path: str | Path, symbol: str, *, before_ts: str | None = None
+) -> dict[str, Any] | None:
+    """Most recent stored snapshot for ``symbol`` (the full payload), or None.
+
+    ``before_ts`` (a stored ``ts_utc``) excludes rows at/after it, so a run can
+    diff against the previous report rather than the one it just wrote.
+    """
+    import json
+
+    try:
+        conn = connect(path)
+    except Exception:
+        return None
+    try:
+        if before_ts is not None:
+            row = conn.execute(
+                "SELECT snapshot_json, ts_utc FROM stock_reports WHERE symbol = ? AND ts_utc < ? "
+                "ORDER BY ts_utc DESC LIMIT 1", (symbol.upper(), before_ts),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT snapshot_json, ts_utc FROM stock_reports WHERE symbol = ? "
+                "ORDER BY ts_utc DESC LIMIT 1", (symbol.upper(),),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["snapshot_json"])
+        payload.setdefault("ts_utc", row["ts_utc"])
+        return payload
+    except Exception:
+        return None
     finally:
         conn.close()
