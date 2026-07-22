@@ -173,6 +173,43 @@ const MOCK = {
     } }), 300);
     return { ok: true, task_id: id, channel: "portfolio" };
   },
+  async start_holding_detail(fund, symbol) {
+    const id = ++_mockId;
+    const dates = []; const sym = []; const fnd = []; const bmk = [];
+    for (let i = 0; i < 52; i++) { dates.push(`2024-${String((i % 12) + 1).padStart(2, "0")}-01`);
+      sym.push(100 * (1 + i * 0.012)); fnd.push(100 * (1 + i * 0.006)); bmk.push(100 * (1 + i * 0.004)); }
+    setTimeout(() => mockPush("holding", id, { type: "done", data: {
+      symbol: symbol.toUpperCase(), name: symbol.toUpperCase() + " Corp", sector: "Technology",
+      weight_in_fund: 0.076, price: 200, as_of: "2024-01-01", fund_symbol: fund.toUpperCase(),
+      benchmark_symbol: "VTI", window: "1Y", analyzable: true,
+      target: 290, upside: 0.45, target_low: 240, target_high: 340, target_stat: "median",
+      n_analysts: 42, dispersion: 0.34, flags: ["wide-dispersion"],
+      forward_pe: 32.5, trailing_pe: 55, market_cap: 3.2e12, fundamentals: null,
+      fundamentals_note: "Fundamentals require a configured data provider (e.g. FMP); showing quote-level metrics only.",
+      beta_to_fund: 1.35, r2_to_fund: 0.78, beta_to_benchmark: 1.6, r2_to_benchmark: 0.62, volatility_annual: 0.42,
+      rebased: { dates, order: [symbol.toUpperCase(), fund.toUpperCase(), "VTI"],
+        [symbol.toUpperCase()]: sym, [fund.toUpperCase()]: fnd, VTI: bmk },
+      contribution: 0.062, window_return: 0.82, also_held_in: ["SPY", "VUG"], combined_exposure: 0.11,
+      caveats: ["Analyst price targets are third-party opinion (~12-month horizon), a screening signal only — not a valuation and not investment guidance.",
+        "Beta describes how this holding has moved relative to the fund/market in the past, not a forecast; a low R² means the reference explains little of its movement.",
+        "Historical contribution and price history are past performance and do not indicate future results."],
+    } }), 220);
+    return { ok: true, task_id: id, channel: "holding" };
+  },
+  async start_attribution(fund, opts) {
+    const id = ++_mockId; const w = (opts && opts.window) || "1Y";
+    const mk = (s, wt, r, up) => ({ symbol: s, name: s, weight: wt, window_return: r, contribution: wt * r, upside: up });
+    setTimeout(() => mockPush("attribution", id, { type: "done", data: {
+      fund: fund.toUpperCase(), window: w, as_of: "2024-01-01", analyzed_coverage: 0.5,
+      fund_window_return: 0.22,
+      contributor_label: `top contributors (past ${w})`, detractor_label: `top detractors (past ${w})`,
+      top_contributors: [mk("NVDA", 0.08, 0.82, -0.05), mk("MSFT", 0.08, 0.30, 0.12)],
+      top_detractors: [mk("INTC", 0.03, -0.25, 0.20), mk("PYPL", 0.02, -0.18, 0.15)],
+      residual: 0.02, excluded: [],
+      caveat: "First-order approximation: current weights applied to window returns (holdings-weight history is not available). Retrospective and past-performance only — contribution over a past window does not indicate future results or the quality of a holding.",
+    } }), 200);
+    return { ok: true, task_id: id, channel: "attribution" };
+  },
   async history_funds() { return { ok: true, data: ["QQQ", "SPY"] }; },
   async history_runs() { return { ok: true, data: [
     { ts_utc: "2026-06-01T10:00:00", blended_upside: 0.1, coverage: 0.4, depth_desc: "top 10" },

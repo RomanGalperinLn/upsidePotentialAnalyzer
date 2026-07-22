@@ -131,3 +131,54 @@ class TestFundamentalsAndCompliance:
     def test_cross_fund_context_passthrough(self):
         d = _detail(cross_fund={"funds": ["SPY", "VUG"], "combined_exposure": 0.12})
         assert d.also_held_in == ["SPY", "VUG"] and d.combined_exposure == 0.12
+
+
+# --- Phase 3 (§8.4): full-holdings show-more split -------------------------
+
+def _rows(n, base=0.10, step=0.003):
+    return [{"symbol": f"S{i}", "weight": max(base - i * step, 0.001), "quote_type": "EQUITY"}
+            for i in range(n)]
+
+
+class TestHoldingsSplit:
+    def test_default_count_split_and_tail_disclosure(self):
+        rows = _rows(40)
+        sp = hd.holdings_table_split(rows, default_count=25, total_holdings_count=352,
+                                     unanalyzed_tail=0.22)
+        assert sp["shown_count"] == 25 and sp["hidden_count"] == 15
+        assert sp["analyzed_count"] == 40
+        assert sp["unanalyzed_count"] == 352 - 40           # 312 more not analyzed
+        assert "312 more holdings not analyzed" in sp["coverage_note"]
+        assert "22%" in sp["coverage_note"]
+
+    def test_small_set_shows_all(self):
+        sp = hd.holdings_table_split(_rows(10), default_count=25)
+        assert sp["shown_count"] == 10 and sp["hidden_count"] == 0
+
+    def test_coverage_mode_reaches_threshold(self):
+        rows = [{"symbol": "A", "weight": 0.5}, {"symbol": "B", "weight": 0.3},
+                {"symbol": "C", "weight": 0.15}, {"symbol": "D", "weight": 0.05}]
+        sp = hd.holdings_table_split(rows, use_coverage=True, coverage=0.90)
+        # A+B+C = 0.95 ≥ 0.90 → 3 shown
+        assert sp["shown_count"] == 3 and sp["hidden_count"] == 1
+        assert sp["shown_weight"] == pytest.approx(0.95)
+
+    def test_weight_arithmetic_conserved(self):
+        rows = _rows(30)
+        sp = hd.holdings_table_split(rows, default_count=20)
+        assert sp["shown_weight"] + sp["hidden_weight"] == pytest.approx(
+            sum(r["weight"] for r in rows))
+
+    def test_analyzable_flags_non_equity_not_clickable(self):
+        rows = [{"symbol": "AAPL", "weight": 0.1, "quote_type": "EQUITY"},
+                {"symbol": "CASH", "weight": 0.05, "flags": ["non-equity"]},
+                {"symbol": "SHORT", "weight": -0.02, "quote_type": "EQUITY"}]
+        sp = hd.holdings_table_split(rows)
+        assert sp["analyzable"]["AAPL"] is True
+        assert sp["analyzable"]["CASH"] is False       # non-equity → not clickable
+        assert sp["analyzable"]["SHORT"] is False       # negative weight
+
+    def test_is_row_analyzable(self):
+        assert hd.is_row_analyzable({"symbol": "NVDA", "weight": 0.05, "quote_type": "EQUITY"})
+        assert not hd.is_row_analyzable({"symbol": "", "weight": 0.05})
+        assert not hd.is_row_analyzable({"symbol": "CASH", "flags": ["non-equity"]})

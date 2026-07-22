@@ -311,6 +311,32 @@ class Api:
 
         return self._run("compare", lambda _p: engine.compare_funds(fund_a, fund_b))
 
+    # -- Holding detail (click-through) + attribution (v7) -----------------
+
+    def start_holding_detail(self, fund: str, symbol: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Single-security detail composed from the fund's analysis. Channel
+        ``holding`` — a newer open supersedes an older one (the stale-view guard,
+        §3.7)."""
+        opts = opts or {}
+        from . import engine
+
+        def work(progress):
+            return engine.analyze_holding(fund, symbol, window=opts.get("window"),
+                                          cross_fund=opts.get("cross_fund"), progress=progress)
+
+        return self._run("holding", work)
+
+    def start_attribution(self, fund: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return attribution over a window. Channel ``attribution``."""
+        opts = opts or {}
+        from . import engine
+
+        def work(progress):
+            return engine.fund_attribution(fund, window=opts.get("window"),
+                                           top_n=int(opts.get("top_n", 5)), progress=progress)
+
+        return self._run("attribution", work)
+
     # -- Benchmark debug ("why this benchmark?") ---------------------------
 
     def start_benchmark_debug(self, ticker: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
