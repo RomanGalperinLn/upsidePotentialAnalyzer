@@ -45,8 +45,72 @@ export function destroyAll() {
 
 // Destroy just the holding-detail chart (modal close).
 export function destroyDetail() {
-  const c = registry.get("hd-chart");
-  if (c) { c.destroy(); registry.delete("hd-chart"); }
+  destroy("hd-chart");
+}
+
+// Destroy one chart by canvas id.
+export function destroy(canvasId) {
+  const c = registry.get(canvasId);
+  if (c) { c.destroy(); registry.delete(canvasId); }
+}
+
+// diverging correlation colour (−1 blue … 0 grey … +1 red)
+function corrColor(c) {
+  if (c == null) return "rgba(140,150,160,0.6)";
+  const t = Math.max(-1, Math.min(1, c));
+  return t >= 0 ? `rgba(${180 + t * 40}, ${100 - t * 60}, ${100 - t * 60}, 0.75)`
+                : `rgba(${90 + t * 40}, ${120}, ${200 + t * 40}, 0.75)`;
+}
+
+// Risk/return/correlation bubble map (§1). onPick(symbol) opens the holding.
+export function bubbleChart(canvasId, bubble, onPick) {
+  const t = theme();
+  const pts = (bubble.points || []).filter(p => p.volatility != null && p.y_value != null);
+  const data = pts.map(p => ({ x: p.volatility * 100, y: p.y_value * 100,
+    r: Math.max(5, Math.sqrt((p.weight || 0)) * 55), symbol: p.symbol, corr: p.correlation }));
+  const refs = [];
+  if (bubble.fund_point && bubble.fund_point.volatility != null && bubble.y_axis === "return")
+    refs.push({ x: bubble.fund_point.volatility * 100, y: bubble.fund_point.y_value * 100, r: 8, symbol: "FUND", corr: null });
+  if (bubble.benchmark_point && bubble.benchmark_point.volatility != null)
+    refs.push({ x: bubble.benchmark_point.volatility * 100, y: bubble.benchmark_point.y_value * 100, r: 8, symbol: bubble.benchmark_point.symbol, corr: null });
+  render(canvasId, {
+    type: "bubble",
+    data: { datasets: [
+      { label: "holdings", data, backgroundColor: data.map(d => corrColor(d.corr)), borderColor: "rgba(255,255,255,0.5)" },
+      { label: "fund / benchmark", data: refs, backgroundColor: t.ink, borderColor: "white" }] },
+    options: { ...base(t), onClick: (e, els) => {
+        if (els.length && onPick) { const d = data[els[0].index] || refs[els[0].index]; if (d && d.symbol && d.symbol !== "FUND") onPick(d.symbol); } },
+      plugins: { ...base(t).plugins, legend: { display: false },
+        tooltip: { callbacks: { label: c => { const d = c.raw; return `${d.symbol}: vol ${d.x.toFixed(1)}%, ${bubble.y_axis === "return" ? "ret" : "upside"} ${d.y.toFixed(1)}%` + (d.corr != null ? `, corr ${d.corr.toFixed(2)}` : ""); } } } },
+      scales: { x: { title: { display: true, text: "Annualized volatility %", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } },
+        y: { title: { display: true, text: bubble.y_axis === "return" ? "Return %" : "Analyst upside %", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } } } },
+  });
+}
+
+// Quality/risk matrix (§2): x=risk, y=composite percentile, quadrant medians.
+export function matrixChart(canvasId, matrix, onPick) {
+  const t = theme();
+  if (!matrix.available) { destroyDetail(); return; }
+  const isVol = matrix.risk_axis === "vol";
+  const pts = (matrix.points || []).filter(p => p.risk != null && p.composite_percentile != null);
+  const data = pts.map(p => ({ x: p.risk * (isVol ? 100 : 1), y: p.composite_percentile,
+    r: Math.max(5, Math.sqrt((p.weight || 0)) * 55), symbol: p.symbol }));
+  const rm = matrix.risk_median != null ? matrix.risk_median * (isVol ? 100 : 1) : null;
+  const cm = matrix.composite_median;
+  render(canvasId, {
+    type: "bubble",
+    data: { datasets: [{ label: "holdings", data, backgroundColor: "rgba(42,157,141,0.7)", borderColor: "white" }] },
+    options: { ...base(t), onClick: (e, els) => { if (els.length && onPick) { const d = data[els[0].index]; if (d) onPick(d.symbol); } },
+      plugins: { ...base(t).plugins, legend: { display: false },
+        tooltip: { callbacks: { label: c => `${c.raw.symbol}: ${isVol ? "vol" : "beta"} ${c.raw.x.toFixed(isVol ? 1 : 2)}, composite ${c.raw.y.toFixed(0)}` } } },
+      scales: { x: { title: { display: true, text: isVol ? "Volatility %" : "Beta", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } },
+        y: { min: 0, max: 100, title: { display: true, text: "Composite percentile", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } } } },
+    plugins: [{ id: "quadrants", afterDraw(chart) {
+      const { ctx, scales: { x, y } } = chart; ctx.save(); ctx.strokeStyle = t.dim; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+      if (rm != null) { ctx.beginPath(); ctx.moveTo(x.getPixelForValue(rm), y.top); ctx.lineTo(x.getPixelForValue(rm), y.bottom); ctx.stroke(); }
+      if (cm != null) { ctx.beginPath(); ctx.moveTo(x.left, y.getPixelForValue(cm)); ctx.lineTo(x.right, y.getPixelForValue(cm)); ctx.stroke(); }
+      ctx.restore(); } }],
+  });
 }
 
 // Rebased price history for the holding vs its fund and benchmark (§3.3).

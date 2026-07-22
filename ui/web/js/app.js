@@ -129,6 +129,14 @@ Views.analyze = {
     $("#an-pdf").addEventListener("click", () => exportReport(state.analyze?.fund, "pdf", $("#an-status")));
     $("#an-why").addEventListener("click", () => this.whyBenchmark());
     $("#attr-window").addEventListener("change", () => this.attribution());
+    // holdings-map controls (§1/§2)
+    $$("#an-maps button[data-map]").forEach(b => b.addEventListener("click", () => {
+      state.mapKind = b.dataset.map;
+      $$("#an-maps button[data-map]").forEach(x => x.classList.toggle("active", x === b));
+      $("#map-yaxis-field").style.visibility = state.mapKind === "bubble" ? "visible" : "hidden";
+      this.renderMap();
+    }));
+    $("#map-yaxis").addEventListener("change", () => this.visualAnalytics());
     // delegated: click / Enter / Space on an equity row opens its detail (§3)
     const open = e => { const tr = e.target.closest("tr.clickable"); if (tr && tr.dataset.symbol) openHolding(state.analyze.fund, tr.dataset.symbol); };
     $("#an-table").addEventListener("click", open);
@@ -199,6 +207,7 @@ Views.analyze = {
     // attribution panel (§2): compute for the current window
     $("#an-attribution").classList.remove("hidden");
     this.attribution();
+    this.visualAnalytics();               // bubble/matrix maps + allocation panel (§1/§2/§3)
   },
   renderTable(d) {
     const all = (d.rows_ext || []).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0));
@@ -246,6 +255,32 @@ Views.analyze = {
       onDone: a => { state.attribution = a; renderAttribution($("#attr-body"), a); status(st, ""); },
       onError: m => onErr(st, m),
     });
+  },
+  visualAnalytics() {
+    const fund = state.analyze?.fund; if (!fund) return;
+    state.mapKind = state.mapKind || "bubble";
+    $("#an-maps").classList.remove("hidden");
+    const st = $("#map-status"); status(st, "Building holdings maps…");
+    startTask("start_visual_analytics", [fund, { y_axis: $("#map-yaxis").value }], {
+      onProgress: m => status(st, `${m.label}…`),
+      onDone: v => { state.visual = v; status(st, ""); this.renderMap();
+        if (v.active) { $("#an-active").classList.remove("hidden"); renderActive($("#an-active-body"), v.active); } },
+      onError: m => onErr(st, m),
+    });
+  },
+  renderMap() {
+    const v = state.visual; if (!v) return;
+    const kind = state.mapKind || "bubble";
+    const pick = sym => openHolding(v.fund, sym);
+    if (kind === "matrix") {
+      const m = v.quality_matrix;
+      $("#map-caveat").textContent = m.available ? m.caveat : (m.reason || "unavailable");
+      if (m.available) charts.matrixChart("an-map-chart", m, pick);
+      else charts.destroy("an-map-chart");
+    } else {
+      $("#map-caveat").textContent = `${v.bubble_map.subtitle}. ${v.bubble_map.caveat}`;
+      charts.bubbleChart("an-map-chart", v.bubble_map, pick);
+    }
   },
   redraw() { if (state.analyze) charts.upsideChart("an-chart", state.analyze.rows_ext || []); },
 };
@@ -556,6 +591,31 @@ function renderAttribution(host, a) {
     `Backward (contribution, past ${a.window}) vs forward (analyst upside) shown side by side — neither is advice.`));
 }
 function cap(s) { return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
+
+// ---- allocation vs benchmark + fees panel (§3) -----------------------------
+function renderActive(host, a) {
+  host.innerHTML = "";
+  host.appendChild(el("div", "headline", a.summary_line));
+  if (a.active_share != null)
+    host.appendChild(el("div", "sub", `Active share ${fmt.pct(a.active_share)} — ${a.active_share_read} `
+      + `(0% = identical, 100% = no overlap).`));
+  const fd = a.fee_drag;
+  if (fd) host.appendChild(el("div", "caveat", fd.illustration_note));
+  const tbl = (title, items) => {
+    const w = el("div"); w.appendChild(el("h4", null, title));
+    const rows = items.slice(0, 10).map(x => { const tr = el("tr");
+      tr.appendChild(td(x.symbol, "l")); tr.appendChild(tdSigned(x.active_weight, 2));
+      tr.appendChild(td(fmt.pct(x.w_fund, 2), "col-lo")); tr.appendChild(td(fmt.pct(x.w_benchmark, 2), "col-lo")); return tr; });
+    w.appendChild(tableFromRows([{ label: "Symbol", cls: "l" }, { label: "Active (pp)" },
+      { label: "Fund", cls: "col-lo" }, { label: "Bench", cls: "col-lo" }], rows));
+    return w;
+  };
+  const split = el("div", "split");
+  split.appendChild(tbl("Top overweights", a.overweights || []));
+  split.appendChild(tbl("Top underweights", a.underweights || []));
+  host.appendChild(split);
+  (a.caveats || []).forEach(c => host.appendChild(el("div", "sub", c)));
+}
 
 // ---- holding detail modal (§3) ---------------------------------------------
 function initHoldingModal() {

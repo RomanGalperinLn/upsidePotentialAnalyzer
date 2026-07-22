@@ -73,6 +73,26 @@
           <div class="status" id="attr-status"></div>
           <div id="attr-body"></div>
         </div>
+        <!-- holdings risk/return + composite maps (§1/§2) -->
+        <div class="panel hidden" id="an-maps">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <div class="row" style="gap:var(--s-1)">
+              <button class="btn ghost small active" id="map-bubble" data-map="bubble">Risk / return</button>
+              <button class="btn ghost small" id="map-matrix" data-map="matrix">Composite / risk</button>
+            </div>
+            <div class="field" id="map-yaxis-field"><label>Y axis</label>
+              <select id="map-yaxis"><option value="return">Realized return (past)</option>
+                <option value="upside">Analyst upside (forward)</option></select></div>
+          </div>
+          <div class="status" id="map-status"></div>
+          <div class="caveat" id="map-caveat"></div>
+          <div class="chart-wrap" style="min-height:340px"><canvas id="an-map-chart"></canvas></div>
+        </div>
+        <!-- allocation vs benchmark + fees (§3) -->
+        <div class="panel hidden" id="an-active">
+          <h3 style="margin:0 0 var(--s-2)">Allocation vs benchmark</h3>
+          <div id="an-active-body"></div>
+        </div>
       </section>
 
       <!-- Compare -->
