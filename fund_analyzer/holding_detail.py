@@ -37,6 +37,42 @@ PAST_PERF_CAVEAT = (
 )
 
 
+def cross_fund_context(
+    symbol: str,
+    *,
+    current_fund: str,
+    session_funds: Mapping[str, Mapping[str, float]] | None = None,
+    portfolio_exposure: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """"You also hold this via [funds] — combined exposure X%" (§3.6, reuse-only).
+
+    ``portfolio_exposure`` is a look-through exposure entry for the symbol
+    (``{"total_weight", "sources": [{source, weight}]}``) from the v6/v2 math —
+    its ``total_weight`` is the genuine combined exposure. ``session_funds`` maps
+    other analyzed funds (this session) to their {symbol: weight} holdings; a
+    symbol appearing in them is listed (no fabricated combined number). Returns
+    None when the symbol is held only in ``current_fund``.
+    """
+    sym = symbol.upper()
+    funds: list[str] = []
+    combined: float | None = None
+    if portfolio_exposure:
+        combined = portfolio_exposure.get("total_weight")
+        for s in portfolio_exposure.get("sources", []) or []:
+            src = str(s.get("source"))
+            if src not in ("direct", current_fund.upper()) and src not in funds:
+                funds.append(src)
+    if session_funds:
+        for fund, holdings in session_funds.items():
+            if fund.upper() == current_fund.upper():
+                continue
+            if any(str(k).upper() == sym for k in holdings) and fund not in funds:
+                funds.append(fund)
+    if not funds and combined is None:
+        return None
+    return {"funds": funds, "combined_exposure": combined}
+
+
 def is_row_analyzable(row: Mapping[str, Any]) -> bool:
     """True if a holdings row supports a security-level detail view (§1.2/1.3):
     an equity line with a symbol and positive weight. Cash/derivative/negative

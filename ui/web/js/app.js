@@ -156,7 +156,8 @@ Views.analyze = {
     $("#an-run").disabled = true;
     startTask("start_analyze", [ticker, { mode: $("#an-mode").value }], {
       onProgress: m => status(st, `Fetching ${m.label} (${m.i}/${m.n})…`),
-      onDone: data => { $("#an-run").disabled = false; state.analyze = data; state.analyzeShowAll = false; this.render(data); status(st, `Done — ${data.fund}.`); },
+      onDone: data => { $("#an-run").disabled = false; state.analyze = data; state.analyzeShowAll = false;
+        rememberSessionFund(data); this.render(data); status(st, `Done — ${data.fund}.`); },
       onError: m => { $("#an-run").disabled = false; onErr(st, m); },
     });
   },
@@ -567,6 +568,17 @@ function initHoldingModal() {
   window.__closeHolding = close;
 }
 
+// session funds analyzed this run → cross-fund context (§3.6)
+const sessionFunds = {};   // fund -> {symbol: weight}
+function rememberSessionFund(d) {
+  sessionFunds[d.fund] = Object.fromEntries((d.rows_ext || []).filter(r => r.symbol).map(r => [r.symbol, r.weight]));
+}
+function crossFundFor(fund, symbol) {
+  const funds = Object.keys(sessionFunds).filter(f => f !== fund
+    && Object.keys(sessionFunds[f]).some(s => s.toUpperCase() === symbol.toUpperCase()));
+  return funds.length ? { funds, combined_exposure: null } : null;
+}
+
 function openHolding(fund, symbol) {
   const overlay = $("#holding-modal"), body = $("#hd-body");
   const window_ = (state.analyze && state.analyze.mode) || "1Y";
@@ -577,7 +589,7 @@ function openHolding(fund, symbol) {
   if (cached) { renderHoldingDetail(body, cached); return; }   // instant reopen
   body.innerHTML = `<div class="hd-head"><b>${symbol}</b></div><div class="status">Loading ${symbol}…</div>`;
   // start on the "holding" channel — a newer open supersedes this one (stale guard, §3.7)
-  startTask("start_holding_detail", [fund, symbol, {}], {
+  startTask("start_holding_detail", [fund, symbol, { cross_fund: crossFundFor(fund, symbol) }], {
     onProgress: m => { if (state.holdingOpen === symbol) body.querySelector(".status").textContent = `${m.label}…`; },
     onDone: d => {
       holdingCache.set(key, d);
