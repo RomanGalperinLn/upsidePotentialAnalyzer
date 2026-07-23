@@ -106,8 +106,12 @@ def build_stock_report(
 
     step(1, 8, f"Fetching quote for {symbol}")
     quotes = fetch_quotes([Holding(symbol, 1.0)], quote_provider)
-    quote = evaluate_quote(quotes[0]) if quotes else evaluate_quote(  # pragma: no cover
-        __import__("fund_analyzer.core", fromlist=["UpsideQuote"]).UpsideQuote(symbol=symbol))
+    if quotes:
+        quote = evaluate_quote(quotes[0])
+    else:  # pragma: no cover - defensive; fetch_quotes returns one per holding
+        from .core import UpsideQuote
+
+        quote = evaluate_quote(UpsideQuote(symbol=symbol))
 
     # -- profile (identity) + fund/ETF redirect ------------------------------
     profile = _safe(fmp_client, "get_profile", symbol) if has_fmp else None
