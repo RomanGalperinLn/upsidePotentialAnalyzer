@@ -185,6 +185,24 @@ export function overlapChart(canvasId, shared, fundA, fundB) {
   });
 }
 
+// Turnover over time (§5): annualized active turnover vs passive drift per
+// interval — manager action beside market movement.
+export function turnoverChart(canvasId, intervals) {
+  const t = theme();
+  const labels = intervals.map(it => it.interval_label || "");
+  const active = intervals.map(it =>
+    ((it.annualized ? it.active_turnover_annualized : it.active_turnover) || 0) * 100);
+  const passive = intervals.map(it => (it.passive_drift || 0) * 100);
+  render(canvasId, {
+    type: "bar",
+    data: { labels, datasets: [
+      { label: "active turnover (annualized)", data: active, backgroundColor: t.accent },
+      { label: "passive drift (market)", data: passive, backgroundColor: t.dim }] },
+    options: { ...base(t), scales: { ...base(t).scales,
+      y: { ...base(t).scales.y, title: { display: true, text: "% of portfolio weight", color: t.dim } } } },
+  });
+}
+
 // History time series of blended upside.
 export function historyChart(canvasId, runs) {
   const t = theme();

@@ -95,6 +95,27 @@ const MOCK = {
     setTimeout(() => mockPush("export", id, { type: "done", data: { symbol: sym, html_path: path } }), 120);
     return { ok: true, task_id: id, channel: "export" };
   },
+  async start_turnover(fund) {
+    const id = ++_mockId;
+    const latest = {
+      interval_label: "2026-01-01 → 2026-03-02 (60 days)",
+      depth_note: "depth: full holdings → full holdings", annualized: true,
+      active_turnover: 0.30, active_turnover_annualized: 1.825, passive_drift: 0.03,
+      stability: 0.78, entries: [{ symbol: "NVDA", weight: 0.05 }], exits: [{ symbol: "INTC", weight: 0.04 }],
+      entry_weight: 0.05, exit_weight: 0.04, unattributable_weight: 0,
+      top_increases: [{ symbol: "NVDA", active: 0.05 }, { symbol: "MSFT", active: 0.02 }],
+      top_decreases: [{ symbol: "INTC", active: -0.04 }, { symbol: "AAPL", active: -0.03 }],
+    };
+    const block = {
+      tier: "snapshot-derived", reported_ratio: 0.28, reported_read: "28% — approximately the equivalent of replacing about 28% of the portfolio per year",
+      reported_as_of: "2025-12-31", latest, intervals: [latest], insufficient_state: null,
+      conclusion: "Between 2026-01-01 and 2026-03-02, approximately 183% of the portfolio's weight changed beyond price movement (annualized), with 1 new position and 1 exit.",
+      methodology: "Active turnover is ½·Σ|active changeᵢ| … isolates manager trading from price movement.",
+    };
+    setTimeout(() => mockPush("turnover", id, { type: "progress", i: 2, n: 3, label: "Reading snapshots" }), 60);
+    setTimeout(() => mockPush("turnover", id, { type: "done", data: { fund: fund.toUpperCase(), turnover: block } }), 240);
+    return { ok: true, task_id: id, channel: "turnover" };
+  },
   async start_compare(a, b) {
     const id = ++_mockId;
     setTimeout(() => mockPush("compare", id, { type: "done", data: {

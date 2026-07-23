@@ -129,6 +129,7 @@ Views.analyze = {
     $("#an-pdf").addEventListener("click", () => exportReport(state.analyze?.fund, "pdf", $("#an-status")));
     $("#an-why").addEventListener("click", () => this.whyBenchmark());
     $("#attr-window").addEventListener("change", () => this.attribution());
+    $("#an-turnover-run").addEventListener("click", () => runTurnover(state.analyze?.fund));
     // holdings-map controls (§1/§2)
     $$("#an-maps button[data-map]").forEach(b => b.addEventListener("click", () => {
       state.mapKind = b.dataset.map;
@@ -212,6 +213,11 @@ Views.analyze = {
     $("#an-attribution").classList.remove("hidden");
     this.attribution();
     this.visualAnalytics();               // bubble/matrix maps + allocation panel (§1/§2/§3)
+    // turnover panel (§5): revealed, computed on demand (it re-analyzes + reads history)
+    $("#an-turnover").classList.remove("hidden");
+    $("#an-turnover-body").innerHTML = "";
+    $("#an-turnover-chartwrap").style.display = "none";
+    status($("#an-turnover-status"), "Click Compute to measure turnover & weight drift.");
   },
   renderTable(d) {
     const all = (d.rows_ext || []).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0));
@@ -763,6 +769,69 @@ async function exportReport(fund, format, statusNode) {
     },
     onError: m => onErr(statusNode, m),
   });
+}
+
+// ---- holdings changes & turnover (§5) --------------------------------------
+
+function runTurnover(fund) {
+  if (!fund) return;
+  const st = $("#an-turnover-status"), body = $("#an-turnover-body");
+  status(st, `Measuring turnover for ${fund.toUpperCase()}… (re-analyzes and reads snapshot history)`);
+  body.innerHTML = "";
+  $("#an-turnover-chartwrap").style.display = "none";
+  startTask("start_turnover", [fund, {}], {
+    onProgress: m => status(st, `${m.label}…`),
+    onDone: d => { status(st, ""); renderTurnover(body, d.turnover || {}); },
+    onError: m => status(st, fmt.errorHint(m.kind, m.error || "error"), true),
+  });
+}
+
+function renderTurnover(host, t) {
+  const pct = x => (x == null ? "n/a" : `${(x * 100).toFixed(1)}%`);
+  const rows = [];
+  const asOf = t.reported_as_of ? ` (as of ${t.reported_as_of})` : "";
+  rows.push(`<p><b>Reported annual turnover:</b> ${t.reported_read || "not reported"}${asOf}.</p>`);
+
+  if (t.tier === "snapshot-derived" && t.latest) {
+    const lt = t.latest;
+    const atv = lt.annualized ? lt.active_turnover_annualized : lt.active_turnover;
+    rows.push(`<p class="sub">Interval: ${lt.interval_label} · ${lt.depth_note}</p>`);
+    rows.push(`<div class="grid">
+      ${metric(pct(atv), "Active turnover (annualized)", "manager trading, beyond price")}
+      ${metric(pct(lt.passive_drift), "Passive drift", "market movement alone")}
+      ${metric(lt.stability == null ? "n/a" : lt.stability.toFixed(2), "Weight persisted", "prior weight still held")}
+      ${metric(`${(lt.entries || []).length} / ${(lt.exits || []).length}`, "Entries / exits",
+               `+${pct(lt.entry_weight)} / −${pct(lt.exit_weight)}`)}
+    </div>`);
+    if (lt.unattributable_weight) rows.push(`<p class="caveat">Unattributable: ${pct(lt.unattributable_weight)} of prior weight lacked interval price data — excluded from the split.</p>`);
+    rows.push(turnoverMovesTable("Largest active increases", lt.top_increases || [], pct));
+    rows.push(turnoverMovesTable("Largest active decreases", lt.top_decreases || [], pct));
+    rows.push(`<p>${t.conclusion || ""}</p>`);
+  } else {
+    rows.push(`<p class="sub">${t.insufficient_state || ""}</p>`);
+  }
+  rows.push(`<div class="caveat">${t.methodology || ""}</div>`);
+  host.innerHTML = rows.join("");
+  // entries/exits/top-moves click through to holding detail (§5)
+  host.querySelectorAll("tr.clickable[data-symbol]").forEach(tr =>
+    tr.addEventListener("click", () => openHolding(state.analyze.fund, tr.dataset.symbol)));
+  // live turnover-over-time chart (active vs passive per interval)
+  const usable = (t.intervals || []).filter(it => !it.skipped && it.active_turnover != null);
+  if (usable.length) {
+    $("#an-turnover-chartwrap").style.display = "";
+    charts.turnoverChart("an-turnover-chart", usable);
+  }
+}
+
+function turnoverMovesTable(title, moves, pct) {
+  if (!moves.length) return "";
+  const body = moves.map(m =>
+    `<tr class="clickable" data-symbol="${m.symbol}"><td>${m.symbol}</td><td class="num">${pct(m.active)}</td></tr>`).join("");
+  return `<table class="mini"><thead><tr><th>${title}</th><th>Active Δ</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
+function metric(value, label, ctx) {
+  return `<div class="metric"><span class="value">${value}</span><span class="label">${label}</span>${ctx ? `<span class="ctx">${ctx}</span>` : ""}</div>`;
 }
 
 // ---- per-stock report (§11) -----------------------------------------------

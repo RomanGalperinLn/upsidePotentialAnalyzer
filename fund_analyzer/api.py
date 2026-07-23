@@ -350,6 +350,17 @@ class Api:
 
         return self._run("attribution", work)
 
+    def start_turnover(self, fund: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Turnover & weight-drift block for a fund (§5). Channel ``turnover``."""
+        opts = opts or {}
+        from . import engine
+
+        def work(progress):
+            return engine.compute_fund_turnover(fund, top_n=int(opts.get("top", 10)),
+                                                progress=progress)
+
+        return self._run("turnover", work)
+
     # -- Benchmark debug ("why this benchmark?") ---------------------------
 
     def start_benchmark_debug(self, ticker: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:

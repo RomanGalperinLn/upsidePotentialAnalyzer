@@ -94,6 +94,17 @@
           <h3 style="margin:0 0 var(--s-2)">Allocation vs benchmark</h3>
           <div id="an-active-body"></div>
         </div>
+        <!-- holdings changes & turnover (§5) -->
+        <div class="panel hidden" id="an-turnover">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <h3 style="margin:0">Holdings changes &amp; turnover</h3>
+            <button class="btn ghost small" id="an-turnover-run">Compute</button>
+          </div>
+          <p class="lead" style="margin:var(--s-1) 0">Turnover (manager trading) and weight drift (position-size change), separating manager action from market movement. Descriptive only.</p>
+          <div class="status" id="an-turnover-status"></div>
+          <div id="an-turnover-body"></div>
+          <div class="chart-wrap" id="an-turnover-chartwrap" style="min-height:260px;display:none"><canvas id="an-turnover-chart"></canvas></div>
+        </div>
       </section>
 
       <!-- Compare -->
