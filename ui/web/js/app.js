@@ -144,6 +144,10 @@ Views.analyze = {
       if ((e.key === "Enter" || e.key === " ") && e.target.closest("tr.clickable")) { e.preventDefault(); open(e); }
     });
     initHoldingModal();
+    // per-stock report (§11): direct ticker field + export
+    $("#st-run").addEventListener("click", () => runStockReport($("#st-ticker").value.trim()));
+    $("#st-ticker").addEventListener("keydown", e => { if (e.key === "Enter") runStockReport($("#st-ticker").value.trim()); });
+    $("#st-export").addEventListener("click", () => exportStock(state.stockSymbol, "both", $("#st-status")));
   },
   whyBenchmark() {
     const ticker = (state.analyze?.fund || $("#an-ticker").value).trim();
@@ -664,6 +668,13 @@ function renderHoldingDetail(body, d) {
   const head = el("div", "hd-head");
   head.innerHTML = `<b>${d.symbol}</b> <span class="sub">${d.name || ""}</span>`
     + `<span class="pill">${d.sector || "—"}</span>`;
+  const stockBtn = el("button", "btn ghost small", "Export stock report");
+  stockBtn.style.marginLeft = "8px";
+  stockBtn.addEventListener("click", () => {
+    switchTab("stock"); $("#st-ticker").value = d.symbol;
+    $("#holding-modal").classList.add("hidden"); runStockReport(d.symbol);
+  });
+  head.appendChild(stockBtn);
   body.appendChild(head);
   body.appendChild(el("div", "sub", `weight in ${d.fund_symbol} ${fmt.pct(d.weight_in_fund, 2)} · `
     + `price ${fmt.money(d.price)} · as of ${d.as_of || "n/a"}`));
@@ -753,5 +764,46 @@ async function exportReport(fund, format, statusNode) {
     onError: m => onErr(statusNode, m),
   });
 }
+
+// ---- per-stock report (§11) -----------------------------------------------
+
+function runStockReport(ticker) {
+  if (!ticker) return;
+  const st = $("#st-status"), host = $("#st-host"), exp = $("#st-export");
+  exp.disabled = true; host.style.display = "none";
+  status(st, `Building stock report for ${ticker.toUpperCase()}…`);
+  startTask("stock_report", [ticker], {
+    onProgress: m => status(st, `${m.label}…`),
+    onDone: d => {
+      if (d.redirect) {           // fund/ETF entered → switch to the fund report
+        status(st, d.reason || "Redirecting to the fund report…");
+        switchTab("analyze"); $("#an-ticker").value = d.ticker; $("#an-run").click();
+        return;
+      }
+      state.stockSymbol = d.symbol; state.stockHtml = d.html;
+      host.srcdoc = d.html; host.style.display = "block"; exp.disabled = false;
+      status(st, d.degraded ? "Reduced report — no data-provider (FMP) key configured." : "");
+    },
+    onError: m => status(st, fmt.errorHint(m.kind, m.error || "error"), true),
+  });
+}
+
+async function exportStock(symbol, format, node) {
+  if (!symbol) return;
+  const dlg = await call("save_dialog", `${symbol}_stock_report.html`);
+  if (!dlg || !dlg.ok || !dlg.data) return;
+  status(node, "Exporting…");
+  startTask("start_stock_export", [symbol, format, dlg.data], {
+    onProgress: m => status(node, `${m.label}…`),
+    onDone: w => {
+      const path = w.html_path || (w.pdf && (w.pdf.path || w.pdf.html_path));
+      status(node, path ? `Written to ${path}.` : "Export complete.");
+      if (path) call("open_path", path);
+    },
+    onError: m => status(node, fmt.errorHint(m.kind, m.error || "error"), true),
+  });
+}
+
+window.runStockReport = runStockReport;   // used by the holding-detail button
 
 window.addEventListener("DOMContentLoaded", boot);

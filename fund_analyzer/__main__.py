@@ -732,6 +732,85 @@ def _report_main(argv: list[str]) -> int:
         return 1
 
 
+def _stock_report_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer stock-report TICKER [--out ...]`` — the compact,
+    exportable per-stock analysis report (§11). Descriptive, never advice."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer stock-report",
+        description="Per-stock analysis report (identity, transparent evaluation, "
+                    "checklist, peers, fundamentals, technicals) — not advice or a rating.")
+    parser.add_argument("ticker", help="an equity ticker, e.g. NVDA")
+    parser.add_argument("--out", default=None, help="output path (extension picks the format)")
+    parser.add_argument("--format", choices=["html", "pdf", "both"], default="html")
+    parser.add_argument("--window", default="1Y", help="price-history window (default 1Y)")
+    parser.add_argument("--pdf-engine", default="auto", dest="pdf_engine")
+    parser.add_argument("--open", action="store_true", dest="open_after")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from . import paths
+        from .stock_engine import generate_stock_report
+
+        print(f"Building stock report for {args.ticker.upper()} — this fetches market data…")
+        outcome = generate_stock_report(
+            args.ticker, window=args.window, history_db=str(paths.history_db_path()),
+            progress=(lambda i, n, label: print(f"  [{i}/{n}] {label}", flush=True))
+            if args.verbose else None)
+        if outcome.get("kind") == "redirect":
+            print(f"{outcome['reason']}\nRun:  python -m fund_analyzer report {outcome['ticker']}")
+            return 2
+        if outcome.get("degraded"):
+            print("Note: no FMP key configured — a reduced report was produced "
+                  "(Yahoo price + analyst targets only).")
+
+        html_text = outcome["html"]
+        want_html = args.format in ("html", "both")
+        want_pdf = args.format in ("pdf", "both")
+        base = args.out
+        stem = (base.rsplit(".", 1)[0] if base else None) or outcome["filename_html"].rsplit(".", 1)[0]
+        html_path = base if (base and base.lower().endswith(".html")) else stem + ".html"
+        pdf_path = base if (base and base.lower().endswith(".pdf")) else stem + ".pdf"
+
+        opened = None
+        if want_html or not want_pdf:
+            with open(html_path, "w", encoding="utf-8") as handle:
+                handle.write(html_text)
+            print(f"Report written to {html_path}")
+            opened = html_path
+        if want_pdf:
+            from .engine import write_report_pdf
+
+            result = write_report_pdf(html_text, pdf_path, engine=args.pdf_engine)
+            if result.ok and result.path:
+                print(f"PDF written to {result.path} (engine: {result.engine})")
+                opened = result.path
+            elif result.ok and result.html_path:
+                print(f"PDF engine unavailable — HTML written to {result.html_path}")
+                opened = result.html_path
+            else:
+                print(f"PDF export failed: {result.reason}", file=sys.stderr)
+                return 1
+        if args.open_after and opened:
+            import webbrowser
+
+            webbrowser.open(f"file://{os.path.abspath(opened)}")
+        return 0
+    except (ValueError, core.FundAnalyzerError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("Interrupted.", file=sys.stderr)
+        return 130
+    except Exception as exc:  # noqa: BLE001
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Unexpected error: {exc} (re-run with --verbose)", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the CLI; returns the process exit code."""
     argv = list(sys.argv[1:]) if argv is None else list(argv)
@@ -741,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
         return _screen_main(argv[1:])
     if argv and argv[0] == "report":
         return _report_main(argv[1:])
+    if argv and argv[0] == "stock-report":
+        return _stock_report_main(argv[1:])
     if argv and argv[0] == "benchmark-debug":
         return _benchmark_debug_main(argv[1:])
     if argv and argv[0] == "portfolio":

@@ -25,6 +25,7 @@
         <button data-tab="signals"><span class="ico">⚡</span><span class="label">Signals</span></button>
         <button data-tab="screener"><span class="ico">▦</span><span class="label">Screener</span></button>
         <button data-tab="portfolio"><span class="ico">◫</span><span class="label">Portfolio</span></button>
+        <button data-tab="stock"><span class="ico">◈</span><span class="label">Stock</span></button>
       </nav>
       <div class="spacer"></div>
       <button id="theme-toggle" class="theme-toggle" title="Toggle theme">
@@ -188,6 +189,17 @@
         <div id="pf-named"></div>
         <div class="panel hidden" id="pf-whatif"></div>
         <div id="pf-lookthrough"></div>
+      </section>
+
+      <section class="view" id="view-stock">
+        <div class="controls">
+          <div class="field"><label>Ticker</label><input type="text" id="st-ticker" placeholder="NVDA" autocomplete="off" /></div>
+          <div class="field"><label>&nbsp;</label><button class="btn" id="st-run">Build stock report</button></div>
+          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="st-export" disabled>Export HTML/PDF</button></div>
+        </div>
+        <p class="muted small">A compact, exportable per-stock report — identity, a transparent (non-rating) evaluation, checklist, peers, fundamentals, and technicals. Descriptive only, never advice. A fund/ETF ticker redirects to the fund report.</p>
+        <div class="status" id="st-status"></div>
+        <iframe id="st-host" title="Stock report" style="width:100%;height:70vh;border:1px solid var(--border,#ccc);border-radius:8px;background:#fff;display:none"></iframe>
       </section>
 
     </main>

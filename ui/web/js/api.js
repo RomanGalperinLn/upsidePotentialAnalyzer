@@ -78,6 +78,23 @@ const MOCK = {
     setTimeout(() => { mockPush("analyze", id, { type: "done", data: this._analysis(ticker) }); }, 220);
     return { ok: true, task_id: id, channel: "analyze" };
   },
+  async stock_report(ticker) {
+    const id = ++_mockId; const sym = (ticker || "").toUpperCase();
+    const fund = ["SPY", "QQQ", "VTI", "VOO", "IWM"].includes(sym);
+    setTimeout(() => mockPush("stock_report", id, { type: "progress", i: 1, n: 8, label: `Fetching ${sym}` }), 60);
+    setTimeout(() => mockPush("stock_report", id, { type: "done", data: fund
+      ? { redirect: true, to: "fund", ticker: sym, reason: `${sym} is a fund/ETF; showing the fund report instead.` }
+      : { kind: "stock", symbol: sym, degraded: false,
+          html: `<!DOCTYPE html><html><body style="font:14px system-ui;padding:24px">`
+            + `<h1>${sym} — stock report (mock)</h1><p>Transparent evaluation, checklist, peers, `
+            + `fundamentals, technicals, glossary. Descriptive only — not advice or a rating.</p></body></html>` } }), 260);
+    return { ok: true, task_id: id, channel: "stock_report" };
+  },
+  async start_stock_export(sym, fmt, path) {
+    const id = ++_mockId;
+    setTimeout(() => mockPush("export", id, { type: "done", data: { symbol: sym, html_path: path } }), 120);
+    return { ok: true, task_id: id, channel: "export" };
+  },
   async start_compare(a, b) {
     const id = ++_mockId;
     setTimeout(() => mockPush("compare", id, { type: "done", data: {
