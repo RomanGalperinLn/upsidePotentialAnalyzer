@@ -1,0 +1,89 @@
+{
+  "_schema": {
+    "description": "Researched benchmark mapping (Layer 1/2 target). Region is the top axis, resolved BEFORE size/style. Each equity cell carries a `primary` proxy (default family) and an `alt` (the other family), plus human index names. `benchmark_family` (russell|sp) selects primary vs alt for US cells. Config `benchmark_matrix` deep-merges over this.",
+    "families": "US active funds overwhelmingly benchmark the Russell family, so Russell is `primary` and S&P is `alt`. Set benchmark_family='sp' to swap.",
+    "proxy_gap": "true means no exact single-ETF proxy for the stated index (e.g. Russell 2500 SMID); the proxy is an approximation and PROXY_GAP is flagged."
+  },
+
+  "us": {
+    "large": {
+      "value":  {"primary": "IWD", "alt": "IVE", "name": "Russell 1000 Value",  "alt_name": "S&P 500 Value",  "candidates": ["VTV", "SCHV"]},
+      "blend":  {"primary": "SPY", "alt": "IVV", "name": "S&P 500",             "alt_name": "S&P 500 (IVV)",  "candidates": ["IWB", "VV", "SCHX", "DIA"]},
+      "growth": {"primary": "IWF", "alt": "IVW", "name": "Russell 1000 Growth", "alt_name": "S&P 500 Growth", "candidates": ["VUG", "SCHG"]}
+    },
+    "mid": {
+      "value":  {"primary": "IWS", "alt": "IJJ", "name": "Russell Midcap Value",  "alt_name": "S&P MidCap 400 Value",  "candidates": ["VOE"]},
+      "blend":  {"primary": "IWR", "alt": "IJH", "name": "Russell Midcap",        "alt_name": "S&P MidCap 400",        "candidates": ["VO", "SCHM"]},
+      "growth": {"primary": "IWP", "alt": "IJK", "name": "Russell Midcap Growth", "alt_name": "S&P MidCap 400 Growth", "candidates": ["VOT"]}
+    },
+    "small": {
+      "value":  {"primary": "IWN", "alt": "IJS", "name": "Russell 2000 Value",  "alt_name": "S&P SmallCap 600 Value",  "candidates": ["VBR"]},
+      "blend":  {"primary": "IWM", "alt": "IJR", "name": "Russell 2000",        "alt_name": "S&P SmallCap 600",        "candidates": ["VB", "SCHA"]},
+      "growth": {"primary": "IWO", "alt": "IJT", "name": "Russell 2000 Growth", "alt_name": "S&P SmallCap 600 Growth", "candidates": ["VBK"]}
+    },
+    "micro": {
+      "blend":  {"primary": "IWC", "alt": "IWC", "name": "Russell Microcap", "note": "thin liquidity"}
+    },
+    "smid": {
+      "blend":  {"primary": "VXF", "alt": "VXF", "name": "S&P Completion (Russell 2500 proxy)", "proxy_gap": true, "candidates": ["IWM", "IWR"], "note": "no liquid single-ETF Russell 2500 proxy exists; VXF (extended market) is the closest, IWM+IWR bracket it"}
+    },
+    "total_market": {
+      "blend":  {"primary": "VTI", "alt": "ITOT", "name": "CRSP US Total Market", "alt_name": "S&P Total Market"}
+    },
+    "equal_weight": {
+      "blend":  {"primary": "RSP", "alt": "RSP", "name": "S&P 500 Equal Weight"}
+    }
+  },
+
+  "intl": {
+    "ex_us_total": {
+      "value":  {"primary": "ACWX", "alt": "EFV", "name": "MSCI ACWI ex USA", "candidates": ["VXUS", "IXUS", "EFV", "EFA"]},
+      "blend":  {"primary": "ACWX", "alt": "VXUS", "name": "MSCI ACWI ex USA", "candidates": ["VXUS", "IXUS", "EFA", "IEFA"]},
+      "growth": {"primary": "ACWX", "alt": "EFG", "name": "MSCI ACWI ex USA", "candidates": ["VXUS", "IXUS", "EFG", "EFA"]}
+    },
+    "developed_large": {
+      "value":  {"primary": "EFV", "alt": "EFV", "name": "MSCI EAFE Value"},
+      "blend":  {"primary": "EFA", "alt": "IEFA", "name": "MSCI EAFE", "alt_name": "MSCI EAFE (IEFA)"},
+      "growth": {"primary": "EFG", "alt": "EFG", "name": "MSCI EAFE Growth"}
+    },
+    "emerging": {
+      "blend":  {"primary": "IEMG", "alt": "VWO", "name": "MSCI Emerging Markets", "candidates": ["EEM", "VWO"]}
+    },
+    "small": {
+      "blend":  {"primary": "SCZ", "alt": "VSS", "name": "MSCI EAFE Small Cap", "candidates": ["VSS", "GWX"]}
+    },
+    "europe": {"blend": {"primary": "VGK", "alt": "VGK", "name": "FTSE Developed Europe All Cap"}},
+    "japan":  {"blend": {"primary": "EWJ", "alt": "EWJ", "name": "MSCI Japan"}},
+    "china":  {"blend": {"primary": "MCHI", "alt": "MCHI", "name": "MSCI China"}},
+    "asia":   {"blend": {"primary": "AAXJ", "alt": "AAXJ", "name": "MSCI All Country Asia ex Japan"}},
+    "latam":  {"blend": {"primary": "ILF", "alt": "ILF", "name": "S&P Latin America 40"}}
+  },
+
+  "global": {
+    "value":  {"primary": "ACWI", "alt": "VT", "name": "MSCI ACWI", "candidates": ["VT"]},
+    "blend":  {"primary": "ACWI", "alt": "VT", "name": "MSCI ACWI", "candidates": ["VT"]},
+    "growth": {"primary": "ACWI", "alt": "VT", "name": "MSCI ACWI", "candidates": ["VT"]}
+  },
+
+  "sector": {
+    "technology":            {"proxy": "XLK",  "name": "Technology Select Sector"},
+    "financial_services":    {"proxy": "XLF",  "name": "Financials Select Sector"},
+    "healthcare":            {"proxy": "XLV",  "name": "Health Care Select Sector"},
+    "energy":                {"proxy": "XLE",  "name": "Energy Select Sector"},
+    "industrials":           {"proxy": "XLI",  "name": "Industrials Select Sector"},
+    "consumer_cyclical":     {"proxy": "XLY",  "name": "Consumer Discretionary Select Sector"},
+    "consumer_defensive":    {"proxy": "XLP",  "name": "Consumer Staples Select Sector"},
+    "basic_materials":       {"proxy": "XLB",  "name": "Materials Select Sector"},
+    "utilities":             {"proxy": "XLU",  "name": "Utilities Select Sector"},
+    "communication_services":{"proxy": "XLC",  "name": "Communication Services Select Sector"},
+    "real_estate":           {"proxy": "VNQ",  "name": "MSCI US Investable Real Estate", "alt": "XLRE"}
+  },
+
+  "bond": {"proxy": "AGG", "name": "US Aggregate Bond (Bloomberg US Agg)"},
+
+  "anchors": {
+    "us":     {"proxy": "VTI",  "name": "CRSP US Total Market"},
+    "intl":   {"proxy": "ACWX", "name": "MSCI ACWI ex USA"},
+    "global": {"proxy": "ACWI", "name": "MSCI ACWI"}
+  }
+}
