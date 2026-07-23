@@ -490,3 +490,89 @@ def chart_active_sectors(sector_active: list, dpi: int = DEFAULT_DPI) -> str:
     axes.set_xlabel("Active weight vs benchmark (pp)", color=INK, fontsize=9)
     return _finish(figure, axes, "Sector allocation vs benchmark",
                    "positive = overweight, negative = underweight", dpi)
+
+
+# --- turnover & weight-drift charts (§4) -------------------------------------
+
+#: Neutral accent for "market did this" bars, kept distinct from POSITIVE/NEGATIVE.
+_PASSIVE = "#8a94a6"
+_ACTIVE = "#3d5a80"
+
+
+def chart_turnover_over_time(intervals: list, dpi: int = DEFAULT_DPI) -> str:
+    """(a) Annualized active turnover per interval with the passive-drift bar
+    beside it — visually separating manager action from market movement (§4a)."""
+    usable = [it for it in (intervals or [])
+              if not it.get("skipped") and it.get("active_turnover") is not None]
+    if not usable:
+        return placeholder("Turnover over time",
+                           "no comparable snapshot intervals yet", dpi)
+    figure, axes = _new_figure(9.0, 4.2)
+    n = len(usable)
+    idx = list(range(n))
+    active = [((it.get("active_turnover_annualized") if it.get("annualized")
+                else it.get("active_turnover")) or 0.0) * 100 for it in usable]
+    passive = [((it.get("passive_drift") or 0.0)) * 100 for it in usable]
+    width = 0.4
+    axes.bar([i - width / 2 for i in idx], active, width, color=_ACTIVE,
+             label="active turnover (annualized)")
+    axes.bar([i + width / 2 for i in idx], passive, width, color=_PASSIVE,
+             label="passive drift (market)")
+    axes.set_xticks(idx)
+    axes.set_xticklabels([it.get("interval_label", "") for it in usable],
+                         rotation=30, ha="right", fontsize=7)
+    axes.set_ylabel("% of portfolio weight", color=INK, fontsize=9)
+    axes.legend(fontsize=8, frameon=False)
+    return _finish(figure, axes, "Turnover over time (manager action vs market)",
+                   "active = manager trading; passive = price drift alone", dpi)
+
+
+def chart_weight_change_tornado(interval: dict, dpi: int = DEFAULT_DPI) -> str:
+    """(b) Top active increases/decreases for the most recent interval, colored
+    by direction; entries/exits marked (§4b)."""
+    if not interval or interval.get("skipped"):
+        return placeholder("Largest active weight changes",
+                           "no comparable interval to chart", dpi)
+    ups = interval.get("top_increases") or []
+    downs = interval.get("top_decreases") or []
+    rows = list(downs) + list(reversed(ups))          # most-negative at bottom
+    if not rows:
+        return placeholder("Largest active weight changes", "no active changes", dpi)
+    entries = {e["symbol"] for e in (interval.get("entries") or [])}
+    exits = {e["symbol"] for e in (interval.get("exits") or [])}
+    figure, axes = _new_figure(8.4, max(3.0, 0.42 * len(rows)))
+    vals = [r["active"] * 100 for r in rows]
+    labels = []
+    for r in rows:
+        mark = " (new)" if r["symbol"] in entries else (" (exit)" if r["symbol"] in exits else "")
+        labels.append(r["symbol"] + mark)
+    colors = [POSITIVE if v >= 0 else NEGATIVE for v in vals]
+    axes.barh(range(len(rows)), vals, color=colors, alpha=0.85)
+    axes.set_yticks(range(len(rows)))
+    axes.set_yticklabels(labels, fontsize=8)
+    axes.axvline(0, color=INK, linewidth=0.8)
+    axes.set_xlabel("Active weight change (pp, beyond price movement)", color=INK, fontsize=9)
+    return _finish(figure, axes, f"Largest active weight changes — {interval.get('interval_label','')}",
+                   "positive = added by the manager, negative = trimmed; (new)/(exit) marked", dpi)
+
+
+def chart_weight_history(series: list, top_symbols: list, dpi: int = DEFAULT_DPI) -> str:
+    """(c) Stacked weight history of the top holdings across snapshots (≥3), else
+    a clean placeholder (§4c). ``series`` = [{as_of, weights:{sym:w}}, ...]."""
+    if not series or len(series) < 3 or not top_symbols:
+        return placeholder("Weight history",
+                           "weight history needs at least three snapshots", dpi)
+    figure, axes = _new_figure(9.0, 4.4)
+    dates = [s.get("as_of") or "?" for s in series]
+    x = list(range(len(series)))
+    bottom = [0.0] * len(series)
+    for sym in top_symbols:
+        vals = [(s.get("weights") or {}).get(sym, 0.0) * 100 for s in series]
+        axes.bar(x, vals, bottom=bottom, label=sym, color=series_color(sym), width=0.6)
+        bottom = [b + v for b, v in zip(bottom, vals)]
+    axes.set_xticks(x)
+    axes.set_xticklabels(dates, rotation=30, ha="right", fontsize=7)
+    axes.set_ylabel("weight (%)", color=INK, fontsize=9)
+    axes.legend(fontsize=7, frameon=False, ncol=2)
+    return _finish(figure, axes, "Top-holdings weight history",
+                   "stacked weights of the largest holdings across stored snapshots", dpi)
