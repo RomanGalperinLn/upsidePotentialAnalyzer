@@ -113,6 +113,8 @@ def _render_global_eval(rep: Mapping[str, Any]) -> list[str]:
     ev = rep["evaluation"]
     out = ["<section class='geval'>", "<h2>Global Evaluation</h2>",
            f"<p class='headline'>{_esc(ev['headline'])}</p>",
+           f"<p class='muted'>Headline metric: {_esc(ev['percentile_label'])} "
+           f"(a transparent percentile, not a rating).</p>",
            f"<p class='muted'>{_esc(ev['note'])}</p>",
            "<table class='dims'><thead><tr><th>Dimension</th><th>Score</th>"
            "<th>Inputs (raw)</th></tr></thead><tbody>"]

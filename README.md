@@ -825,6 +825,81 @@ phrases** — transparency-plus-honesty as the measurable edge.
 `attribution_window`), `matrix_risk_axis` (`vol`|`beta`), `active_share_min_coverage`
 (0.90), `fee_drag_years` (10), `fee_drag_principal` (10000).
 
+## Per-stock analysis report (v9 — transparent, never a stock tip)
+
+The stock-level companion to the fund report: enter an equity ticker (or click
+**Export stock report** from a holding's detail) and get a compact, exportable
+HTML/PDF report for that one security.
+
+```bash
+python -m fund_analyzer stock-report NVDA                 # → NVDA_YYYY-MM-DD_stock_report.html
+python -m fund_analyzer stock-report NVDA --format both --out ~/nvda   # HTML + PDF
+```
+
+In the desktop app, the **Stock** tab has a direct ticker field, and every
+equity row's detail modal has an **Export stock report** button. Enter a
+fund/ETF ticker and it **redirects to the fund report** instead.
+
+**Sections (compact, 3–5 pages):**
+
+1. **Identity** — name, base64-embedded logo (monogram fallback on a 404 —
+   never a broken image, never an external URL), a neutral generated one-liner,
+   and the provider blurb *only when it is banned-phrase-clean*, with a
+   nominative-use note.
+2. **Global Evaluation** — a transparent ~6-dimension summary (analyst,
+   valuation-vs-peers, quality, risk, momentum/technical, ownership) with every
+   **raw input on show**. The headline is the v3 composite **percentile among
+   sector peers within coverage** — deliberately *not* a star/letter/verdict
+   rating. This transparency is the differentiator versus black-box scores.
+3. **Key Points** — at most six deterministic, templated bullets ordered by
+   materiality (largest deviations from peer medians / benchmark first). Every
+   bullet's numbers appear elsewhere in the report.
+4. **Checklist + changes since last report** — factual met / not-met / n-a
+   against **disclosed, configurable thresholds** ("configurable descriptive
+   checks, not a scoring system or recommendation"), plus SQLite-snapshot deltas
+   (target $/%, price, percentile drift, consensus-mix shift, flipped statuses).
+5. **Comparison & sector** — rebased chart vs the resolved market benchmark and
+   the sector ETF, beta/R²/correlation, and a peer table with a **peer-median**
+   column (median over available cells, count shown; ADR peers flagged;
+   selection method disclosed).
+6. **Fundamentals & key figures** — the full figure list (market cap, EV, P/E
+   TTM+fwd, PEG, P/B, P/S, EV/EBITDA, margins, ROE/ROA, D/E, current ratio, FCF
+   yield, growth, dividend, beta, 52-week position, …), all n/a-safe;
+   negative-earnings multiples show **n/a**. Plus a 5-year revenue/EPS earnings
+   block and valuation-vs-own-history.
+7. **Technical analysis** — SMA 50/200, RSI(14), MACD state, 12-1 momentum,
+   52-week position, volatility — strictly descriptive ("trades 4% below its
+   200-day average"), with the standing note that indicators describe past price.
+8. **5-year history** — rebased total return vs benchmark and sector, a drawdown
+   mini-chart, dividend-adjusted basis stated; short histories are truncated and
+   disclosed.
+9. **Dividends & ownership** — yield/payout/streak/ex-date (or an explicit
+   non-payer note); insider net + institutional QoQ with their lag caveats.
+10. **Provenance & glossary** — every block's source/as-of/formula, and an
+    auto-generated glossary that collects a plain-language definition for *every
+    metric the report actually shows* (two-way synced — no orphans either way).
+
+**Consistency guarantee:** the report's target, upside, beta, and composite for
+a symbol equal the holding-detail and fund-table values for the same symbol —
+they come from the same quote, the same `analytics.regress`, and the same
+`core.score_holdings`.
+
+**Without an FMP key** the report degrades gracefully: Yahoo price and analyst
+targets stay intact, the FMP-only blocks (profile, peers, earnings, extended
+fundamentals, insider/institutional) show a "requires a data provider" note, and
+**nothing is fabricated**.
+
+**Config keys (`stock_checklist`):** `min_analysts` (5), `min_roe` (0.10),
+`max_debt_equity` (1.0), `max_dispersion` (0.30), `min_revenue_growth` (0.0),
+`min_eps` (0.0). `min_*` criteria use ≥, `max_*` use ≤, the strict-positivity
+checks (earnings, growth, price vs 200-day) use >; the comparator is shown next
+to each threshold on the page.
+
+**Compliance:** the Global Evaluation is never a rating; the checklist never says
+buy/sell; the report states no price target of its own and makes no prediction.
+A banned-phrase test runs over the full rendered document (exempting only the
+fixed advice-*negating* disclaimer/checklist boilerplate).
+
 ## Building the Windows app
 
 The desktop app packages into a double-click Windows executable with
