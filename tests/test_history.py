@@ -279,3 +279,57 @@ class TestHistoryDisplay:
 def test_sqlite3_module_available_for_frozen_build():
     """The PyInstaller build must ship sqlite3 (stdlib, but verify import)."""
     assert sqlite3.sqlite_version_info >= (3, 0)
+
+
+class TestTurnoverSchemaV5:
+    """Phase 1 (turnover): depth signal columns + v4→v5 migration."""
+
+    def _result(self, fund="QQQ", full=True, count=100, as_of="2026-01-01"):
+        return {"fund": fund, "holdings_source": "issuer", "depth_desc": "full holdings",
+                "holdings_as_of": as_of, "hhi": 0.1, "effective_n": 10.0,
+                "holdings_full": full, "total_holdings_count": count,
+                "rows_ext": [{"symbol": "NVDA", "weight": 0.08, "price": 200.0, "flags": []},
+                             {"symbol": "AAPL", "weight": 0.07, "price": 180.0, "flags": []}]}
+
+    def test_fresh_db_is_v5_with_depth_columns(self, tmp_path):
+        conn = history.connect(tmp_path / "h.db")
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == history.SCHEMA_VERSION >= 5
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        conn.close()
+        assert {"holdings_full", "total_holdings_count"} <= cols
+
+    def test_record_and_read_depth_signal(self, tmp_path):
+        db = tmp_path / "h.db"
+        history.record_run(db, self._result(), ts_utc="2026-01-01T00:00:00Z")
+        r = history.runs_for_fund(db, "QQQ")[-1]
+        assert r.holdings_full == 1 and r.total_holdings_count == 100
+        assert r.holdings_as_of == "2026-01-01"
+
+    def test_migration_v4_to_v5_preserves_rows(self, monkeypatch, tmp_path):
+        db = tmp_path / "h.db"
+        # Build the DB at v4 and insert a v4-era row with the v4 column set
+        # (record_run in production only ever runs post-migration, so a raw
+        # insert is the faithful "pre-existing row" the migration must keep).
+        monkeypatch.setattr(history, "SCHEMA_VERSION", 4)
+        conn = history.connect(db)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert "holdings_full" not in {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        conn.execute("INSERT INTO runs (ts_utc, fund, holdings_as_of) VALUES (?,?,?)",
+                     ("2025-01-01T00:00:00Z", "SPY", "2025-01-01"))
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(history, "SCHEMA_VERSION", 5)
+        conn = history.connect(db)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        conn.close()
+        assert {"holdings_full", "total_holdings_count"} <= cols
+        rows = history.runs_for_fund(db, "SPY")
+        assert rows and rows[0].holdings_full is None  # old row: new cols default NULL
+
+    def test_holdings_full_none_when_unknown(self, tmp_path):
+        db = tmp_path / "h.db"
+        history.record_run(db, {"fund": "QQQ", "rows_ext": [{"symbol": "X", "weight": 1.0}]})
+        r = history.runs_for_fund(db, "QQQ")[-1]
+        assert r.holdings_full is None       # not fabricated to 0/1

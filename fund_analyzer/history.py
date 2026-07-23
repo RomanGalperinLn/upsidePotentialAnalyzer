@@ -25,10 +25,17 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
 MIGRATIONS: dict[int, list[str]] = {
+    5: [
+        # Turnover/weight-drift needs a clean DEPTH signal per run so the depth
+        # guard (top-10 vs full-holdings) never fabricates entries/exits from a
+        # depth change alone. depth_desc is free text; these are structured.
+        "ALTER TABLE runs ADD COLUMN holdings_full INTEGER",
+        "ALTER TABLE runs ADD COLUMN total_holdings_count INTEGER",
+    ],
     4: [
         # Per-stock report snapshots (§4.2): one row per generated stock report,
         # enough to diff the next run (target/price/composite/checklist deltas).
@@ -237,8 +244,8 @@ def record_run(
                 INSERT INTO runs (ts_utc, fund, provider, depth_desc,
                                   target_source, target_stat, blended_upside,
                                   coverage, top_n_weight, holdings_as_of,
-                                  hhi, effective_n)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  hhi, effective_n, holdings_full, total_holdings_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     ts_utc if ts_utc is not None else utc_now_iso(),
@@ -253,6 +260,8 @@ def record_run(
                     result.get("holdings_as_of"),
                     result.get("hhi"),
                     result.get("effective_n"),
+                    (1 if result.get("holdings_full") else 0) if result.get("holdings_full") is not None else None,
+                    result.get("total_holdings_count"),
                 ),
             )
             run_id = int(cursor.lastrowid)
@@ -309,6 +318,8 @@ class RunSummary:
     holdings_as_of: str | None
     hhi: float | None
     effective_n: float | None
+    holdings_full: int | None = None
+    total_holdings_count: int | None = None
 
 
 def list_funds(path: str | Path) -> list[str]:
@@ -337,7 +348,8 @@ def runs_for_fund(path: str | Path, fund: str) -> list[RunSummary]:
         rows = conn.execute(
             """
             SELECT id, ts_utc, fund, blended_upside, coverage, top_n_weight,
-                   depth_desc, holdings_as_of, hhi, effective_n
+                   depth_desc, holdings_as_of, hhi, effective_n,
+                   holdings_full, total_holdings_count
             FROM runs WHERE fund = ? ORDER BY ts_utc ASC, id ASC
             """,
             (fund,),
