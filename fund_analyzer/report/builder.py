@@ -90,9 +90,13 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
     history = dict(bundle.get("history") or {})
 
     charts.reset_palette()
+    from .. import data_quality as _dq
+
     result: dict[str, Any] = {
         "fund": fund,
         "fund_name": meta.get("name"),
+        "data_quality": _dq.assess(
+            analysis, resolution=bundle.get("benchmark_resolution"), meta=meta).to_dict(),
         "generated_at": bundle.get("generated_at"),
         "window": window,
         "frequency": frequency,
@@ -505,8 +509,11 @@ def _render_dashboard(data: Mapping[str, Any]) -> list[str]:
     turnover = data.get("turnover") or {}
     if turnover.get("dashboard_line"):
         turnover_line = f"<div class='dashline'>Turnover — {_esc(turnover['dashboard_line'])}</div>"
+    dq = (data.get("data_quality") or {}).get("line")
+    dq_line = (f"<div class='dataquality'>ⓘ {_esc(dq)}</div>") if dq else ""
     return [
         "<h2 id='dashboard' class='section'>Executive dashboard</h2>",
+        dq_line,
         f"<div class='grid'>{''.join(cards)}</div>",
         turnover_line,
         warnings,
