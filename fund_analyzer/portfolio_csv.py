@@ -97,10 +97,28 @@ def _sniff_delimiter(sample: str) -> str:
 
 
 def _rows(text: str) -> list[list[str]]:
+    from .security import MAX_CSV_COLS, MAX_CSV_FIELD, MAX_CSV_ROWS, UnsafeInputError
+
     text = text.lstrip("﻿")                 # strip UTF-8 BOM
     delim = _sniff_delimiter(text[:4096])
+    # Bound per-field memory (T3): the csv module otherwise allows 128 KB fields.
+    try:
+        csv.field_size_limit(MAX_CSV_FIELD)
+    except (OverflowError, ValueError):  # pragma: no cover
+        pass
     reader = csv.reader(io.StringIO(text), delimiter=delim)
-    return [row for row in reader if any(str(c).strip() for c in row)]  # drop blank lines
+    out: list[list[str]] = []
+    for row in reader:
+        if len(row) > MAX_CSV_COLS:
+            raise UnsafeInputError(
+                f"CSV row has too many columns ({len(row)} > {MAX_CSV_COLS}).")
+        if any(str(c).strip() for c in row):     # drop blank lines
+            out.append(row)
+            if len(out) > MAX_CSV_ROWS:
+                raise UnsafeInputError(
+                    f"CSV has too many rows (> {MAX_CSV_ROWS}). A holdings file "
+                    "should be far smaller.")
+    return out
 
 
 def _match_header(row: list[str]) -> dict[str, int] | None:
@@ -221,6 +239,9 @@ def parse_portfolio_csv(text: str) -> ParsedPortfolio:
     Aggregates multiple lots of the same ticker (summing shares, weighted-average
     cost, keeping lot detail); flags cash and short rows; carries everything.
     """
+    from .security import check_csv_size
+
+    check_csv_size(text)                     # T3: reject over-size payloads first
     rows = _rows(text)
     if not rows:
         return ParsedPortfolio("A", [], warnings=["empty file"])

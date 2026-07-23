@@ -1294,7 +1294,9 @@ def default_report_filename(fund: str, extension: str = "html") -> str:
     """``{FUND}_{YYYY-MM-DD}_report.{ext}`` (§14.1 / PDF §2)."""
     import datetime as _dt
 
-    return f"{fund}_{_dt.date.today().isoformat()}_report.{extension}"
+    from .security import safe_filename
+
+    return f"{safe_filename(fund, default='FUND')}_{_dt.date.today().isoformat()}_report.{extension}"
 
 
 def write_report_pdf(html: str, pdf_path: str, engine: str | None = None):

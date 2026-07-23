@@ -1,0 +1,7 @@
+[tool.pytest.ini_options]
+# The `security` marker groups the regression tests for the hardening controls
+# (T1/T3/T5). `pytest -m security` runs them as one command; the every-push CI
+# job runs both the full suite and this marker so a control cannot silently decay.
+markers = [
+    "security: threat-model regression tests (ticker allowlist, CSV-injection guard, log redaction, export safety)",
+]
