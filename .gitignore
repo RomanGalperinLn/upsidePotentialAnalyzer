@@ -5,3 +5,15 @@ __pycache__/
 .venv/
 .DS_Store
 *.egg-info/
+
+# --- secrets (T1): never commit the operator's FMP key ----------------------
+# The runtime config lives in the per-user app-data dir, not the repo, but guard
+# against a stray copy landing here. Ship config.example.json (placeholders) instead.
+config.json
+*config.json
+!config.example.json
+.env
+*.env
+secrets.json
+*.key
+*.pem

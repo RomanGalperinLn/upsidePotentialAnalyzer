@@ -1,0 +1,51 @@
+name: security
+
+# The enforcement half of the security controls (T1 + T4). Code-level controls
+# (ticker allowlist, CSV-injection guard, log redaction, export escaping) are
+# tested by `pytest -m security` inside the main ci.yml clean-clone gate; this
+# workflow adds the two checks that need external tooling / full history.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secret-scan:
+    # T1: fail on any secret-shaped content in the diff OR anywhere in history.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0            # gitleaks scans the FULL history, not just HEAD
+      - name: gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  dependency-audit:
+    # T4: fail on any KNOWN-vulnerable dependency, except the one documented,
+    # unreachable, no-in-constraint-fix advisory (curl_cffi SSRF via yfinance's
+    # <0.14 pin — see requirements.txt / SECURITY.md). Any NEW vuln fails here.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: python -m pip install --upgrade pip pip-audit
+      - name: pip-audit (project requirements only)
+        # Documented, tracked exceptions (both in SECURITY.md):
+        #   PYSEC-2026-2431 — curl_cffi SSRF, unreachable (fixed Yahoo/FMP URLs +
+        #     allowlisted tickers), no in-constraint fix (yfinance pins <0.14).
+        #   PYSEC-2026-1845 — pytest, a TEST-ONLY dependency: a test-runner CVE
+        #     is never shipped and never touches the key or user data at runtime.
+        # Any OTHER known-vulnerable dependency fails this job.
+        run: >
+          pip-audit -r requirements.txt --progress-spinner off
+          --ignore-vuln PYSEC-2026-2431
+          --ignore-vuln PYSEC-2026-1845

@@ -2,6 +2,14 @@
 # yfinance breaks periodically when Yahoo changes endpoints; unpinned installs
 # are the usual cause of sudden failures. Developed and live-schema-verified
 # against exactly this version (2026-07-18).
+# NOTE (T4/security): yfinance 1.2.0 hard-pins curl_cffi<0.14, which locks in
+# curl_cffi 0.13.0 — flagged by PYSEC-2026-2431 (SSRF, CWE-918; fixed in 0.15.0,
+# unreachable within this pin). Accepted with mitigation: the SSRF needs an
+# attacker-controlled request URL, but this app only fetches FIXED Yahoo/FMP
+# endpoints with allowlisted tickers (security.sanitize_ticker), so the surface
+# is not reachable via user input. Tracked by the pip-audit CI gate (which
+# ignores exactly this advisory) and Dependabot, so the eventual yfinance bump
+# that allows curl_cffi>=0.15 is surfaced automatically. See SECURITY.md.
 yfinance==1.2.0
 
 # --- Web UI (pywebview, primary) --------------------------------------------
@@ -10,24 +18,24 @@ yfinance==1.2.0
 # pythonnet (the WebView2 .NET loader); on macOS pyobjc; on Linux it needs the
 # system PyGObject/WebKitGTK. bottle + proxy_tools are pywebview's own deps
 # (the PyInstaller spec names them as hiddenimports).
-pywebview>=6.2
+pywebview>=6.2,<7
 
 # --- Desktop GUI (customtkinter, legacy fallback) ---------------------------
 # The pre-migration desktop UI, kept as the WebView2-less fallback (§9.5).
 customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
-matplotlib>=3.8        # embedded chart via TkAgg; also renders report/export PNGs
+matplotlib>=3.8,<4        # embedded chart via TkAgg; also renders report/export PNGs
 
 # --- v2: issuer full-holdings files ------------------------------------------
-openpyxl>=3.1          # SSGA/SPDR publish holdings as XLSX (also in the spec)
+openpyxl>=3.1,<4          # SSGA/SPDR publish holdings as XLSX (also in the spec)
 
 # --- v6: portfolio analysis (Markowitz/CAPM) ---------------------------------
 # numpy/pandas arrive with matplotlib/yfinance but the portfolio math uses them
 # directly, so they are declared. scipy powers the constrained frontier/tangency
 # optimizer (SLSQP) — NOT cvxpy (heavy compiled solvers) and NOT scikit-learn
 # (Ledoit-Wolf shrinkage is implemented in-house). See the spec's collect_all.
-numpy>=1.24
-pandas>=2.0
-scipy>=1.10
+numpy>=1.24,<3
+pandas>=2.0,<3
+scipy>=1.10,<2
 
 # --- v6: direct PDF export ---------------------------------------------------
 # WeasyPrint renders the report HTML → PDF offline. IMPORTANT: it depends on
@@ -35,12 +43,12 @@ scipy>=1.10
 # they need the GTK runtime, on macOS `brew install pango`, on Linux the
 # libpango/cairo packages. The app degrades to browser print when they are
 # absent, so this dependency is effectively optional at runtime.
-weasyprint>=60
+weasyprint>=60,<70
 # playwright is NOT listed: the higher-fidelity Chromium engine is opt-in and
 # downloads ~150 MB. Install it yourself to use --pdf-engine playwright.
 
 # --- Test-only (offline suite: `python -m pytest`) --------------------------
-pytest>=8.0
+pytest>=8.0,<9
 
 # Build-only (Windows packaging) is installed separately by build.bat / CI:
 #   pip install pyinstaller

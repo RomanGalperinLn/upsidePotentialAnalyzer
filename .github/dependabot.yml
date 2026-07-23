@@ -1,0 +1,21 @@
+# Automated dependency-update PRs (T4). Surfaces security bumps the hard pins
+# would otherwise hide — notably a future yfinance release that lifts the
+# curl_cffi<0.14 cap so the SSRF-fixed curl_cffi>=0.15 becomes reachable.
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels: ["dependencies", "security"]
+    # Group the low-risk patch/minor bumps so they don't spam; majors come solo.
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+    labels: ["dependencies", "ci"]

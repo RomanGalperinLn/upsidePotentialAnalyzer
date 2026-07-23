@@ -36,6 +36,9 @@ jobs:
       - name: Offline test suite (no network; GUI smoke deselected)
         run: python -m pytest -q --ignore=tests/test_gui_smoke.py
 
+      - name: Security regression suite (T1/T3/T5 controls)
+        run: python -m pytest -m security -q
+
       # A test that writes into the tracked tree (a leaked mutation, a fixture
       # written to the repo) is a real defect — the audit caught exactly this.
       - name: Working tree must be clean after the suite
