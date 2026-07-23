@@ -190,7 +190,9 @@ Views.analyze = {
      ["Source", (d.holdings_source || "").split(" ")[0], d.holdings_as_of ? `as of ${d.holdings_as_of}` : ""]]
      .forEach(([k, v, c]) => { const m = el("div", "metric"); m.innerHTML = `<span class="v">${v}</span><span class="k">${k}</span><span class="c">${c || ""}</span>`; $("#an-cards").appendChild(m); });
     const caveat = mode && mode.caveat ? `<div class="caveat">${mode.caveat}</div>` : "";
-    $("#an-warnings").innerHTML = (d.warnings || []).map(w => `<div class="warn">⚠ ${w}</div>`).join("") + caveat;
+    const dq = d.data_quality && d.data_quality.line
+      ? `<div class="dataquality${d.data_quality.all_ok ? "" : " degraded"}">ⓘ ${d.data_quality.line}</div>` : "";
+    $("#an-warnings").innerHTML = dq + (d.warnings || []).map(w => `<div class="warn">⚠ ${w}</div>`).join("") + caveat;
     // table
     const rows = (d.rows_ext || []).map(r => {
       const tr = el("tr");

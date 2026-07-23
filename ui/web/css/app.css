@@ -99,6 +99,10 @@ label.check { display: inline-flex; gap: var(--s-2); align-items: center;
   padding: var(--s-2) var(--s-3); border-radius: var(--r-1); font-size: var(--t-sm);
   margin-top: var(--s-2); }
 .caveat { color: var(--ink-faint); font-size: var(--t-xs); font-style: italic; margin-top: var(--s-3); }
+.dataquality { color: var(--ink-dim); font-size: var(--t-xs); background: var(--panel);
+  border: 1px solid var(--border); border-radius: var(--r-1); padding: var(--s-2) var(--s-3);
+  margin-top: var(--s-2); }
+.dataquality.degraded { border-left: 3px solid var(--warn); }
 
 /* ---- the split: table left, chart right; stacks when narrow ---- */
 .split { display: grid; gap: var(--s-4); margin-top: var(--s-5);

@@ -64,6 +64,8 @@ const MOCK = {
       fund: ticker.toUpperCase(), holdings_source: "issuer file (mock)", holdings_as_of: "2026-07-17",
       blended_upside: 0.18, coverage: 0.45, top_n_weight: 0.5, unanalyzed_tail: 0.5,
       effective_n: 6.4, hhi: 0.14, rows_ext, warnings: [], target_stats_used: ["median"],
+      data_quality: { line: "Based on top 8 of ~100 holdings (50% of fund weight) · as of 2026-07-17 (issuer).", all_ok: false,
+        facts: [{ key: "basis", label: "Holdings basis", value: "top 8 of ~100 holdings (50% of fund weight)", ok: false }] },
       modes: {
         analyst: { key: "analyst", directional: true, blended: 0.18, caveat: "" },
         valuation: { key: "valuation", directional: true, blended: 0.11, caveat: "Valuation-implied upside from forward P/E reversion (mock)." },

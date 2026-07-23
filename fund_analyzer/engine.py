@@ -1566,7 +1566,7 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
         }
         for r in report.rows
     ]
-    return {
+    result: dict[str, Any] = {
         # v1 contract — never rename or remove
         "fund": report.fund,
         "rows": rows,
@@ -1608,3 +1608,9 @@ def report_to_result(report: FundReport) -> dict[str, Any]:
             else None
         ),
     }
+    # Data-quality confidence line (basis + freshness; the report path adds the
+    # category + benchmark-validation facts once those are resolved).
+    from . import data_quality as _dq
+
+    result["data_quality"] = _dq.assess(result).to_dict()
+    return result
