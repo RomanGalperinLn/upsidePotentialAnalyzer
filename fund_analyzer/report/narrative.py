@@ -31,6 +31,12 @@ BANNED_PHRASES: tuple[str, ...] = (
     "expect to gain", "poised", "set to", "target price implies gains",
     "good investment", "bad investment", "strong buy", "we advise",
     "advisable", "prudent", "safe bet", "sure thing", "guaranteed",
+    # audit F-11: retail-facing verdict vocabulary the original list missed.
+    # NOTE: "conviction" is deliberately NOT here — the app uses "low-conviction
+    # target" / "high-conviction names" as a neutral signal-strength descriptor.
+    "compelling", "must own", "must-own", "no-brainer",
+    "no brainer", "back up the truck", "table pounder", "table-pounder",
+    "slam dunk", "screaming", "can't lose", "cannot lose", "pounding the table",
 )
 
 _BANNED_RE = re.compile(
