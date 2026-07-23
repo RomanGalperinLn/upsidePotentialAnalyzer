@@ -141,6 +141,14 @@ class Config:
             "min_eps": 0.0,
         }
     )
+    # --- turnover & weight-drift analytics ----------------------------------
+    #: Min days between two snapshots to compute turnover (below → noise from
+    #: stale-file republication; the interval is skipped with a reason).
+    turnover_min_interval_days: int = 20
+    turnover_annualize: bool = True             # ×365/Δdays, always labeled
+    turnover_top_moves: int = 10                # top active increases/decreases shown
+    weight_history_top_n: int = 8               # holdings in the stacked weight-history chart
+    turnover_require_same_depth: bool = True    # mixed depth → skip (vs overlap-restrict)
 
 
 _RAW_KEYS = {
@@ -199,6 +207,11 @@ _RAW_KEYS = {
     "full_holdings_coverage",
     "holding_detail_history_window",
     "stock_checklist",
+    "turnover_min_interval_days",
+    "turnover_annualize",
+    "turnover_top_moves",
+    "weight_history_top_n",
+    "turnover_require_same_depth",
 }
 
 

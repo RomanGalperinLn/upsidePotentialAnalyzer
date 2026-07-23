@@ -158,3 +158,160 @@ def test_reported_read_is_banned_phrase_clean():
     for r in (None, 0.0, 0.25, 1.0, 2.5):
         assert check_compliance(tn.reported_turnover_read(r)) == []
     assert check_compliance(tn.insufficient_history_state(20, 1)) == []
+
+
+# --- Phase 4: per-interval metrics -------------------------------------------
+
+def _snap(as_of, holdings, full=True, count=None):
+    return tn.Snapshot(as_of=as_of, holdings=holdings, full=full,
+                       count=count if count is not None else len(holdings))
+
+
+def test_annualization_labeled_and_scaled():
+    """§9.3: a 30-day interval scales by 365/30 and carries its label."""
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.5})
+    end = _snap("2026-01-31", {"A": 0.2, "B": 0.8})     # 30 days; flat prices
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0},
+                                      min_interval_days=20, annualize=True)
+    assert not it.skipped
+    assert _approx(it.active_turnover, 0.3)              # ½·(0.3+0.3)
+    assert it.annualized and _approx(it.active_turnover_annualized, 0.3 * 365.0 / 30.0)
+    assert "30 days" in it.interval_label and "2026-01-01" in it.interval_label
+
+
+def test_sub_minimum_interval_skipped_with_reason():
+    """§9.3: below the minimum → skipped, reason given, no fabricated number."""
+    start = _snap("2026-01-01", {"A": 1.0})
+    end = _snap("2026-01-10", {"A": 0.5, "B": 0.5})     # 9 days
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0}, min_interval_days=20)
+    assert it.skipped and "below the 20-day minimum" in it.skip_reason
+    assert it.active_turnover is None
+
+
+def test_uses_holdings_as_of_not_run_timestamp():
+    start = tn.Snapshot(as_of="2026-01-01", holdings={"A": 1.0}, full=True,
+                        ts_utc="2026-06-01T00:00:00Z")   # ts_utc very different
+    end = tn.Snapshot(as_of="2026-03-02", holdings={"A": 0.5, "B": 0.5}, full=True,
+                      ts_utc="2026-06-15T00:00:00Z")
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0}, min_interval_days=20)
+    assert it.days == 60                                 # Jan 1 → Mar 2, not the ts_utc gap
+
+
+def test_depth_mismatch_skipped_when_required():
+    """§9.4: top-10 vs full → skipped with reason when require_same_depth."""
+    start = _snap("2026-01-01", {c: 0.1 for c in "ABCDEFGHIJ"}, full=False, count=10)
+    end = _snap("2026-03-01", {c: 0.1 for c in "ABCDEFGHIJ"} | {"K": 0.05}, full=True, count=100)
+    it = tn.compute_interval_turnover(start, end, {c: 0.0 for c in "ABCDEFGHIJ"},
+                                      require_same_depth=True)
+    assert it.skipped and "depth mismatch" in it.skip_reason
+
+
+def test_depth_mismatch_alone_produces_no_phantom_turnover():
+    """§9.4 (the explicit test): a depth change with unchanged real weights →
+    restricted to the overlap, entries/exits suppressed, ~0 turnover."""
+    common = {c: 0.1 for c in "ABCDEFGHIJ"}
+    start = _snap("2026-01-01", dict(common), full=False, count=10)
+    end = _snap("2026-03-01", dict(common) | {"K": 0.02, "L": 0.03}, full=True, count=100)
+    it = tn.compute_interval_turnover(start, end, {c: 0.0 for c in common},
+                                      require_same_depth=False)
+    assert not it.skipped
+    assert _approx(it.active_turnover, 0.0)             # NO phantom turnover
+    assert it.entries == [] and it.exits == []         # suppressed
+    assert "restricted to 10 overlapping" in it.depth_note
+
+
+def test_entries_exits_counted_with_weights():
+    """§9.2: entries/exits with names + weights."""
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    end = _snap("2026-03-01", {"A": 0.5, "B": 0.3, "D": 0.2})   # C exits, D enters
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0, "C": 0.0})
+    assert [e["symbol"] for e in it.entries] == ["D"] and _approx(it.entry_weight, 0.2)
+    assert [e["symbol"] for e in it.exits] == ["C"] and _approx(it.exit_weight, 0.2)
+
+
+def test_stability_concentration_count_deltas():
+    """§9.7: stability, HHI/effN deltas, count change."""
+    start = _snap("2026-01-01", {"A": 0.4, "B": 0.4, "C": 0.2}, count=3)
+    end = _snap("2026-03-01", {"A": 0.5, "B": 0.5}, count=2)     # C dropped, concentrated
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0, "C": 0.0})
+    # stability: prior weight in still-held names = (0.4+0.4)/1.0 = 0.8
+    assert _approx(it.stability, 0.8)
+    assert it.holdings_count_change == -1
+    assert it.hhi_end > it.hhi_start and it.hhi_change > 0        # more concentrated
+    assert it.effn_change < 0                                     # fewer effective names
+
+
+def test_top_moves_ordered_by_active_change():
+    start = _snap("2026-01-01", {"A": 0.4, "B": 0.3, "C": 0.3})
+    end = _snap("2026-03-01", {"A": 0.1, "B": 0.6, "C": 0.3})    # B up, A down
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0, "C": 0.0}, top_moves=2)
+    assert it.top_increases[0]["symbol"] == "B"
+    assert it.top_decreases[0]["symbol"] == "A"
+
+
+def test_interval_to_dict_and_compliance():
+    from fund_analyzer.report.narrative import check_compliance
+    start = _snap("2026-01-01", {"A": 1.0})
+    end = _snap("2026-03-01", {"A": 0.5, "B": 0.5})
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0})
+    d = it.to_dict()
+    assert "active_turnover_annualized" in d and "interval_label" in d
+    assert check_compliance(it.depth_note + " " + (it.skip_reason or "")) == []
+
+
+# --- §9.5 tier assembly + conclusion -----------------------------------------
+
+def test_tier2_assembly_with_conclusion():
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    end = _snap("2026-03-02", {"A": 0.4, "B": 0.3, "D": 0.3})   # C exit, D entry; 60d
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0, "C": 0.0})
+    block = tn.assemble_turnover_block(reported_ratio=0.35, reported_as_of="2025-12-31",
+                                       intervals=[it], n_snapshots=2, min_interval_days=20)
+    assert block.tier == tn.TIER_SNAPSHOT
+    assert block.conclusion and "changed beyond price movement" in block.conclusion
+    assert "1 new position" in block.conclusion and "1 exit" in block.conclusion
+    assert "Reported turnover: 35%" in block.dashboard_line
+    assert "annualized" in block.dashboard_line
+
+
+def test_tier3_when_no_usable_intervals():
+    """Zero or one snapshot, or all skipped → Tier 3 state, Tier 1 still shown."""
+    block = tn.assemble_turnover_block(reported_ratio=None, reported_as_of=None,
+                                       intervals=[], n_snapshots=1, min_interval_days=20)
+    assert block.tier == tn.TIER_INSUFFICIENT
+    assert block.conclusion is None
+    assert "populates as you analyze" in block.insufficient_state
+    assert block.reported_read == "not reported"       # never 0
+    assert "not reported" in block.dashboard_line
+
+
+def test_tier3_when_only_skipped_intervals():
+    skipped = tn.compute_interval_turnover(
+        _snap("2026-01-01", {"A": 1.0}), _snap("2026-01-05", {"A": 0.5, "B": 0.5}),
+        {"A": 0.0}, min_interval_days=20)      # 4 days → skipped
+    block = tn.assemble_turnover_block(reported_ratio=0.5, reported_as_of="2025-12-31",
+                                       intervals=[skipped], n_snapshots=2, min_interval_days=20)
+    assert block.tier == tn.TIER_INSUFFICIENT
+    assert block.latest is None
+
+
+def test_block_text_is_banned_phrase_clean():
+    from fund_analyzer.report.narrative import check_compliance
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.5})
+    end = _snap("2026-03-02", {"A": 0.7, "C": 0.3})
+    it = tn.compute_interval_turnover(start, end, {"A": 0.0, "B": 0.0})
+    block = tn.assemble_turnover_block(reported_ratio=1.2, reported_as_of="2025-12-31",
+                                       intervals=[it], n_snapshots=2, min_interval_days=20)
+    blob = " ".join(filter(None, [block.conclusion, block.methodology, block.dashboard_line,
+                                  block.reported_read]))
+    assert check_compliance(blob) == []
+
+
+def test_determinism_same_inputs_same_block():
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    end = _snap("2026-03-02", {"A": 0.4, "B": 0.3, "D": 0.3})
+    def build():
+        it = tn.compute_interval_turnover(start, end, {"A": 0.1, "B": -0.1, "C": 0.0})
+        return tn.assemble_turnover_block(reported_ratio=0.35, reported_as_of="x",
+                                          intervals=[it], n_snapshots=2, min_interval_days=20).to_dict()
+    assert build() == build()
