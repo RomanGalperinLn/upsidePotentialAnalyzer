@@ -247,3 +247,25 @@ def test_cli_redirect_returns_2(monkeypatch, capsys):
     rc = m._stock_report_main(["SPY"])
     assert rc == 2
     assert "fund/ETF" in capsys.readouterr().out
+
+
+# --- differentiation check (transparency + honesty as the measurable edge) ----
+
+
+def test_differentiation_transparency_and_honesty():
+    rep = _build()
+    html = sb.render_stock_html(rep)
+    # transparency: the headline is a labeled percentile, not a rating; raw
+    # inputs and provenance formulas are on the page; a glossary is present.
+    assert "composite percentile among sector peers within coverage" in html
+    assert "Provenance" in html and "Glossary" in html
+    assert "Peer median" in html and "R²" in html
+    assert "not a scoring system, rating, or recommendation" in html
+    # honesty: no verdict/rating vocabulary and zero advisory phrases anywhere.
+    low = sb.visible_text(html).lower()
+    for verdict in ("star rating", "out of five", "buy rating", "sell rating",
+                    "overweight", "underweight", "price target of our"):
+        assert verdict not in low
+    assert sb.compliance_scan(html) == []
+    # a target of our own is never stated — only third-party consensus.
+    assert "analyst" in low and "consensus" in low
