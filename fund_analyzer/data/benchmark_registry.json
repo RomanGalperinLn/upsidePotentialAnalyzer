@@ -1,0 +1,241 @@
+{
+ "_schema": {
+  "description": "Known-benchmark registry (Layer 0, ground truth). Fund ticker -> declared benchmark. When a fund is present here, Layers 1-2 (category/holdings inference) are skipped; Layer 3 (empirical validation) still runs. User-editable; add funds you care about. Benchmarks change over time, hence as_of.",
+  "fields": {
+   "region": "us | intl | global | sector | bond  (mandatory axis, resolved before size/style)",
+   "tier": "large | mid | small | smid | micro | total_market  (US size tier; null for non-US)",
+   "style": "value | blend | growth  (null when not applicable)",
+   "stated_index": "human name of the fund's stated/prospectus primary benchmark",
+   "stated_proxy": "liquid ETF proxy for stated_index (the prospectus/like-for-stated comparison)",
+   "style_index": "optional: the style-specific index the fact sheet reports against",
+   "primary_proxy": "the ETF used as the PRIMARY (like-for-like) benchmark that drives all relative metrics",
+   "note": "free text: fund name, benchmark history, caveats",
+   "as_of": "YYYY-MM-DD the stated benchmark was verified (benchmarks change; WCM moved EAFE->ACWI-exUS in 2014)"
+  }
+ },
+ "ARTSX": {
+  "region": "us",
+  "tier": "small",
+  "style": "growth",
+  "stated_index": "Russell 2000",
+  "stated_proxy": "IWM",
+  "style_index": "Russell 2000 Growth",
+  "primary_proxy": "IWO",
+  "note": "Artisan Small Cap (Investor). Morningstar Small Growth. Primary benchmark Russell 2000; fact sheet reports against Russell 2000 Growth. Not SPY, not S&P 600.",
+  "as_of": "2024-01-01"
+ },
+ "APDSX": {
+  "region": "us",
+  "tier": "small",
+  "style": "growth",
+  "stated_index": "Russell 2000",
+  "stated_proxy": "IWM",
+  "style_index": "Russell 2000 Growth",
+  "primary_proxy": "IWO",
+  "note": "Artisan Small Cap (Advisor share class of ARTSX).",
+  "as_of": "2024-01-01"
+ },
+ "APHSX": {
+  "region": "us",
+  "tier": "small",
+  "style": "growth",
+  "stated_index": "Russell 2000",
+  "stated_proxy": "IWM",
+  "style_index": "Russell 2000 Growth",
+  "primary_proxy": "IWO",
+  "note": "Artisan Small Cap (Institutional share class of ARTSX).",
+  "as_of": "2024-01-01"
+ },
+ "WCMRX": {
+  "region": "intl",
+  "tier": "large",
+  "style": "growth",
+  "stated_index": "MSCI ACWI ex USA",
+  "stated_proxy": "ACWX",
+  "primary_proxy": "ACWX",
+  "note": "WCM Focused International Growth (Investor). Foreign Large Growth. Benchmark MSCI ACWI ex USA (moved from MSCI EAFE in 2014). A US size/style matrix can never be right for it.",
+  "as_of": "2014-01-01"
+ },
+ "WCMIX": {
+  "region": "intl",
+  "tier": "large",
+  "style": "growth",
+  "stated_index": "MSCI ACWI ex USA",
+  "stated_proxy": "ACWX",
+  "primary_proxy": "ACWX",
+  "note": "WCM Focused International Growth (Institutional share class of WCMRX).",
+  "as_of": "2014-01-01"
+ },
+ "SPY": {
+  "region": "us",
+  "tier": "large",
+  "style": "blend",
+  "stated_index": "S&P 500",
+  "stated_proxy": "SPY",
+  "primary_proxy": "SPY",
+  "note": "S&P 500 index fund. Degenerate self-benchmark -> total market substituted as primary.",
+  "as_of": "2020-01-01"
+ },
+ "IVV": {
+  "region": "us",
+  "tier": "large",
+  "style": "blend",
+  "stated_index": "S&P 500",
+  "stated_proxy": "IVV",
+  "primary_proxy": "IVV",
+  "note": "iShares Core S&P 500. Degenerate self-benchmark.",
+  "as_of": "2020-01-01"
+ },
+ "VOO": {
+  "region": "us",
+  "tier": "large",
+  "style": "blend",
+  "stated_index": "S&P 500",
+  "stated_proxy": "VOO",
+  "primary_proxy": "VOO",
+  "note": "Vanguard S&P 500. Degenerate self-benchmark.",
+  "as_of": "2020-01-01"
+ },
+ "VTI": {
+  "region": "us",
+  "tier": "total_market",
+  "style": "blend",
+  "stated_index": "CRSP US Total Market",
+  "stated_proxy": "VTI",
+  "primary_proxy": "VTI",
+  "note": "Vanguard Total Stock Market. Degenerate self-benchmark -> S&P 500 substituted.",
+  "as_of": "2020-01-01"
+ },
+ "ITOT": {
+  "region": "us",
+  "tier": "total_market",
+  "style": "blend",
+  "stated_index": "S&P Total Market",
+  "stated_proxy": "ITOT",
+  "primary_proxy": "ITOT",
+  "note": "iShares Core S&P Total US Stock Market. Degenerate self-benchmark.",
+  "as_of": "2020-01-01"
+ },
+ "QQQ": {
+  "region": "us",
+  "tier": "large",
+  "style": "growth",
+  "stated_index": "Nasdaq-100",
+  "stated_proxy": "QQQ",
+  "primary_proxy": "QQQ",
+  "note": "Invesco QQQ (Nasdaq-100). Degenerate self-benchmark -> large growth (IWF) as like-for-like context.",
+  "as_of": "2020-01-01"
+ },
+ "IWM": {
+  "region": "us",
+  "tier": "small",
+  "style": "blend",
+  "stated_index": "Russell 2000",
+  "stated_proxy": "IWM",
+  "primary_proxy": "IWM",
+  "note": "iShares Russell 2000. Degenerate self-benchmark.",
+  "as_of": "2020-01-01"
+ },
+ "IWO": {
+  "region": "us",
+  "tier": "small",
+  "style": "growth",
+  "stated_index": "Russell 2000 Growth",
+  "stated_proxy": "IWO",
+  "primary_proxy": "IWO",
+  "note": "iShares Russell 2000 Growth. Degenerate self-benchmark.",
+  "as_of": "2020-01-01"
+ },
+ "FCNTX": {
+  "region": "us",
+  "tier": "large",
+  "style": "growth",
+  "stated_index": "S&P 500",
+  "stated_proxy": "SPY",
+  "style_index": "Russell 1000 Growth",
+  "primary_proxy": "IWF",
+  "note": "Fidelity Contrafund. Prospectus benchmark S&P 500; Morningstar Large Growth \u2014 the like-for-like primary is the large-growth index.",
+  "as_of": "2025-01-01"
+ },
+ "DODGX": {
+  "region": "us",
+  "tier": "large",
+  "style": "value",
+  "stated_index": "S&P 500",
+  "stated_proxy": "SPY",
+  "style_index": "Russell 1000 Value",
+  "primary_proxy": "IWD",
+  "note": "Dodge & Cox Stock. Prospectus benchmark S&P 500; fact sheet also shows Russell 1000 Value; Morningstar Large Value.",
+  "as_of": "2025-01-01"
+ },
+ "RPMGX": {
+  "region": "us",
+  "tier": "mid",
+  "style": "growth",
+  "stated_index": "Russell Midcap Growth",
+  "stated_proxy": "IWP",
+  "primary_proxy": "IWP",
+  "note": "T. Rowe Price Mid-Cap Growth. Prospectus benchmark Russell Midcap Growth. Must never fall to a large-cap default.",
+  "as_of": "2025-01-01"
+ },
+ "DFSVX": {
+  "region": "us",
+  "tier": "small",
+  "style": "value",
+  "stated_index": "Russell 2000 Value",
+  "stated_proxy": "IWN",
+  "primary_proxy": "IWN",
+  "note": "DFA US Small Cap Value I. Prospectus benchmark Russell 2000 Value.",
+  "as_of": "2025-01-01"
+ },
+ "VTSAX": {
+  "region": "us",
+  "tier": "total_market",
+  "style": "blend",
+  "stated_index": "CRSP US Total Market",
+  "stated_proxy": "VTI",
+  "primary_proxy": "VTI",
+  "note": "Vanguard Total Stock Market Index Admiral. Same index as VTI (mutual-fund share class).",
+  "as_of": "2025-01-01"
+ },
+ "VBTLX": {
+  "region": "bond",
+  "tier": null,
+  "style": null,
+  "stated_index": "Bloomberg US Aggregate Float Adjusted",
+  "stated_proxy": "AGG",
+  "primary_proxy": "AGG",
+  "note": "Vanguard Total Bond Market Index Admiral. Bond mandate \u2014 equity relative metrics are not meaningful (UNSUPPORTED_ASSET_CLASS).",
+  "as_of": "2025-01-01"
+ },
+ "FSPTX": {
+  "region": "sector",
+  "tier": null,
+  "style": null,
+  "stated_index": "MSCI US IMI Information Technology 25/50",
+  "stated_proxy": "XLK",
+  "primary_proxy": "XLK",
+  "note": "Fidelity Select Technology. Sector mandate \u2014 sector benchmark outranks size/style.",
+  "as_of": "2025-01-01"
+ },
+ "ODMAX": {
+  "region": "intl",
+  "tier": null,
+  "style": null,
+  "stated_index": "MSCI Emerging Markets",
+  "stated_proxy": "EEM",
+  "primary_proxy": "EEM",
+  "note": "Invesco Developing Markets A. Diversified EM mandate.",
+  "as_of": "2025-01-01"
+ },
+ "FISMX": {
+  "region": "intl",
+  "tier": "small",
+  "style": null,
+  "stated_index": "MSCI ACWI ex USA Small Cap",
+  "stated_proxy": "VSS",
+  "primary_proxy": "VSS",
+  "note": "Fidelity International Small Cap. Foreign small/mid mandate; VSS (FTSE All-World ex-US Small) is the closest liquid proxy.",
+  "as_of": "2025-01-01"
+ }
+}
