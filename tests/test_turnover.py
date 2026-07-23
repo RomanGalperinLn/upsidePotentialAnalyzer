@@ -417,3 +417,41 @@ def test_report_tier3_state_when_no_history():
     html = builder.render_html(builder.compute_report(bundle))
     assert "populates as you analyze" in html
     assert "not reported" in html
+
+
+# --- Phase 6b: CLI + glossary ------------------------------------------------
+
+def test_glossary_has_turnover_terms_and_clean():
+    from fund_analyzer import glossary as gl
+    from fund_analyzer.report.narrative import check_compliance
+    for key in ("turnover", "weight_drift", "active_change", "passive_drift"):
+        assert key in gl.GLOSSARY
+        assert check_compliance(gl.GLOSSARY[key].definition) == []
+    # the cost fact lives in the glossary, stated neutrally
+    assert "trading costs" in gl.GLOSSARY["turnover"].definition
+
+
+def test_cli_prints_tier2(capsys):
+    from fund_analyzer import __main__ as m
+    s0 = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    s1 = _snap("2026-03-02", {"A": 0.4, "B": 0.3, "D": 0.3})
+    it = tn.compute_interval_turnover(s0, s1, {"A": 0.1, "B": -0.05, "C": 0.0})
+    blk = tn.assemble_turnover_block(reported_ratio=0.35, reported_as_of="2025-12-31",
+                                     intervals=[it], n_snapshots=2, min_interval_days=20).to_dict()
+    m._print_turnover({"fund": "TFND", "fund_name": "Test", "turnover": blk})
+    txt = capsys.readouterr().out
+    assert "Reported turnover: 35%" in txt
+    assert "Active turnover (annualized)" in txt and "Passive drift" in txt
+    assert "changed beyond price movement" in txt
+
+
+def test_cli_dispatch_monkeypatched(monkeypatch, capsys):
+    from fund_analyzer import __main__ as m
+    from fund_analyzer import engine
+    blk = tn.assemble_turnover_block(reported_ratio=None, reported_as_of=None,
+                                     intervals=[], n_snapshots=1, min_interval_days=20).to_dict()
+    monkeypatch.setattr(engine, "compute_fund_turnover",
+                        lambda fund, **kw: {"fund": "QQQ", "fund_name": "Q", "turnover": blk})
+    rc = m._turnover_main(["QQQ"])
+    assert rc == 0
+    assert "populates as you analyze" in capsys.readouterr().out
