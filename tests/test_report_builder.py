@@ -299,3 +299,13 @@ def test_marketdata_no_longer_exposes_removed_methods():
     assert not hasattr(provider, "get_dividends")
     assert not hasattr(provider, "get_fundamentals")
     assert hasattr(provider, "get_price_history") and hasattr(provider, "get_fund_meta")
+
+
+def test_banned_list_covers_retail_hype_words():
+    """Audit F-11: the verdict vocabulary the original list missed. 'conviction'
+    is intentionally NOT banned (neutral signal-strength term used app-wide)."""
+    from fund_analyzer.report.narrative import check_compliance
+    for w in ("compelling", "must own", "no-brainer", "back up the truck",
+              "slam dunk", "screaming", "table pounder"):
+        assert check_compliance(f"a {w} pick"), f"{w!r} should be banned"
+    assert check_compliance("this is a low-conviction target") == []  # stays clean
