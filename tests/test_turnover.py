@@ -315,3 +315,31 @@ def test_determinism_same_inputs_same_block():
         return tn.assemble_turnover_block(reported_ratio=0.35, reported_as_of="x",
                                           intervals=[it], n_snapshots=2, min_interval_days=20).to_dict()
     assert build() == build()
+
+
+# --- Phase 5: charts render (base64, placeholders on missing data) -----------
+
+def _interval_dict():
+    start = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    end = _snap("2026-03-02", {"A": 0.4, "B": 0.3, "D": 0.3})
+    return tn.compute_interval_turnover(start, end, {"A": 0.1, "B": -0.05, "C": 0.0}).to_dict()
+
+
+def test_charts_render_base64_and_placeholders():
+    from fund_analyzer.report import charts as ch
+    it = _interval_dict()
+    assert len(ch.chart_turnover_over_time([it])) > 100
+    assert len(ch.chart_weight_change_tornado(it)) > 100
+    # missing-data → labeled placeholder, never empty/broken
+    assert len(ch.chart_turnover_over_time([])) > 100
+    assert len(ch.chart_weight_change_tornado({"skipped": True})) > 100
+    assert len(ch.chart_weight_history([], [])) > 100                 # <3 snapshots
+    series = [{"as_of": f"2026-0{i}-01", "weights": {"A": 0.5, "B": 0.3}} for i in (1, 2, 3)]
+    assert len(ch.chart_weight_history(series, ["A", "B"])) > 100
+
+
+def test_charts_deterministic():
+    from fund_analyzer.report import charts as ch
+    it = _interval_dict()
+    assert ch.chart_turnover_over_time([it]) == ch.chart_turnover_over_time([it])
+    assert ch.chart_weight_change_tornado(it) == ch.chart_weight_change_tornado(it)
