@@ -104,12 +104,39 @@ jobs:
           }
           Write-Host "Portfolio analysis OK on the frozen bundle"
 
+      # T6: record build provenance INSIDE the bundle so a downloaded binary
+      # traces to the exact source commit/ref (no dev-machine builds are
+      # published — this workflow is the only release path).
+      - name: Write build provenance
+        shell: pwsh
+        run: |
+          @{
+            commit = "${{ github.sha }}"
+            ref    = "${{ github.ref }}"
+            run_id = "${{ github.run_id }}"
+            built  = (Get-Date).ToUniversalTime().ToString("o")
+            repo   = "${{ github.repository }}"
+          } | ConvertTo-Json | Out-File -Encoding utf8 dist/FundAnalyzer/BUILD_PROVENANCE.json
+          Get-Content dist/FundAnalyzer/BUILD_PROVENANCE.json
+
       - name: Zip bundle
         run: Compress-Archive -Path dist/FundAnalyzer/* -DestinationPath FundAnalyzer-windows.zip -Force
+
+      # T6: publish a SHA-256 so downloaders can verify integrity/authenticity.
+      # Verify on any OS:  sha256sum -c FundAnalyzer-windows.zip.sha256  (or
+      # PowerShell:  Get-FileHash FundAnalyzer-windows.zip -Algorithm SHA256)
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash FundAnalyzer-windows.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  FundAnalyzer-windows.zip" | Out-File -Encoding ascii FundAnalyzer-windows.zip.sha256
+          Write-Host "SHA-256: $h"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: FundAnalyzer-windows
-          path: FundAnalyzer-windows.zip
+          path: |
+            FundAnalyzer-windows.zip
+            FundAnalyzer-windows.zip.sha256
           if-no-files-found: error

@@ -1,0 +1,6 @@
+{
+  "_comment": "Copy to your per-user config (see README) and fill in fmp_api_key, OR set the FMP_API_KEY environment variable instead. NEVER commit a real key. The app reads the key from the FMP_API_KEY env var or this file; the env var is preferred for anything shared.",
+  "fmp_api_key": "YOUR_FMP_API_KEY_HERE_OR_USE_ENV_VAR",
+  "signals_provider": "yahoo",
+  "fmp_call_budget": 250
+}

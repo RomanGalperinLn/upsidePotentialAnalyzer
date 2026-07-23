@@ -1,0 +1,17 @@
+# Local commit-time secret gate (T1). Install once:  pip install pre-commit && pre-commit install
+# CI (.github/workflows/security.yml) runs gitleaks over full history as the
+# authoritative gate — hooks can be skipped, CI cannot.
+repos:
+  - repo: local
+    hooks:
+      - id: no-secrets
+        name: block secret-shaped strings (self-contained)
+        entry: python tools/check_no_secrets.py --staged
+        language: system
+        pass_filenames: false
+        always_run: true
+
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.18.4
+    hooks:
+      - id: gitleaks
