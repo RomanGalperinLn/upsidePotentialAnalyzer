@@ -499,6 +499,52 @@ class Api:
 
         return self._run("export", work)
 
+    # -- Per-stock report (§11) --------------------------------------------
+
+    def stock_report(self, ticker: str) -> dict[str, Any]:
+        """Build the per-stock report; stream progress and return its HTML.
+
+        Channel ``stock_report``. A fund/ETF ticker returns ``{redirect: True,
+        to: 'fund', ticker}`` so the frontend can switch to the fund report.
+        """
+        from . import paths
+        from .stock_engine import generate_stock_report
+
+        def work(progress):
+            outcome = generate_stock_report(
+                ticker, progress=progress, history_db=str(paths.history_db_path()))
+            if outcome.get("kind") == "redirect":
+                return {"redirect": True, "to": outcome.get("to"),
+                        "ticker": outcome.get("ticker"), "reason": outcome.get("reason")}
+            return {"kind": "stock", "symbol": outcome["symbol"], "html": outcome["html"],
+                    "degraded": outcome.get("degraded", False), "report": outcome["report"]}
+
+        return self._run("stock_report", work)
+
+    def start_stock_export(self, ticker: str, fmt: str, out_path: str) -> dict[str, Any]:
+        """Write the per-stock report to HTML and/or PDF. Channel ``export``."""
+        from . import engine, paths
+        from .stock_engine import generate_stock_report
+
+        def work(progress):
+            outcome = generate_stock_report(
+                ticker, progress=progress, history_db=str(paths.history_db_path()))
+            if outcome.get("kind") == "redirect":
+                return {"redirect": True, "to": outcome.get("to"), "ticker": outcome.get("ticker")}
+            stem = out_path.rsplit(".", 1)[0]
+            written: dict[str, Any] = {"symbol": outcome["symbol"], "available": True,
+                                       "degraded": outcome.get("degraded", False)}
+            if fmt in ("html", "both"):
+                html_path = stem + ".html"
+                with open(html_path, "w", encoding="utf-8") as fh:
+                    fh.write(outcome["html"])
+                written["html_path"] = html_path
+            if fmt in ("pdf", "both"):
+                written["pdf"] = engine.write_report_pdf(outcome["html"], stem + ".pdf").to_dict()
+            return written
+
+        return self._run("export", work)
+
     def save_dialog(self, suggested: str) -> dict[str, Any]:
         """Native save dialog (injected by the entry point). Returns the path."""
         if self._save_dialog is None:
