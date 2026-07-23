@@ -133,3 +133,28 @@ def test_to_dict_serializable():
     out = d.to_dict()
     for k in ("active_turnover", "passive_drift", "unattributable_weight", "active"):
         assert k in out
+
+
+# --- §9.5 Tier 1 read + Tier 3 states ----------------------------------------
+
+def test_reported_turnover_read_forms():
+    assert tn.reported_turnover_read(None) == "not reported"        # never 0
+    assert "entire portfolio once per year" in tn.reported_turnover_read(1.0)
+    assert "100%" in tn.reported_turnover_read(1.0)
+    assert "about 25% of the portfolio" in tn.reported_turnover_read(0.25)
+    assert "about 2.0 times" in tn.reported_turnover_read(2.0)
+    assert "no reported trading" in tn.reported_turnover_read(0.0)
+
+
+def test_insufficient_history_state_mentions_min_interval():
+    s0 = tn.insufficient_history_state(20, 0)
+    assert "two runs at least 20 days apart" in s0
+    assert "populates as you analyze" in s0
+    assert "one run on record" in tn.insufficient_history_state(20, 1)
+
+
+def test_reported_read_is_banned_phrase_clean():
+    from fund_analyzer.report.narrative import check_compliance
+    for r in (None, 0.0, 0.25, 1.0, 2.5):
+        assert check_compliance(tn.reported_turnover_read(r)) == []
+    assert check_compliance(tn.insufficient_history_state(20, 1)) == []

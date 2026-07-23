@@ -29,6 +29,46 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+#: Tier labels (2 = snapshot-derived, 1 = reported ratio only, 3 = insufficient).
+TIER_SNAPSHOT = "snapshot-derived"
+TIER_REPORTED_ONLY = "reported-only"
+TIER_INSUFFICIENT = "insufficient-history"
+
+NOT_REPORTED = "not reported"
+
+
+def reported_turnover_read(ratio: float | None) -> str:
+    """Plain-language read of a *disclosed* annual turnover ratio (Tier 1).
+
+    ``ratio`` is a fraction (0.25 = 25%). Descriptive only — states the fact,
+    never a judgment. Missing → "not reported" (never 0)."""
+    if ratio is None:
+        return NOT_REPORTED
+    pct = ratio * 100.0
+    if ratio <= 0.0:
+        return "0% — no reported trading over the fiscal year"
+    if 0.9 <= ratio <= 1.1:
+        portion = "the entire portfolio once per year"
+    elif ratio < 0.9:
+        portion = f"about {pct:.0f}% of the portfolio per year"
+    else:
+        portion = f"the portfolio about {ratio:.1f} times per year"
+    return f"{pct:.0f}% — approximately the equivalent of replacing {portion}"
+
+
+def insufficient_history_state(min_interval_days: int, n_snapshots: int = 0) -> str:
+    """The honest Tier 3 message when there aren't two comparable snapshots."""
+    have = ""
+    if n_snapshots == 1:
+        have = " (one run on record so far)"
+    elif n_snapshots > 1:
+        have = f" ({n_snapshots} runs on record, but none far enough apart / comparable)"
+    return (
+        "No holdings history on record yet — this section populates as you analyze "
+        "this fund over time. The first comparison needs two runs at least "
+        f"{min_interval_days} days apart" + have + "."
+    )
+
 
 @dataclass
 class WeightDecomposition:

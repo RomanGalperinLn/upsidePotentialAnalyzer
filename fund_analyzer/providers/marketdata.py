@@ -179,8 +179,14 @@ class MarketDataProvider:
                         str(k): float(v) for k, v in classes.items() if _num(v) is not None
                     }
                 data["expense_ratio"] = _expense_ratio(funds)
+                # Reported annual turnover ratio (Tier 1): fund_operations row,
+                # falling back to the .info field. A fraction (0.25 = 25%);
+                # None (never 0) when the fund does not disclose it.
+                data["turnover_ratio"] = _operations_row(funds, "turnover")
             except Exception:  # noqa: BLE001 — meta is descriptive, not critical
                 log.debug("funds_data unavailable for %s", fund, exc_info=True)
+            if data.get("turnover_ratio") is None:
+                data["turnover_ratio"] = _num(info.get("annualHoldingsTurnover"))
         except Exception:
             log.debug("fund meta fetch failed for %s", fund, exc_info=True)
             return None
@@ -190,14 +196,19 @@ class MarketDataProvider:
 
 def _expense_ratio(funds_data: Any) -> float | None:
     """Annual expense ratio from ``fund_operations`` (fund column, as a fraction)."""
+    return _operations_row(funds_data, "expense ratio")
+
+
+def _operations_row(funds_data: Any, needle: str) -> float | None:
+    """First ``fund_operations`` row whose label contains ``needle`` (case-
+    insensitive), fund column, as a number. None when absent — never 0."""
     try:
         frame = funds_data.fund_operations
         if frame is None or getattr(frame, "empty", True):
             return None
         for label in frame.index:
-            if "expense ratio" in str(label).lower():
-                value = frame.loc[label].iloc[0]
-                return _num(value)
+            if needle in str(label).lower():
+                return _num(frame.loc[label].iloc[0])
     except Exception:  # noqa: BLE001
-        log.debug("expense ratio unavailable", exc_info=True)
+        log.debug("fund_operations row %r unavailable", needle, exc_info=True)
     return None
