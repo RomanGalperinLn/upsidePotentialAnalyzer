@@ -749,10 +749,31 @@ def generate_report(
         risk_axis=str(getattr(config, "matrix_risk_axis", "vol")),
         signals_available=bool(composite_by_symbol)).to_dict()
 
+    # --- turnover & weight-drift (§5): stored snapshots → active/passive -------
+    # analyze_fund above already banked this run (record_history=True), so the
+    # DB's newest snapshot reflects the reported holdings.
+    from . import turnover_engine as _te
+
+    step("Holdings changes & turnover")
+    turnover_block: dict[str, Any] | None = None
+    try:
+        db_path = paths.history_db_path()
+        block = _te.compute_turnover_block(
+            ticker, db=db_path, market=market, config=config,
+            reported_ratio=meta.get("turnover_ratio"),
+            reported_as_of=meta.get("turnover_as_of") or meta.get("as_of"))
+        turnover_block = block.to_dict()
+        wh_series, wh_top = _te.weight_history_series(
+            ticker, db=db_path, top_n=int(getattr(config, "weight_history_top_n", 8)))
+        turnover_block["weight_history"] = {"series": wh_series, "top": wh_top}
+    except Exception:  # noqa: BLE001 — turnover is additive, never breaks the report
+        log.debug("turnover block unavailable for %s", ticker, exc_info=True)
+
     bundle = {
         "fund": ticker,
         "generated_at": _dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
         "analysis": analysis,
+        "turnover": turnover_block,
         "active": active_data,
         "bubble_map": bubble,
         "quality_matrix": matrix,
