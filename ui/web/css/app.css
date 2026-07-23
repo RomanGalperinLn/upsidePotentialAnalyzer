@@ -103,6 +103,7 @@ label.check { display: inline-flex; gap: var(--s-2); align-items: center;
   border: 1px solid var(--border); border-radius: var(--r-1); padding: var(--s-2) var(--s-3);
   margin-top: var(--s-2); }
 .dataquality.degraded { border-left: 3px solid var(--warn); }
+.hint { border-bottom: 1px dotted var(--ink-faint); cursor: help; }
 
 /* ---- the split: table left, chart right; stacks when narrow ---- */
 .split { display: grid; gap: var(--s-4); margin-top: var(--s-5);

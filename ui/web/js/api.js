@@ -285,6 +285,15 @@ const MOCK = {
     { ts_utc: "2026-07-01T10:00:00", blended_upside: 0.15, coverage: 0.45, depth_desc: "top 10" }] }; },
   async list_screens() { return { ok: true, data: [] }; },
   async get_config() { return { ok: true, data: { theme: "dark", default_window: [1180, 760], fmp_configured: false } }; },
+  async glossary() {
+    return { ok: true, data: {
+      upside: { term: "Target upside", definition: "The % difference between the analysts' consensus target and the price. Third-party consensus, not our estimate." },
+      target: { term: "Price target (consensus)", definition: "The analysts' consensus price target, a third-party ~12-month figure." },
+      dispersion: { term: "Target dispersion", definition: "How spread out analyst targets are: (high − low) ÷ target. Wider = less agreement." },
+      analyst_coverage: { term: "Analyst coverage", definition: "The number of analysts contributing targets or ratings." },
+      effective_n: { term: "Effective number of holdings", definition: "How many equal-weight positions give the same concentration; well below the raw count means a few names dominate." },
+    } };
+  },
   async set_config(p) { return { ok: true, data: { ui: p } }; },
   async save_dialog() { return { ok: true, data: "/tmp/mock_report.html" }; },
   async start_export() { const id = ++_mockId;
