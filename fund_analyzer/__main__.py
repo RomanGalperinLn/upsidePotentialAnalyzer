@@ -275,7 +275,15 @@ def format_benchmark_trace(payload: dict) -> str:
             lines.append(f"    {c['symbol']:<7} {(c.get('index_name') or '')[:28]:<28}  "
                          f"{c['r_squared']:.2f}   {te}       {c.get('observations'):>4}  {fit}")
     else:
-        lines.append("  Empirical fit: unavailable (insufficient overlapping history)")
+        # Tell the truth about WHY there is no table (audit F-7): bonds skip
+        # validation by design, UNVALIDATED means no return history was
+        # offered — neither is "insufficient overlapping history".
+        if (res.get("region")) == "bond":
+            lines.append("  Empirical fit: skipped by design (bond/allocation mandate)")
+        elif "UNVALIDATED" in (res.get("flags") or []):
+            lines.append("  Empirical fit: not run (no return history offered to the resolver)")
+        else:
+            lines.append("  Empirical fit: unavailable (insufficient overlapping history)")
     lines.append("")
     stated = f"  stated:  {res.get('stated')} ({res.get('stated_name')})" if res.get("stated") else ""
     secondary = f"  context: {res.get('secondary')} ({res.get('secondary_name')})" if res.get("secondary") else ""
