@@ -900,6 +900,77 @@ buy/sell; the report states no price target of its own and makes no prediction.
 A banned-phrase test runs over the full rendered document (exempting only the
 fixed advice-*negating* disclaimer/checklist boilerplate).
 
+## Portfolio turnover & weight drift (v10 — manager action vs the market)
+
+How much a fund's holdings and weights change over time — **turnover** (manager
+trading activity) and **weight drift** (how position sizes shift). Deliberately
+never called "holdings volatility", which would collide with the price
+volatility already in the report.
+
+```bash
+python -m fund_analyzer turnover QQQ        # reported ratio + snapshot-derived metrics + interval table
+```
+
+In the app it appears on the Analyze tab under **Holdings changes & turnover**
+(after Allocation vs benchmark), and the History tab carries the turnover
+series. The report gains the same section, one executive-dashboard line, and a
+deterministic conclusion sentence.
+
+**The core rule: a weight change is not a trade.** If a holding's price doubles,
+its weight rises with zero manager action. So between two snapshots every weight
+change is split into:
+
+- **Passive drift** — the weight a holding *would* have had if the manager did
+  nothing: grow each prior weight by that holding's own total return over the
+  interval, then renormalize across the prior set (the no-trade counterfactual).
+- **Active change** — actual weight minus that no-trade weight: the manager's
+  footprint. Entries and exits are pure active change by construction.
+
+**Active turnover ≈ ½·Σ|active changeᵢ|** (halved so trimming one holding to fund
+another counts once). A fund whose prices swing but whose manager does nothing
+reads as **~0% active turnover** with positive passive drift — the headline
+correctness property, pinned by a test.
+
+**Three tiers, degrading honestly:**
+
+1. **Reported ratio** (works on the first run) — the fund's disclosed annual
+   turnover via `get_fund_meta`, with its as-of and a plain-language read ("100%
+   ≈ replacing the entire portfolio once per year"). Missing → "not reported",
+   never 0.
+2. **Snapshot-derived** (grows over time) — the decomposition between consecutive
+   stored snapshots: annualized active turnover (×365/Δdays, always **labeled**
+   with its interval), passive drift beside it, entries/exits (names + weight),
+   top active increases/decreases, holdings-count and HHI/effective-N deltas, and
+   a stability measure (share of prior weight still held). Intervals shorter than
+   `turnover_min_interval_days` are skipped with a reason; snapshots of different
+   depth (top-10 vs full holdings) are skipped, or — with
+   `turnover_require_same_depth=false` — restricted to the overlapping set with
+   entries/exits suppressed, so a **depth change alone never fabricates
+   turnover**. Endpoints are the **holdings as-of** dates, not run timestamps.
+   Holdings lacking interval price data go to a disclosed **unattributable**
+   bucket, never silently counted as active.
+3. **Insufficient history** (the honest default) — fewer than two comparable
+   snapshots shows Tier 1 plus "no holdings history on record yet — this section
+   populates as you analyze this fund over time; the first comparison needs two
+   runs at least N days apart." Never an empty chart, a zero, or an implied
+   "no change".
+
+**Accumulation caveat:** Tier 2 is only as good as what has been banked — it
+populates as you re-analyze a fund over time. Every analyze run stores holdings,
+weights, the holdings as-of date, and the depth (schema v5).
+
+**Framing:** turnover is a fact; its cost implication ("higher turnover generally
+implies higher trading costs and, in taxable accounts, more taxable events") is
+stated neutrally in the glossary, never as a judgment. The report never labels a
+fund "over-trading" or "churning".
+
+**Config keys:** `turnover_min_interval_days` (20), `turnover_annualize` (true),
+`turnover_top_moves` (10), `weight_history_top_n` (8),
+`turnover_require_same_depth` (true).
+
+**Eventual upgrade path (non-goal here):** true quarterly history via SEC N-PORT
+parsing — out of scope, as in prior specs.
+
 ## Building the Windows app
 
 The desktop app packages into a double-click Windows executable with

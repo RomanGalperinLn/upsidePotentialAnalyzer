@@ -742,6 +742,80 @@ def _report_main(argv: list[str]) -> int:
         return 1
 
 
+def _turnover_main(argv: list[str]) -> int:
+    """``python -m fund_analyzer turnover FUND`` — reported + snapshot-derived
+    turnover and weight drift, with the interval table (§5). Descriptive only."""
+    parser = argparse.ArgumentParser(
+        prog="fund_analyzer turnover",
+        description="Portfolio turnover (manager trading) and weight drift (position-size "
+                    "change) for a fund: reported ratio, snapshot-derived active/passive "
+                    "decomposition, entries/exits, and the interval table. Not advice.")
+    parser.add_argument("fund", help="fund ticker, e.g. QQQ")
+    parser.add_argument("--top", type=int, default=10, metavar="N", help="holdings depth (default 10)")
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+    _configure_logging(args.verbose)
+    try:
+        from .engine import compute_fund_turnover
+
+        print(f"Computing turnover for {args.fund.upper()} — this fetches market data…")
+        out = compute_fund_turnover(
+            args.fund, top_n=args.top,
+            progress=(lambda i, n, label: print(f"  [{i}/{n}] {label}", flush=True)) if args.verbose else None)
+    except (core.FundAnalyzerError, ValueError) as exc:
+        if args.verbose:
+            traceback.print_exc()
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    _print_turnover(out)
+    return 0
+
+
+def _print_turnover(out: dict) -> None:
+    t = out.get("turnover") or {}
+    name = f" — {out['fund_name']}" if out.get("fund_name") else ""
+    print(f"\nHoldings changes & turnover for {out.get('fund')}{name}")
+    print(f"  Reported turnover: {t.get('reported_read')}"
+          + (f" (as of {t.get('reported_as_of')})" if t.get("reported_as_of") else ""))
+    if t.get("tier") == "snapshot-derived" and t.get("latest"):
+        lt = t["latest"]
+        pct = lambda x: "n/a" if x is None else f"{x*100:.1f}%"  # noqa: E731
+        atv = lt.get("active_turnover_annualized") if lt.get("annualized") else lt.get("active_turnover")
+        print(f"\n  Latest interval: {lt.get('interval_label')}")
+        print(f"    {lt.get('depth_note')}")
+        print(f"    Active turnover (annualized): {pct(atv)}   [manager trading, beyond price]")
+        print(f"    Passive drift:                {pct(lt.get('passive_drift'))}   [market movement alone]")
+        print(f"    Weight persisted:             {lt.get('stability'):.2f}" if lt.get("stability") is not None else "    Weight persisted: n/a")
+        print(f"    Entries/exits: {len(lt.get('entries') or [])} / {len(lt.get('exits') or [])} "
+              f"(+{pct(lt.get('entry_weight'))} / -{pct(lt.get('exit_weight'))})")
+        if lt.get("entries"):
+            print("      new: " + ", ".join(f"{e['symbol']} {pct(e['weight'])}" for e in lt["entries"][:8]))
+        if lt.get("exits"):
+            print("      exited: " + ", ".join(f"{e['symbol']} {pct(e['weight'])}" for e in lt["exits"][:8]))
+        ups = lt.get("top_increases") or []
+        downs = lt.get("top_decreases") or []
+        if ups:
+            print("    Largest active increases: " + ", ".join(f"{m['symbol']} {pct(m['active'])}" for m in ups[:5]))
+        if downs:
+            print("    Largest active decreases: " + ", ".join(f"{m['symbol']} {pct(m['active'])}" for m in downs[:5]))
+        if lt.get("unattributable_weight"):
+            print(f"    Unattributable (no interval price data): {pct(lt.get('unattributable_weight'))} of prior weight")
+        # interval table
+        rows = [it for it in (t.get("intervals") or []) if not it.get("skipped")]
+        if len(rows) > 1:
+            print("\n  Interval table (annualized active turnover):")
+            for it in rows:
+                a = it.get("active_turnover_annualized") if it.get("annualized") else it.get("active_turnover")
+                print(f"    {it.get('interval_label'):<34} active {pct(a):>8}   passive {pct(it.get('passive_drift')):>8}")
+        skipped = [it for it in (t.get("intervals") or []) if it.get("skipped")]
+        for it in skipped:
+            print(f"    (skipped {it.get('interval_label')}: {it.get('skip_reason')})")
+        print(f"\n  {t.get('conclusion')}")
+    else:
+        print(f"\n  {t.get('insufficient_state')}")
+    print(f"\n  Method: {t.get('methodology')}")
+
+
 def _stock_report_main(argv: list[str]) -> int:
     """``python -m fund_analyzer stock-report TICKER [--out ...]`` — the compact,
     exportable per-stock analysis report (§11). Descriptive, never advice."""
@@ -832,6 +906,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report_main(argv[1:])
     if argv and argv[0] == "stock-report":
         return _stock_report_main(argv[1:])
+    if argv and argv[0] == "turnover":
+        return _turnover_main(argv[1:])
     if argv and argv[0] == "benchmark-debug":
         return _benchmark_debug_main(argv[1:])
     if argv and argv[0] == "portfolio":

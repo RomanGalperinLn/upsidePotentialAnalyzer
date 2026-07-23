@@ -803,6 +803,34 @@ def generate_report(
     }
 
 
+def compute_fund_turnover(
+    fund: str, *, top_n: int = 10,
+    progress: Callable[[int, int, str], None] | None = None,
+) -> dict[str, Any]:
+    """Turnover & weight-drift block for one fund (§5). Banks the current run
+    (so it becomes the newest snapshot), then decomposes stored history."""
+    from . import turnover_engine as _te
+    from .providers.marketdata import MarketDataProvider
+
+    config = get_config()
+    ticker = normalize_ticker(fund)
+    cache = Cache()
+    market = MarketDataProvider(cache=cache)
+    if progress:
+        progress(1, 3, f"Analyzing {ticker}")
+    analyze_fund(ticker, top_n=top_n, max_workers=config.max_workers)   # records history
+    if progress:
+        progress(2, 3, "Reading snapshots & prices")
+    meta = market.get_fund_meta(ticker) or {}
+    block = _te.compute_turnover_block(
+        ticker, db=paths.history_db_path(), market=market, config=config,
+        reported_ratio=meta.get("turnover_ratio"),
+        reported_as_of=meta.get("turnover_as_of") or meta.get("as_of"))
+    if progress:
+        progress(3, 3, "Done")
+    return {"fund": ticker, "fund_name": meta.get("name"), "turnover": block.to_dict()}
+
+
 def analyze_holding(
     fund: str,
     symbol: str,

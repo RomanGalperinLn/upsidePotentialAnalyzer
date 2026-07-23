@@ -131,6 +131,20 @@ GLOSSARY: dict[str, GlossaryEntry] = dict([
        "Ownership by large investors that file quarterly 13F reports, published with up to a 45-day lag."),
     _e("active_share", "Active share",
        "The percentage of a portfolio's holdings that differ from its benchmark."),
+    _e("turnover", "Portfolio turnover",
+       "How much of a fund's portfolio the manager traded over a period, as a percentage of "
+       "assets; 100% is roughly the equivalent of replacing the whole portfolio once a year. "
+       "Higher turnover generally implies higher trading costs and, in taxable accounts, more "
+       "taxable events — a cost fact, not a judgment."),
+    _e("weight_drift", "Weight drift",
+       "How a holding's position size changes over time. Part is passive (prices move) and part "
+       "is active (the manager trades); this report separates the two."),
+    _e("active_change", "Active weight change",
+       "The part of a weight change the manager caused: actual weight minus the no-trade "
+       "counterfactual weight. Entries and exits are entirely active by construction."),
+    _e("passive_drift", "Passive drift",
+       "The part of a weight change caused by price movement alone — the weight a holding would "
+       "have had if the manager did nothing, grown by its own return and renormalized."),
 ])
 
 
