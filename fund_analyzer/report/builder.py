@@ -200,6 +200,19 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if result["quality_matrix"]:
         result["charts"]["matrix"] = charts.chart_quality_matrix(result["quality_matrix"], dpi)
 
+    # -- turnover & weight-drift (§5): block carried from the bundle + charts --
+    turnover = bundle.get("turnover")
+    result["turnover"] = turnover
+    if turnover:
+        result["charts"]["turnover_time"] = charts.chart_turnover_over_time(
+            turnover.get("intervals"), dpi)
+        if turnover.get("latest"):
+            result["charts"]["turnover_tornado"] = charts.chart_weight_change_tornado(
+                turnover["latest"], dpi)
+        wh = turnover.get("weight_history") or {}
+        result["charts"]["weight_history"] = charts.chart_weight_history(
+            wh.get("series"), wh.get("top"), dpi)
+
     # -- conclusion inputs (surviving metrics only) --------------------------
     one_year = next((r for r in result["returns"] if r["window"] == window), None) or {}
     regression = result["regressions"].get(primary) if primary else None
@@ -243,6 +256,11 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
         })
     result["conclusion_metrics"] = metrics
     result["conclusion"] = build_conclusion(metrics)
+    # §5: append the deterministic turnover sentence when snapshot data exists.
+    turnover_conclusion = (result.get("turnover") or {}).get("conclusion")
+    if turnover_conclusion:
+        from .narrative import Sentence
+        result["conclusion"].append(Sentence("turnover", turnover_conclusion))
     return result
 
 
@@ -267,6 +285,7 @@ def render_html(data: Mapping[str, Any], sections: Sequence[str] | None = None) 
         parts.extend(_render_attribution(data))
         parts.extend(_render_allocation_vs_benchmark(data))
         parts.extend(_render_costs(data))
+        parts.extend(_render_turnover(data))
         parts.extend(_render_risk_return_map(data))
         parts.extend(_render_composite_matrix(data))
     if "conclusion" in enabled:
@@ -481,12 +500,85 @@ def _render_dashboard(data: Mapping[str, Any]) -> list[str]:
             (f"fee difference ≈ ${drag['cumulative_cost']:,.0f} over {drag['years']}y (illustration)"
              if drag else "expense ratio unavailable")))
     warnings = "".join(f"<div class='warn'>⚠ {_esc(w)}</div>" for w in data.get("warnings") or [])
+    # §5: one turnover line in the dashboard (reported ratio + latest active).
+    turnover_line = ""
+    turnover = data.get("turnover") or {}
+    if turnover.get("dashboard_line"):
+        turnover_line = f"<div class='dashline'>Turnover — {_esc(turnover['dashboard_line'])}</div>"
     return [
         "<h2 id='dashboard' class='section'>Executive dashboard</h2>",
         f"<div class='grid'>{''.join(cards)}</div>",
+        turnover_line,
         warnings,
         f"<div class='caveat'>{_esc(PERFORMANCE_NOTE)}</div>",
     ]
+
+
+def _render_turnover(data: Mapping[str, Any]) -> list[str]:
+    """"Holdings changes & turnover" (§5) — after Allocation vs benchmark."""
+    t = data.get("turnover")
+    if not t:
+        return []
+    out = ["<h2 id='turnover' class='section'>Holdings changes &amp; turnover</h2>"]
+    # Tier 1 — reported ratio (always the headline).
+    as_of = f" (as of {_esc(t.get('reported_as_of'))})" if t.get("reported_as_of") else ""
+    out.append(f"<p><b>Reported annual turnover:</b> {_esc(t.get('reported_read'))}{as_of}.</p>")
+
+    if t.get("tier") == "snapshot-derived" and t.get("latest"):
+        latest = t["latest"]
+        out.append(f"<p class='sub'>Interval: {_esc(latest.get('interval_label'))} · "
+                   f"{_esc(latest.get('depth_note'))}</p>")
+        atv = latest.get("active_turnover_annualized") if latest.get("annualized") else latest.get("active_turnover")
+        out.append("<div class='grid'>")
+        out.append(_metric(_pct(atv), "Active turnover (annualized)", "manager trading, beyond price"))
+        out.append(_metric(_pct(latest.get("passive_drift")), "Passive drift", "market movement alone"))
+        out.append(_metric(_num(latest.get("stability"), 2), "Weight persisted",
+                           "share of prior weight still held"))
+        out.append(_metric(f"{len(latest.get('entries') or [])} / {len(latest.get('exits') or [])}",
+                           "Entries / exits",
+                           f"+{_pct(latest.get('entry_weight'))} / −{_pct(latest.get('exit_weight'))}"))
+        out.append(_metric(_signed_int(latest.get("holdings_count_change")), "Holdings count change"))
+        out.append(_metric(_tsigned_num(latest.get("effn_change"), 1), "Effective-N change",
+                           f"HHI {_tsigned_num(latest.get('hhi_change'), 4)}"))
+        out.append("</div>")
+        if latest.get("unattributable_weight"):
+            out.append(f"<p class='caveat'>Unattributable: {_pct(latest.get('unattributable_weight'))} "
+                       "of prior weight lacked interval price data and was excluded from the "
+                       "active/passive split (not counted as trading).</p>")
+        out.append(_chart(data, "turnover_time", "Turnover over time"))
+        out.append(_chart(data, "turnover_tornado", "Largest active weight changes"))
+        out.append(_chart(data, "weight_history", "Top-holdings weight history"))
+        out += _render_top_moves(latest)
+    else:
+        out.append(f"<p class='sub'>{_esc(t.get('insufficient_state'))}</p>")
+
+    out.append(f"<div class='caveat'>{_esc(t.get('methodology'))}</div>")
+    return out
+
+
+def _render_top_moves(latest: Mapping[str, Any]) -> list[str]:
+    ups, downs = latest.get("top_increases") or [], latest.get("top_decreases") or []
+    if not ups and not downs:
+        return []
+    def _rows(moves):
+        return "".join(
+            f"<tr data-symbol='{_esc(m['symbol'])}' class='clickable'><td>{_esc(m['symbol'])}</td>"
+            f"<td class='num'>{_signed(m['active'])}</td></tr>" for m in moves)
+    return [
+        "<div class='split'>",
+        f"<table><thead><tr><th>Largest increases</th><th>Active Δ</th></tr></thead><tbody>{_rows(ups)}</tbody></table>",
+        f"<table><thead><tr><th>Largest decreases</th><th>Active Δ</th></tr></thead><tbody>{_rows(downs)}</tbody></table>",
+        "</div>",
+    ]
+
+
+def _signed_int(v: Any) -> str:
+    return "n/a" if v is None else f"{v:+d}"
+
+
+def _tsigned_num(v: Any, places: int = 1) -> str:
+    """Signed plain number (not a percent) — for effN/HHI deltas."""
+    return "n/a" if v is None else f"{v:+.{places}f}"
 
 
 def _render_performance(data: Mapping[str, Any]) -> list[str]:

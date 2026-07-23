@@ -343,3 +343,77 @@ def test_charts_deterministic():
     it = _interval_dict()
     assert ch.chart_turnover_over_time([it]) == ch.chart_turnover_over_time([it])
     assert ch.chart_weight_change_tornado(it) == ch.chart_weight_change_tornado(it)
+
+
+# --- Phase 6a: orchestration + report wiring ---------------------------------
+
+def test_orchestration_excludes_non_equity_and_computes_tier2(tmp_path):
+    import pandas as pd
+    from fund_analyzer import history, turnover_engine as te
+
+    db = tmp_path / "h.db"
+    history.record_run(db, {"fund": "TFND", "holdings_as_of": "2026-01-01", "holdings_full": True,
+        "total_holdings_count": 4, "rows_ext": [
+        {"symbol": "A", "weight": 0.40, "flags": []}, {"symbol": "B", "weight": 0.30, "flags": []},
+        {"symbol": "C", "weight": 0.20, "flags": []}, {"symbol": "CASH", "weight": 0.10, "flags": ["non-equity"]}]},
+        ts_utc="2026-01-01T00:00:00Z")
+    history.record_run(db, {"fund": "TFND", "holdings_as_of": "2026-03-02", "holdings_full": True,
+        "total_holdings_count": 4, "rows_ext": [
+        {"symbol": "A", "weight": 0.30, "flags": []}, {"symbol": "B", "weight": 0.35, "flags": []},
+        {"symbol": "D", "weight": 0.25, "flags": []}, {"symbol": "CASH", "weight": 0.10, "flags": ["non-equity"]}]},
+        ts_utc="2026-03-02T00:00:00Z")
+
+    class FlatMarket:
+        def get_price_history(self, sym):
+            idx = pd.date_range("2025-12-01", "2026-04-01", freq="D")
+            return {"total_return": pd.Series(100.0, index=idx)}
+
+    block = te.compute_turnover_block("TFND", db=db, market=FlatMarket(),
+                                      reported_ratio=0.35, reported_as_of="2025-12-31")
+    lt = block.latest
+    assert block.tier == tn.TIER_SNAPSHOT
+    # flat prices → all active; ½·(|−.1|+|.05|+.2 exit+.25 entry) = 0.30
+    assert _approx(lt.active_turnover, 0.30)
+    assert _approx(lt.active_turnover_annualized, 0.30 * 365.0 / 60.0)
+    assert [e["symbol"] for e in lt.entries] == ["D"]
+    assert [e["symbol"] for e in lt.exits] == ["C"]
+    assert "CASH" not in lt.top_increases + lt.top_decreases + \
+           [e["symbol"] for e in lt.entries]        # non-equity excluded
+    assert _approx(lt.stability, 0.70 / 0.90)
+
+
+def test_report_builder_renders_turnover_section():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("trb", "tests/test_report_builder.py")
+    trb = importlib.util.module_from_spec(spec); spec.loader.exec_module(trb)
+    from fund_analyzer.report import builder
+
+    bundle = trb._bundle()
+    s0 = _snap("2026-01-01", {"A": 0.5, "B": 0.3, "C": 0.2})
+    s1 = _snap("2026-03-02", {"A": 0.4, "B": 0.3, "D": 0.3})
+    it = tn.compute_interval_turnover(s0, s1, {"A": 0.1, "B": -0.05, "C": 0.0})
+    blk = tn.assemble_turnover_block(reported_ratio=0.35, reported_as_of="2025-12-31",
+                                     intervals=[it], n_snapshots=2, min_interval_days=20).to_dict()
+    blk["weight_history"] = {"series": [], "top": []}
+    bundle["turnover"] = blk
+    data = builder.compute_report(bundle)
+    html = builder.render_html(data)
+    assert "Holdings changes &amp; turnover" in html
+    assert "Turnover — Reported turnover" in html            # dashboard line
+    assert any(s.metric == "turnover" for s in data["conclusion"])
+    assert data["charts"].get("turnover_time") and data["charts"].get("turnover_tornado")
+
+
+def test_report_tier3_state_when_no_history():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("trb", "tests/test_report_builder.py")
+    trb = importlib.util.module_from_spec(spec); spec.loader.exec_module(trb)
+    from fund_analyzer.report import builder
+    bundle = trb._bundle()
+    blk = tn.assemble_turnover_block(reported_ratio=None, reported_as_of=None,
+                                     intervals=[], n_snapshots=1, min_interval_days=20).to_dict()
+    blk["weight_history"] = {"series": [], "top": []}
+    bundle["turnover"] = blk
+    html = builder.render_html(builder.compute_report(bundle))
+    assert "populates as you analyze" in html
+    assert "not reported" in html
