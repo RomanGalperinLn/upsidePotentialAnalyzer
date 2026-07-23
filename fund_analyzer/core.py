@@ -241,12 +241,20 @@ def normalize_ticker(raw: str) -> str:
     ticker = raw.strip()
     while ticker.startswith("$"):
         ticker = ticker[1:]
-    ticker = ticker.strip().upper()
+    ticker = ticker.strip()
     if not ticker:
         raise FundAnalyzerError("No ticker provided.")
     if " " in ticker:
         raise FundAnalyzerError("Enter a ticker, not a fund name.")
-    return ticker
+    # Security allowlist (T3): reject anything that is not a real ticker BEFORE
+    # it can be interpolated into a provider URL or a filesystem path — this is
+    # the boundary that blocks query/CRLF injection and path traversal.
+    from .security import UnsafeInputError, sanitize_ticker
+
+    try:
+        return sanitize_ticker(ticker)
+    except UnsafeInputError as exc:
+        raise FundAnalyzerError(str(exc)) from exc
 
 
 def normalize_weights(weights: Sequence[float]) -> list[float]:

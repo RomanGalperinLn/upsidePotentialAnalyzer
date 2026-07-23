@@ -146,10 +146,20 @@ class FmpClient:
     # -- shared request path -------------------------------------------------
 
     def _sanitize(self, text: str) -> str:
-        """Scrub the API key from any outbound string (logs, errors)."""
-        if self._api_key and self._api_key in text:
-            text = text.replace(self._api_key, "***")
-        return text
+        """Scrub the API key from any outbound string (logs, errors).
+
+        Redacts the raw key AND its url-encoded form (the request URL carries the
+        key encoded, so an echoed query would otherwise leak it), plus any
+        key-shaped ``apikey=``/token substring as a safety net (T1).
+        """
+        import urllib.parse
+
+        from ..security import redact_secrets
+
+        out = redact_secrets(text, extra=self._api_key or None)
+        if self._api_key:  # also the url-encoded form the request URL carries
+            out = out.replace(urllib.parse.quote(self._api_key, safe=""), "***")
+        return out
 
     def _get(
         self, endpoint: str, cache_suffix: str, **params: Any

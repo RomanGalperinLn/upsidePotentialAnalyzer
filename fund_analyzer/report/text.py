@@ -445,7 +445,14 @@ _CSV_FIELDS = (
 
 
 def write_csv(report: FundReport, path: str | Path) -> None:
-    """Write one row per holding to ``path`` as CSV (flags joined with ``|``)."""
+    """Write one row per holding to ``path`` as CSV (flags joined with ``|``).
+
+    Every cell is passed through the CSV-injection guard (T5) so a provider- or
+    issuer-supplied name/symbol beginning with ``= + - @`` cannot execute when
+    the file is opened in a spreadsheet.
+    """
+    from ..security import sanitize_csv_cell
+
     holdings = to_dict(report)["holdings"]
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=_CSV_FIELDS)
@@ -453,4 +460,4 @@ def write_csv(report: FundReport, path: str | Path) -> None:
         for entry in holdings:
             entry = dict(entry)
             entry["flags"] = "|".join(entry["flags"])
-            writer.writerow(entry)
+            writer.writerow({k: sanitize_csv_cell(v) for k, v in entry.items()})

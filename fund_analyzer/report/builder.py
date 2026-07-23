@@ -1013,6 +1013,8 @@ def write_csv_from_result(data: Mapping[str, Any], path: str) -> None:
     """
     import csv
 
+    from ..security import sanitize_csv_row
+
     columns = [
         "symbol", "name", "sector", "weight", "price", "target", "upside",
         "target_low", "target_high", "n_analysts", "target_source", "flags",
@@ -1021,10 +1023,11 @@ def write_csv_from_result(data: Mapping[str, Any], path: str) -> None:
         writer = csv.writer(handle, lineterminator="\n")
         writer.writerow(columns)
         for row in (data.get("analysis") or {}).get("rows_ext") or []:
-            writer.writerow([
+            # Every cell through the CSV-injection guard (T5).
+            writer.writerow(sanitize_csv_row([
                 row.get("symbol"), row.get("name"), row.get("sector"),
                 row.get("weight"), row.get("price"), row.get("target"),
                 row.get("upside"), row.get("target_low"), row.get("target_high"),
                 row.get("n_analysts"), row.get("target_stat"),
                 "|".join(row.get("flags") or []),
-            ])
+            ]))

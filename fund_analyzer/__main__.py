@@ -96,6 +96,11 @@ def _configure_logging(verbose: bool) -> None:
         format="%(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    # T1: scrub key-shaped values from every log record (covers --verbose, which
+    # logs provider URLs that carry ?apikey=...).
+    from .security import install_log_redaction
+
+    install_log_redaction()
     if not verbose:
         # yfinance logs scary-looking per-symbol errors we already handle.
         logging.getLogger("yfinance").setLevel(logging.CRITICAL)

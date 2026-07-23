@@ -30,8 +30,14 @@ def _esc(v: Any) -> str:
 
 
 def stock_report_filename(symbol: str, date_str: str, ext: str = "html") -> str:
-    """`{TICKER}_{YYYY-MM-DD}_stock_report.html|pdf` (§11)."""
-    return f"{symbol.upper()}_{date_str}_stock_report.{ext}"
+    """`{TICKER}_{YYYY-MM-DD}_stock_report.html|pdf` (§11).
+
+    The symbol is passed through :func:`security.safe_filename` so a stray
+    unsanitized value can never introduce path separators or traversal (T3).
+    """
+    from ..security import safe_filename
+
+    return f"{safe_filename(symbol.upper(), default='STOCK')}_{date_str}_stock_report.{ext}"
 
 
 _STYLE_RE = re.compile(r"<style.*?</style>", re.S)

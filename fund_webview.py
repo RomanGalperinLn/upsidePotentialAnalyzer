@@ -338,6 +338,9 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.DEBUG if args.debug else logging.INFO,
         format="%(levelname)s %(name)s: %(message)s",
     )
+    from fund_analyzer.security import install_log_redaction
+
+    install_log_redaction()   # T1: redact key-shaped values from all log output
     if args.selfcheck:
         return selfcheck()
     if args.serve:
