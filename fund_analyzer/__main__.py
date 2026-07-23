@@ -252,6 +252,8 @@ def format_benchmark_trace(payload: dict) -> str:
     lines.append(f"  raw category:   {payload.get('category') or '(none)'}")
     lines.append(f"  family:         {payload.get('family')}  "
                  f"(margin {payload.get('validation_margin')}, min_obs {payload.get('validation_min_obs')})")
+    if payload.get("holdings_note"):
+        lines.append(f"  note:           {payload['holdings_note']}")
     lines.append("")
     lines.append("  Layers")
     for t in res.get("trace") or []:

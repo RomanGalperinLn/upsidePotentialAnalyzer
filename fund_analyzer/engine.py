@@ -37,6 +37,7 @@ from .config import Config, load_config
 from .core import (
     FundAnalyzerError,
     FundReport,
+    HoldingsUnavailableError,
     analyze,
     attribute_change,
     compute_overlap,
@@ -196,10 +197,17 @@ def analyze_fund(
             max_workers=max_workers if max_workers is not None else config.max_workers,
             fetch_implied=(mode == "implied_move"),
         )
+    except HoldingsUnavailableError:
+        # Already a ValueError subclass, so the documented contract holds —
+        # but the TYPE must survive: benchmark_debug degrades to a
+        # registry/category-only resolution on exactly this error, and the
+        # old blanket re-wrap erased it (audit F-1: VBTLX/WCMIX could never
+        # reach the resolver even though the registry knew their benchmarks).
+        raise
     except FundAnalyzerError as exc:
-        # NotAFundError / HoldingsUnavailableError / YahooBlockedError / …:
-        # all already carry a human-readable message. Normalize the type to
-        # the documented ValueError so callers have one thing to catch.
+        # NotAFundError / YahooBlockedError / …: all already carry a
+        # human-readable message. Normalize the type to the documented
+        # ValueError so callers have one thing to catch.
         raise ValueError(str(exc)) from exc
 
     result = report_to_result(report)
@@ -822,10 +830,24 @@ def analyze_holding(
 
     symbol_prices = _prices(target)
     fund_prices = _prices(ticker)
-    # benchmark for the fund (metadata resolve is enough to pick the proxy)
+    # Benchmark for the fund. Empirical validation MUST run here too — the
+    # detail view's beta is user-facing, and skipping the returns_fetcher left
+    # this path on the raw metadata guess while the report auto-switched
+    # (audit F-5: report and holding detail could name different benchmarks).
+    # Candidate histories go through the shared cache, so the cost is one-time.
     resolver_cfg = bench.ResolverConfig.from_config(config)
+
+    def _bench_returns(sym: str):
+        from .analytics import to_returns, window_slice
+
+        series = _prices(sym)
+        if series is None or len(series) < 2:
+            return None
+        return to_returns(window_slice(series, str(getattr(config, "validation_window", "3y"))), "weekly")
+
     resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {},
-                               holdings=analysis.get("rows_ext"), config=resolver_cfg)
+                               holdings=analysis.get("rows_ext"), config=resolver_cfg,
+                               returns_fetcher=_bench_returns)
     benchmark_symbol = resolution.primary
     benchmark_prices = _prices(benchmark_symbol) if benchmark_symbol else None
 
@@ -892,8 +914,19 @@ def fund_visual_analytics(
         price_series[r["symbol"]] = (market.get_price_history(r["symbol"]) or {}).get("total_return")
     fund_prices = (market.get_price_history(ticker) or {}).get("total_return")
 
+    # Validation runs here too — the bubble map's benchmark line must be the
+    # same empirically-validated primary the report shows (audit F-5).
+    def _bench_returns(sym: str):
+        from .analytics import to_returns, window_slice
+
+        series = (market.get_price_history(sym) or {}).get("total_return")
+        if series is None or len(series) < 2:
+            return None
+        return to_returns(window_slice(series, str(getattr(config, "validation_window", "3y"))), "weekly")
+
     resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {}, holdings=rows_ext,
-                               config=bench.ResolverConfig.from_config(config))
+                               config=bench.ResolverConfig.from_config(config),
+                               returns_fetcher=_bench_returns)
     bench_sym = resolution.primary
     bench_prices = (market.get_price_history(bench_sym) or {}).get("total_return") if bench_sym else None
 
@@ -1143,11 +1176,22 @@ def benchmark_debug(
         raise ValueError(str(exc)) from exc
 
     config = get_config()
-    analysis = analyze_fund(ticker, top_n=top_n, record_history=False, max_workers=config.max_workers)
-    rows_ext = [
-        r for r in analysis.get("rows_ext", [])
-        if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
-    ]
+    # Missing holdings must NOT abort resolution: the registry (Layer 0) and
+    # category (Layer 1) need no holdings at all, and the registry exists
+    # precisely for funds Yahoo can't serve holdings for (audit F-1). Degrade
+    # to holdings=[] and let the resolver disclose what it had to work with.
+    holdings_note: str | None = None
+    try:
+        analysis = analyze_fund(ticker, top_n=top_n, record_history=False,
+                                max_workers=config.max_workers)
+        rows_ext = [
+            r for r in analysis.get("rows_ext", [])
+            if r.get("symbol") and "non-equity" not in (r.get("flags") or [])
+        ]
+    except HoldingsUnavailableError as exc:
+        rows_ext = []
+        holdings_note = (f"Holdings unavailable for {ticker} ({exc}); resolved from "
+                         "registry/category metadata and return history only.")
     cache = Cache()
     market = MarketDataProvider(cache=cache)
     meta = market.get_fund_meta(ticker) or {}
@@ -1179,6 +1223,7 @@ def benchmark_debug(
         "family": resolver_cfg.family,
         "validation_margin": resolver_cfg.validation_margin,
         "validation_min_obs": resolver_cfg.validation_min_obs,
+        "holdings_note": holdings_note,
         "resolution": resolution.to_dict(),
     }
 

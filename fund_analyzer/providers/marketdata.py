@@ -161,7 +161,12 @@ class MarketDataProvider:
                 funds = ticker.funds_data
                 overview = getattr(funds, "fund_overview", None) or {}
                 if isinstance(overview, dict):
-                    data.setdefault("category", overview.get("categoryName"))
+                    # NOT setdefault: "category" was already set (possibly to
+                    # None) from .info above, and setdefault never replaces an
+                    # existing None — which silently killed this fallback and
+                    # with it the resolver's whole category layer (audit F-2).
+                    if not data.get("category"):
+                        data["category"] = overview.get("categoryName")
                     data["legal_type"] = overview.get("legalType")
                 weights = getattr(funds, "sector_weightings", None)
                 if isinstance(weights, dict) and weights:

@@ -266,7 +266,10 @@ def _resolve_benchmark(symbol, meta, market, config):
         def returns_fetcher(sym: str):
             ser = _price(market, sym)
             return an.to_returns(ser, "weekly") if ser is not None else None
-        return bench.resolve(symbol, meta, returns_fetcher=returns_fetcher)
+        # config= must be passed: without it the resolver silently ignores the
+        # user's benchmark_matrix/family/margin settings (audit F-8).
+        return bench.resolve(symbol, meta, returns_fetcher=returns_fetcher,
+                             config=bench.ResolverConfig.from_config(config))
     except Exception:
         log.debug("benchmark resolution failed for %s", symbol, exc_info=True)
         return None

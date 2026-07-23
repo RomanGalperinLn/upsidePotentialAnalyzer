@@ -1,315 +1,486 @@
-"""Size × style benchmark-selection tests — the small/mid-cap fix. Offline."""
+"""Benchmark resolver tests — offline, deterministic (synthetic returns).
+
+Covers the four-layer resolver (registry → category → holdings → empirical
+validation): the named ARTSX/WCM regressions, the researched matrix cells, the
+loud UNRESOLVED/UNSUPPORTED/PROXY_GAP flags, precedence (manual > registry >
+category > holdings), key normalization, determinism, trace completeness, and
+the Layer-3 validator's validate / auto-switch / conflict / margin-boundary /
+insufficient-history behaviors with hand-built return series.
+"""
 
 from __future__ import annotations
 
+import numpy as np
+import pandas as pd
 import pytest
 
-from fund_analyzer.benchmarks import (
-    DEFAULT_CAP_TIER_BOUNDS,
-    Benchmark,
-    classify_cap,
-    detect_tier_style,
+from fund_analyzer import benchmark as bench
+from fund_analyzer.benchmark import (
+    ResolverConfig,
+    build_candidate_pool,
+    load_matrix,
+    load_registry,
     parse_category,
-    select_benchmarks,
-    select_with_detection,
-    weighted_median,
+    resolve,
 )
 
-LARGE_CAP_SYMBOLS = {"SPY", "IVV", "IVE", "IVW", "VOO"}
+SPY_LIKE = {"SPY", "IVV", "VOO", "IVE", "IVW"}  # things a small/intl fund must never get
 
 
-def _primary(picks: list[Benchmark]) -> Benchmark:
-    return next((b for b in picks if b.role in ("primary", "override")), picks[0])
+def cfg(**over):
+    base = dict(matrix=load_matrix(), registry=load_registry())
+    base.update(over)
+    return ResolverConfig(**base)
 
 
-def _holdings(*caps_and_weights) -> list[dict]:
-    return [
-        {"symbol": f"H{i}", "weight": w, "market_cap": c, "flags": []}
-        for i, (c, w) in enumerate(caps_and_weights)
-    ]
+def _holdings(*pairs, symbol="AAA"):
+    """(cap, weight) → holding rows with US-plain symbols unless overridden."""
+    return [{"symbol": f"{symbol}{i}", "market_cap": c, "weight": w, "flags": []}
+            for i, (c, w) in enumerate(pairs)]
 
 
-# --- category parsing (§2.1) --------------------------------------------------
+def _foreign_holdings(*pairs):
+    return [{"symbol": f"X{i}.L", "market_cap": c, "weight": w, "flags": []}
+            for i, (c, w) in enumerate(pairs)]
+
+
+# --- synthetic returns (Layer 3) ---------------------------------------------
+
+WEEKS = pd.date_range("2021-01-01", periods=160, freq="W")
+
+
+def _streams(symbols, seed=0):
+    rng = np.random.RandomState(seed)
+    return {s: pd.Series(rng.normal(0.001, 0.02, len(WEEKS)), index=WEEKS) for s in symbols}
+
+
+def _fetcher(fund_series, streams, fund="FUND"):
+    store = dict(streams)
+    store[fund.upper()] = fund_series
+
+    def fetch(symbol):
+        return store.get(symbol.upper())
+
+    return fetch
+
+
+def _track(streams, target, weight=0.95, seed=1):
+    rng = np.random.RandomState(seed)
+    noise = pd.Series(rng.normal(0, 0.02, len(WEEKS)), index=WEEKS)
+    return weight * streams[target] + (1 - weight) * noise
+
+
+# ============================================================================
+#  Category parsing (region FIRST, then size/style) — §2
+# ============================================================================
 
 
 class TestParseCategory:
-    @pytest.mark.parametrize(
-        "text,tier,style",
-        [
-            ("Small Cap Value", "small", "value"),
-            ("Mid-Cap Growth", "mid", "growth"),
-            ("Large Blend", "large", "blend"),
-            ("SMALL-CAP CORE", "small", "blend"),
-            ("Micro Cap", "micro", None),
-            ("Mid Cap", "mid", None),
-            ("smid blend", "multi", "blend"),
-            ("Small/Mid-Cap Value", "multi", "value"),
-            ("small & mid growth", "multi", "growth"),
-            ("Total Stock Market", "total_market", None),
-            ("All-Cap Value", "multi", "value"),
-            ("Large Growth", "large", "growth"),
-        ],
-    )
-    def test_tier_and_style(self, text, tier, style):
-        assert parse_category(text) == (tier, style)
+    @pytest.mark.parametrize("text,region,tier,style", [
+        ("Large Value", "us", "large", "value"),
+        ("Large Blend", "us", "large", "blend"),
+        ("Large Growth", "us", "large", "growth"),
+        ("Mid-Cap Value", "us", "mid", "value"),
+        ("Mid-Cap Blend", "us", "mid", "blend"),
+        ("Mid-Cap Growth", "us", "mid", "growth"),
+        ("Small Value", "us", "small", "value"),
+        ("Small Blend", "us", "small", "blend"),
+        ("Small Growth", "us", "small", "growth"),
+        ("small-cap  growth", "us", "small", "growth"),   # spacing/case
+        ("SMID Blend", "us", "smid", "blend"),
+        ("Small/Mid Growth", "us", "smid", "growth"),
+        ("Foreign Large Growth", "intl", "large", "growth"),
+        ("Foreign Large Blend", "intl", "large", "blend"),
+        ("Foreign Large Value", "intl", "large", "value"),
+        ("Foreign Small/Mid Growth", "intl", "smid", "growth"),
+        ("Diversified Emerging Mkts", "intl", None, None),
+        ("World Large-Stock Blend", "global", "large", "blend"),
+        ("Global Large-Cap", "global", "large", None),
+        ("Europe Stock", "intl", None, None),
+        ("Japan Stock", "intl", None, None),
+    ])
+    def test_region_tier_style(self, text, region, tier, style):
+        p = parse_category(text)
+        assert p["region"] == region, p
+        assert p["tier"] == tier, p
+        assert p["style"] == style, p
 
-    def test_none_category(self):
-        assert parse_category(None) == (None, None)
-        assert parse_category("") == (None, None)
+    def test_sector_names(self):
+        assert parse_category("Technology")["sector"] == "technology"
+        assert parse_category("Health")["sector"] == "healthcare"
+        assert parse_category("Real Estate")["sector"] == "real_estate"
+
+    def test_equal_weight(self):
+        assert parse_category("Large Blend Equal Weight")["equal_weight"] is True
 
     def test_smid_not_swallowed_by_small(self):
-        # "small/mid" must resolve to multi, not small.
-        assert parse_category("Small/Mid Blend")[0] == "multi"
-
-
-# --- weighted median + classification (§2.2) ---------------------------------
-
-
-class TestWeightedMedianCap:
-    def test_uses_median_not_mean(self):
-        # 90% weight at $1B, 10% at $3T. Mean ≈ $301B (large); median = $1B.
-        pairs = [(0.9, 1e9), (0.1, 3e12)]
-        assert weighted_median(pairs) == pytest.approx(1e9)
-        mean = sum(w * v for w, v in pairs) / sum(w for w, _ in pairs)
-        assert mean > 2e11  # the mean would wrongly say large-cap
-
-    def test_median_crosses_half_weight(self):
-        pairs = [(0.2, 1e9), (0.2, 2e9), (0.2, 3e9), (0.4, 8e9)]
-        # cumulative crosses 0.5 at the $3B holding.
-        assert weighted_median(pairs) == pytest.approx(3e9)
+        assert parse_category("Small/Mid Blend")["tier"] == "smid"
 
     def test_empty(self):
-        assert weighted_median([]) is None
-        assert weighted_median([(0.0, 1e9)]) is None
-
-    @pytest.mark.parametrize(
-        "cap,tier",
-        [(100e6, "micro"), (299e6, "micro"), (300e6, "small"), (1.9e9, "small"),
-         (2e9, "mid"), (9e9, "mid"), (10e9, "large"), (3e12, "large")],
-    )
-    def test_classify_boundaries(self, cap, tier):
-        assert classify_cap(cap, DEFAULT_CAP_TIER_BOUNDS) == tier
-
-    def test_classify_none(self):
-        assert classify_cap(None, DEFAULT_CAP_TIER_BOUNDS) is None
-        assert classify_cap(0, DEFAULT_CAP_TIER_BOUNDS) is None
+        p = parse_category(None)
+        assert p["region"] is None and p["tier"] is None and p["style"] is None
 
 
-# --- tier/style resolution (§2) ----------------------------------------------
+# ============================================================================
+#  Named regressions — the whole point (§6, §7.1–7.2)
+# ============================================================================
 
 
-class TestDetectTierStyle:
-    def test_category_only(self):
-        det = detect_tier_style({"category": "Small Growth"}, None, DEFAULT_CAP_TIER_BOUNDS)
-        assert det.tier == "small" and det.style == "growth"
-        assert "stated category" in det.method
+class TestNamedRegressions:
+    def test_artsx_registry_iwo_primary_iwm_stated_never_spy(self):
+        r = resolve("ARTSX", {"category": "Small Growth"}, config=cfg())
+        assert r.primary == "IWO"          # Russell 2000 Growth (like-for-like)
+        assert r.stated == "IWM"           # Russell 2000 (stated)
+        assert r.region == "us" and r.tier == "small" and r.style == "growth"
+        symbols = {b.symbol for b in r.benchmarks()}
+        assert symbols.isdisjoint(SPY_LIKE)      # never SPY / S&P proxies
+        assert "IJH" not in symbols and "IJT" not in symbols  # never S&P family
 
-    def test_holdings_only(self):
-        det = detect_tier_style({}, _holdings((5e9, 0.5), (6e9, 0.5)), DEFAULT_CAP_TIER_BOUNDS)
-        assert det.tier == "mid"
-        assert "median cap" in det.method
+    @pytest.mark.parametrize("fund", ["WCMRX", "WCMIX"])
+    def test_wcm_registry_acwx_region_intl_us_matrix_untouched(self, fund):
+        r = resolve(fund, {"category": "Foreign Large Growth"}, config=cfg())
+        assert r.primary == "ACWX"
+        assert r.region == "intl"
+        # US size×style matrix must NOT have been consulted: the matrix trace
+        # verdict is an intl cell, and no us tier drove the choice.
+        matrix_layers = [t for t in r.trace if t.layer == "matrix"]
+        assert matrix_layers and matrix_layers[0].input.startswith("intl/")
+        assert r.tier_source.startswith("registry")
 
-    def test_agreement(self):
-        det = detect_tier_style(
-            {"category": "Mid-Cap Blend"}, _holdings((5e9, 1.0)), DEFAULT_CAP_TIER_BOUNDS
-        )
-        assert det.tier == "mid" and det.discrepancy is None
-        assert "agree" in det.method
+    def test_non_registry_foreign_large_growth_still_acwx_not_efa(self):
+        # A fund NOT in the registry, only a category → region=intl → ACWX,
+        # never EFA (the old crude-substring bug) and never a US cell.
+        r = resolve("FOOBR", {"category": "Foreign Large Growth"}, config=cfg())
+        assert r.primary == "ACWX" and r.region == "intl"
+        assert r.primary not in SPY_LIKE
 
-    def test_disagreement_smaller_holdings_win(self):
-        # Category says mid; holdings median cap is small ($800M) despite a
-        # megacap outlier — smaller-than-stated survives the upward sampling
-        # bias, so holdings win and the discrepancy is disclosed (§2.2).
-        det = detect_tier_style(
-            {"category": "Mid-Cap Blend"},
-            _holdings((800e6, 0.3), (900e6, 0.3), (3e12, 0.1), (700e6, 0.3)),
-            DEFAULT_CAP_TIER_BOUNDS,
-        )
-        assert det.tier == "small"
-        assert det.discrepancy is not None
-        assert "small-cap" in det.discrepancy and "mid-cap" in det.discrepancy
-
-    def test_larger_holdings_than_category_keeps_category(self):
-        # A genuine small-cap fund (like VB): its top-weighted holdings have
-        # grown into large names, so the holdings median skews LARGE. This is
-        # the sampling-bias direction and must NOT override — stated small-cap
-        # is kept, with the artifact disclosed. (Regression for the VB bug.)
-        det = detect_tier_style(
-            {"category": "Small Blend"},
-            _holdings((30e9, 0.3), (40e9, 0.3), (35e9, 0.4)),  # median ~$37B
-            DEFAULT_CAP_TIER_BOUNDS,
-        )
-        assert det.tier == "small"  # category retained, NOT large
-        assert det.discrepancy is None
-        assert det.compromise is not None and "skews larger" in det.compromise
-
-    def test_smaller_holdings_than_category_overrides(self):
-        # Holdings SMALLER than stated survive the upward bias → credible.
-        det = detect_tier_style(
-            {"category": "Large Blend"},
-            _holdings((900e6, 0.5), (800e6, 0.5)),
-            DEFAULT_CAP_TIER_BOUNDS,
-        )
-        assert det.tier == "small" and det.discrepancy is not None
-
-    def test_undetermined_falls_back_to_total_market(self):
-        det = detect_tier_style({}, None, DEFAULT_CAP_TIER_BOUNDS)
-        assert det.tier == "total_market"  # NOT large-cap (§2.3)
-        assert "undetermined" in det.method
-
-    def test_smid_straddle_detected(self):
-        # Weight split across small and mid, no tier ≥ 60% → multi.
-        det = detect_tier_style(
-            {}, _holdings((1e9, 0.5), (5e9, 0.5)), DEFAULT_CAP_TIER_BOUNDS
-        )
-        assert det.tier == "multi"
-
-    def test_style_undetermined_defaults_blend(self):
-        det = detect_tier_style({"category": "Small Cap"}, None, DEFAULT_CAP_TIER_BOUNDS)
-        assert det.style == "blend" and det.style_resolved is False
+    def test_non_registry_small_growth_uses_russell_not_sp(self):
+        r = resolve("PRDSX", {"category": "Small Growth"}, config=cfg())
+        assert r.primary == "IWO"  # Russell 2000 Growth, not IJT (S&P 600)
 
 
-# --- the reported bug: small/mid must NOT get a large-cap primary ------------
+# ============================================================================
+#  Region resolved BEFORE size/style (R2)
+# ============================================================================
 
 
-class TestSizeCorrectPrimary:
-    @pytest.mark.parametrize(
-        "fund,category,expected",
-        [
-            ("PENNX", "Mid-Cap Growth", "IJK"),
-            ("VMGMX", "Mid-Cap Blend", "IJH"),
-            ("MIDVAL", "Mid-Cap Value", "IJJ"),
-            ("PRDSX", "Small Growth", "IJT"),
-            ("DFSVX", "Small Value", "IJS"),
-            ("VSMAX", "Small Blend", "IJR"),
-            ("DODGX", "Large Value", "IVE"),
-            ("BIGGR", "Large Growth", "IVW"),
-        ],
-    )
-    def test_tier_style_cell_resolves(self, fund, category, expected):
-        picks = select_benchmarks(fund, {"category": category})
-        assert _primary(picks).symbol == expected
+class TestRegionBeforeSizeStyle:
+    def test_intl_category_never_hits_us_tier_cell(self):
+        r = resolve("XINTL", {"category": "Foreign Large Value"}, config=cfg())
+        assert r.region == "intl"
+        matrix_layer = next(t for t in r.trace if t.layer == "matrix")
+        assert matrix_layer.input.startswith("intl/")
 
-    @pytest.mark.parametrize(
-        "fund,category",
-        [("PENNX", "Mid-Cap Growth"), ("VMGMX", "Mid-Cap Blend"),
-         ("PRDSX", "Small Growth"), ("DFSVX", "Small Value"),
-         ("VSMAX", "Small Blend")],
-    )
-    def test_small_and_mid_never_large_cap_primary(self, fund, category):
-        # The bug: these used to resolve to SPY. Explicit regression guard.
-        primary = _primary(select_benchmarks(fund, {"category": category}))
-        assert primary.symbol not in LARGE_CAP_SYMBOLS, primary.symbol
-        assert primary.role == "primary"
+    def test_holdings_region_intl_from_foreign_listings(self):
+        # No category; mostly foreign-listed holdings → region intl (not us).
+        r = resolve("HLDG", {}, holdings=_foreign_holdings((5e9, 0.6), (8e9, 0.4)), config=cfg())
+        assert r.region == "intl"
 
-    def test_holdings_mislabel_still_avoids_large(self):
-        # Fund labeled mid but holdings are small → small primary, not SPY.
-        picks = select_benchmarks(
-            "FUND", {"category": "Mid-Cap Blend"},
-            holdings=_holdings((800e6, 0.5), (900e6, 0.5)),
-        )
-        assert _primary(picks).symbol == "IJR"  # small blend
+    def test_emerging_markets_category(self):
+        r = resolve("EMFND", {"category": "Diversified Emerging Mkts"}, config=cfg())
+        assert r.primary == "IEMG" and r.region == "intl"
 
 
-# --- secondary broad-market context (§3.6) -----------------------------------
+# ============================================================================
+#  Matrix cells — the researched table (§2)
+# ============================================================================
 
 
-class TestSecondaryContext:
-    def test_broad_secondary_present_and_labeled(self):
-        picks = select_benchmarks("PRDSX", {"category": "Small Growth"})
-        secondary = [b for b in picks if b.role == "secondary"]
-        assert secondary and secondary[0].symbol == "VTI"
-        assert "context" in secondary[0].rationale
-        # The primary (correct-tier), not the broad secondary, is first.
-        assert picks[0].role == "primary"
+class TestMatrixCells:
+    @pytest.mark.parametrize("category,expected", [
+        ("Large Value", "IWD"), ("Large Blend", "SPY"), ("Large Growth", "IWF"),
+        ("Mid-Cap Value", "IWS"), ("Mid-Cap Blend", "IWR"), ("Mid-Cap Growth", "IWP"),
+        ("Small Value", "IWN"), ("Small Blend", "IWM"), ("Small Growth", "IWO"),
+    ])
+    def test_us_nine_box_russell_default(self, category, expected):
+        r = resolve("USFND", {"category": category}, config=cfg())
+        assert r.primary == expected
 
-    def test_smid_adds_dominant_tier_secondary(self):
-        picks = select_benchmarks(
-            "SMIDF", {"category": "SMID Blend"},
-            holdings=_holdings((1e9, 0.55), (5e9, 0.45)),  # lean small
-        )
-        symbols = [b.symbol for b in picks]
-        assert "VTI" in symbols  # broad primary/secondary
-        assert "IJR" in symbols  # dominant small-cap lean
+    @pytest.mark.parametrize("category,expected", [
+        ("Small Growth", "IJT"), ("Large Value", "IVE"), ("Mid-Cap Blend", "IJH"),
+    ])
+    def test_sp_family_override(self, category, expected):
+        r = resolve("USFND", {"category": category}, config=cfg(family="sp"))
+        assert r.primary == expected
 
+    def test_smid_maps_to_vxf_with_proxy_gap(self):
+        r = resolve("SMIDF", {"category": "Small/Mid Blend"}, config=cfg())
+        assert r.primary == "VXF"
+        assert bench.FLAG_PROXY_GAP in r.flags
+        assert any("PROXY_GAP" in d for d in r.disclosures)
 
-# --- self-benchmark substitution ---------------------------------------------
+    def test_micro_cap(self):
+        r = resolve("MICRO", {"category": "Micro-Cap"}, config=cfg())
+        assert r.primary == "IWC"
 
+    def test_total_market(self):
+        r = resolve("TMKT", {"category": "Total Stock Market"}, config=cfg())
+        assert r.primary == "VTI"
 
-class TestSelfBenchmark:
-    def test_s_and_p_fund_substitutes_to_total_market(self):
-        # VOO tracks the S&P 500 = the large-blend benchmark IVV; substitute.
-        picks = select_benchmarks("VOO", {"category": "Large Blend"})
-        primary = _primary(picks)
-        assert primary.symbol == "VTI"
-        assert "itself" in primary.rationale or "tracks" in primary.rationale
+    def test_equal_weight(self):
+        r = resolve("EQWT", {"category": "Large Blend Equal Weight"}, config=cfg())
+        assert r.primary == "RSP"
 
-    def test_iwm_small_fund_not_benchmarked_against_iwm(self):
-        picks = select_benchmarks("IWM", {"category": "Small Blend"})
-        # IWM primary would be IJR (S&P 600), a different index — that's fine.
-        assert all(b.symbol != "IWM" for b in picks)
+    def test_intl_small(self):
+        r = resolve("ISML", {"category": "Foreign Small/Mid Blend"}, config=cfg())
+        assert r.primary == "SCZ"
 
+    def test_global(self):
+        r = resolve("GLOB", {"category": "World Large-Stock Blend"}, config=cfg())
+        assert r.primary == "ACWI"
 
-# --- non-equity / sector paths preserved (v4) --------------------------------
+    def test_sector_outranks_size(self):
+        r = resolve("TECH", {"category": "Technology"}, config=cfg())
+        assert r.primary == "XLK" and r.region == "sector"
 
-
-class TestPreservedPaths:
-    def test_bond_fund_gets_agg(self):
-        picks = select_benchmarks("BND", {"category": "Intermediate Core Bond"})
-        assert picks[0].symbol == "AGG" and picks[0].role == "asset-class"
-
-    def test_international_fund_gets_efa(self):
-        picks = select_benchmarks("VEA", {"category": "Foreign Large Blend"})
-        assert "EFA" in [b.symbol for b in picks]
-
-    def test_sector_fund_gets_sector_etf(self):
-        picks = select_benchmarks(
-            "SOXX", {"category": "Technology",
-                     "sector_weights": {"technology": 0.92, "energy": 0.08}},
-        )
-        assert _primary(picks).symbol == "XLK"
+    def test_bond_unsupported_flag(self):
+        r = resolve("BND", {"category": "Intermediate Core Bond"}, config=cfg())
+        assert r.primary == "AGG"
+        assert bench.FLAG_UNSUPPORTED in r.flags
+        assert r.secondary is None  # equity context suppressed
 
 
-# --- override + config --------------------------------------------------------
+# ============================================================================
+#  No silent SPY default — unresolved → VTI + UNRESOLVED (R1)
+# ============================================================================
 
 
-class TestOverrideAndConfig:
-    def test_manual_override_wins(self):
-        picks, det = select_with_detection(
-            "PRDSX", {"category": "Small Growth"}, override=["QQQ", "IWM"]
-        )
-        assert [b.symbol for b in picks] == ["QQQ", "IWM"]
-        assert all(b.role == "override" for b in picks)
-        assert det is None  # detection skipped under override
+class TestNoSilentDefault:
+    def test_unresolved_goes_to_vti_with_flag_not_spy(self):
+        r = resolve("MYSTERY", {}, config=cfg())
+        assert r.primary == "VTI"
+        assert bench.FLAG_UNRESOLVED in r.flags
+        assert all(b.symbol not in SPY_LIKE for b in r.benchmarks())
 
-    def test_custom_matrix(self):
-        matrix = {"mid": {"value": "MDYV", "blend": "MDY", "growth": "MDYG"}}
-        picks = select_benchmarks("MIDF", {"category": "Mid-Cap Growth"}, benchmark_matrix=matrix)
-        assert _primary(picks).symbol == "MDYG"
+    def test_unresolved_disclosed(self):
+        r = resolve("MYSTERY", {}, config=cfg())
+        assert any("UNRESOLVED" in d for d in r.disclosures)
 
-    def test_custom_cap_bounds_shift_classification(self):
-        # Raise the small/mid boundary to $5B → a $3B holding becomes small.
-        bounds = {"micro": 300e6, "small": 5e9, "mid": 20e9}
-        det = detect_tier_style({}, _holdings((3e9, 1.0)), bounds)
-        assert det.tier == "small"
+    def test_no_matrix_cell_yields_no_spy(self):
+        # Even an odd category never yields SPY as a fallback.
+        r = resolve("WEIRD", {"category": "Nontraditional Bond-ish Gibberish"}, config=cfg())
+        assert r.primary not in {"SPY", "IVV", "VOO"}
 
 
-# --- disclosure ---------------------------------------------------------------
+# ============================================================================
+#  Empirical validation (Layer 3) — synthetic returns
+# ============================================================================
 
 
-class TestDisclosure:
-    def test_rationale_names_tier_style_method(self):
-        picks = select_benchmarks(
-            "FUND", {"category": "Mid-Cap Blend"}, holdings=_holdings((5e9, 1.0))
-        )
-        rationale = _primary(picks).rationale
-        assert "mid-cap" in rationale and "blend" in rationale
+class TestEmpiricalValidator:
+    def test_validate_keeps_when_chosen_fits(self):
+        streams = _streams(["IWO", "IWM", "IWN", "VTI", "ACWX", "IWF", "IWP", "IWD"])
+        fund = _track(streams, "IWO")
+        r = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams))
+        assert r.primary == "IWO" and r.validated
+        assert bench.FLAG_AUTO_SWITCH not in r.flags
 
-    def test_detection_carries_discrepancy_for_report(self):
-        _picks, det = select_with_detection(
-            "FUND", {"category": "Mid-Cap Blend"},
-            holdings=_holdings((800e6, 1.0)),
-        )
-        assert det.tier == "small"
-        assert det.median_cap == pytest.approx(800e6)
-        assert det.discrepancy is not None
+    def test_auto_switch_within_region_for_inferred(self):
+        streams = _streams(["IWO", "IWM", "IWN", "VTI", "ACWX", "IWF", "IWP", "IWD", "IWS", "IWR"])
+        fund = _track(streams, "IWM")  # a small-blend, one step from small-growth
+        r = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams))
+        assert r.primary == "IWM"
+        assert bench.FLAG_AUTO_SWITCH in r.flags
+
+    def test_metadata_conflict_when_returns_track_other_region(self):
+        streams = _streams(["IWO", "IWM", "IWN", "VTI", "ACWX", "ACWI", "IWF", "IWP", "IWD"])
+        fund = _track(streams, "ACWX")  # intl — implausible for a us-small fund
+        r = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams))
+        assert r.primary == "ACWX"
+        assert bench.FLAG_METADATA_CONFLICT in r.flags
+
+    def test_registry_conflict_only_keeps_declared_on_marginal(self):
+        # ARTSX is registry-declared IWO; even if a same-region neighbor fits a
+        # touch better, the declaration is authoritative (no AUTO_SWITCH).
+        streams = _streams(["IWO", "IWM", "IWN", "VTI", "ACWX", "IWF", "IWP", "IWD", "IWS", "IWR"])
+        fund = 0.35 * streams["IWO"] + 0.70 * streams["IWM"]  # tracks IWM more
+        r = resolve("ARTSX", {"category": "Small Growth"}, config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams, fund="ARTSX"))
+        assert r.primary == "IWO"                       # declaration kept
+        assert bench.FLAG_AUTO_SWITCH not in r.flags
+
+    def test_insufficient_history_unvalidated_keeps_metadata(self):
+        short = pd.date_range("2023-01-01", periods=30, freq="W")
+        streams = {s: pd.Series(np.random.RandomState(3).normal(0, 0.02, 30), index=short)
+                   for s in ["IWO", "IWM", "VTI"]}
+        fund = pd.Series(np.random.RandomState(9).normal(0, 0.02, 30), index=short)
+        r = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams))
+        assert r.primary == "IWO"
+        assert bench.FLAG_UNVALIDATED in r.flags
+
+    def test_margin_boundary_flips_switch(self):
+        # Observe the R² gap between the metadata pick (IWO) and a better-fitting
+        # same-region neighbor (IWM), then bracket the margin to flip the switch.
+        streams = _streams(["IWO", "IWM", "IWN", "VTI", "ACWX", "IWF", "IWP", "IWD", "IWS", "IWR"])
+        fund = 0.30 * streams["IWO"] + 0.75 * streams["IWM"]  # IWM clearly dominant
+        probe = resolve("FUND", {"category": "Small Growth"}, config=cfg(validation_margin=0.0),
+                        returns_fetcher=_fetcher(fund, streams))
+        by = {c.symbol: c.r_squared for c in probe.candidates if c.r_squared is not None}
+        gap = by["IWM"] - by["IWO"]
+        assert gap > 0
+        loose = resolve("FUND", {"category": "Small Growth"},
+                        config=cfg(validation_margin=max(gap - 0.02, 0.0)),
+                        returns_fetcher=_fetcher(fund, streams))
+        tight = resolve("FUND", {"category": "Small Growth"},
+                        config=cfg(validation_margin=gap + 0.02),
+                        returns_fetcher=_fetcher(fund, streams))
+        assert loose.primary == "IWM" and bench.FLAG_AUTO_SWITCH in loose.flags
+        assert tight.primary == "IWO" and bench.FLAG_AUTO_SWITCH not in tight.flags
+
+
+# ============================================================================
+#  Precedence: manual override > registry > category > holdings
+# ============================================================================
+
+
+class TestPrecedence:
+    def test_manual_override_beats_registry(self):
+        r = resolve("ARTSX", {"category": "Small Growth"}, override=["SPY"], config=cfg())
+        assert r.primary == "SPY"
+        assert r.region_source == "manual override"
+
+    def test_override_still_shows_validation_table(self):
+        streams = _streams(["SPY", "IWO", "IWM", "VTI", "IWF"])
+        fund = _track(streams, "IWO")  # override SPY fits worse than IWO
+        r = resolve("ARTSX", {"category": "Small Growth"}, override=["SPY"], config=cfg(),
+                    returns_fetcher=_fetcher(fund, streams, fund="ARTSX"))
+        assert r.primary == "SPY"  # override never auto-switched
+        assert r.candidates and any(c.r_squared is not None for c in r.candidates)
+
+    def test_registry_beats_category(self):
+        # ARTSX registry says small/growth even if a (wrong) category is passed.
+        r = resolve("ARTSX", {"category": "Large Blend"}, config=cfg())
+        assert r.primary == "IWO" and r.tier_source.startswith("registry")
+
+    def test_holdings_override_tier_on_conflict(self):
+        # Category says mid, holdings clearly small → holdings win the tier (R4).
+        # Caps sit inside the recalibrated small band (1B ≤ cap < 8B).
+        r = resolve("CONF", {"category": "Mid-Cap Blend"},
+                    holdings=_holdings((3e9, 0.5), (5e9, 0.5)), config=cfg())
+        assert r.tier == "small" and r.primary == "IWM"
+
+
+# ============================================================================
+#  Normalization, determinism, trace completeness
+# ============================================================================
+
+
+class TestRobustness:
+    def test_key_normalization_mixed_case(self):
+        a = resolve("USFND", {"category": "sMaLl  GROWTH"}, config=cfg())
+        assert a.primary == "IWO" and a.tier == "small" and a.style == "growth"
+
+    def test_registry_case_insensitive(self):
+        assert resolve("artsx", {}, config=cfg()).primary == "IWO"
+
+    def test_determinism_choice_and_trace(self):
+        streams = _streams(["IWO", "IWM", "VTI", "ACWX", "IWF"])
+        fund = _track(streams, "IWO")
+        one = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                      returns_fetcher=_fetcher(fund, streams)).to_dict()
+        two = resolve("FUND", {"category": "Small Growth"}, config=cfg(),
+                      returns_fetcher=_fetcher(fund, streams)).to_dict()
+        assert one == two
+
+    def test_trace_completeness_schema(self):
+        r = resolve("ARTSX", {"category": "Small Growth"}, config=cfg())
+        d = r.to_dict()
+        for key in ("fund", "primary", "region", "region_source", "tier_source",
+                    "style_source", "flags", "trace", "candidates"):
+            assert key in d
+        assert d["trace"], "every resolution must carry a trace"
+        for layer in d["trace"]:
+            assert set(layer) >= {"layer", "input", "verdict", "detail"}
+
+    def test_every_resolution_has_a_matrix_or_registry_verdict(self):
+        for fund, meta in [("ARTSX", {}), ("PRDSX", {"category": "Small Growth"}),
+                           ("MYSTERY", {}), ("BND", {"category": "Core Bond"})]:
+            layers = {t.layer for t in resolve(fund, meta, config=cfg()).trace}
+            assert "registry" in layers or "matrix" in layers
+
+
+# ============================================================================
+#  Every matrix proxy is a known symbol (no dangling references)
+# ============================================================================
+
+
+class TestMatrixIntegrity:
+    def test_all_matrix_proxies_indexed(self):
+        matrix = load_matrix()
+        index = bench._proxy_index(matrix, "russell")
+        # every us/intl/global cell primary + alt must be resolvable in the index
+        for region in ("us", "intl", "global"):
+            for _tier, row in (matrix.get(region) or {}).items():
+                for _style, cell in row.items():
+                    if isinstance(cell, dict):
+                        for key in ("primary", "alt"):
+                            sym = cell.get(key)
+                            if sym:
+                                assert sym.upper() in index, f"{region}:{sym} missing from index"
+
+    def test_candidate_pool_always_includes_anchors(self):
+        pool, _ = build_candidate_pool("FUND", "IWO", "IWM", "us", "small", "growth",
+                                       load_matrix(), "russell")
+        assert "VTI" in pool and "ACWX" in pool  # anchors present for conflict check
+
+    @pytest.mark.parametrize("tier,chosen,families", [
+        # each tier's pool must span multiple DISTINCT index families so Layer 3
+        # validates against the whole set, not one index.
+        ("small", "IWM", {"IWM", "IJR", "VB", "SCHA"}),   # Russell 2000, S&P 600, CRSP, Schwab
+        ("mid", "IWR", {"IWR", "IJH", "VO", "SCHM"}),      # Russell Midcap, S&P 400, CRSP, Schwab
+        ("large", "SPY", {"SPY", "IWB", "VV", "SCHX"}),    # S&P 500, Russell 1000, CRSP, Schwab
+    ])
+    def test_pool_spans_multiple_index_families(self, tier, chosen, families):
+        pool, _ = build_candidate_pool("FUND", chosen, None, "us", tier, "blend",
+                                       load_matrix(), "russell")
+        assert families <= set(pool), f"{tier}: missing {families - set(pool)}"
+
+    def test_pool_dedupes_same_index(self):
+        # SPY and IVV are the same index — only one may appear.
+        pool, _ = build_candidate_pool("FUND", "SPY", None, "us", "large", "blend",
+                                       load_matrix(), "russell")
+        assert not ("SPY" in pool and "IVV" in pool)
+
+
+# ============================================================================
+#  Presentation: CLI trace formatter + report rationale block (offline)
+# ============================================================================
+
+
+class TestPresentation:
+    def _payload(self):
+        streams = _streams(["IWO", "IWM", "VTI", "ACWX", "IWF"])
+        fund = _track(streams, "IWO")
+        res = resolve("ARTSX", {"category": "Small Growth"}, config=cfg(),
+                      returns_fetcher=_fetcher(fund, streams, fund="ARTSX"))
+        return {"fund": "ARTSX", "fund_name": "Artisan Small Cap", "category": "Small Growth",
+                "family": "russell", "validation_margin": 0.03, "validation_min_obs": 52,
+                "resolution": res.to_dict()}
+
+    def test_cli_formatter_has_all_sections(self):
+        from fund_analyzer.__main__ import format_benchmark_trace
+
+        text = format_benchmark_trace(self._payload())
+        assert "Benchmark resolution for ARTSX" in text
+        assert "Region:" in text and "Empirical fit" in text
+        assert "PRIMARY: IWO" in text
+        assert "registry" in text  # a trace layer
+
+    def test_report_rationale_renders_table_and_flags(self):
+        from fund_analyzer.report import builder
+
+        res = self._payload()["resolution"]
+        html = "".join(builder._render_benchmark_rationale(res))
+        assert "Benchmark rationale" in html
+        assert "Empirical fit" in html and "IWO" in html
+        assert "Region" in html
+
+    def test_report_rationale_none_is_override_note(self):
+        from fund_analyzer.report import builder
+
+        html = "".join(builder._render_benchmark_rationale(None))
+        assert "override" in html.lower()
