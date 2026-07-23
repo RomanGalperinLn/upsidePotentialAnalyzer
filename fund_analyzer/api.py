@@ -584,6 +584,15 @@ class Api:
 
     # -- Config (§11) ------------------------------------------------------
 
+    def glossary(self) -> dict[str, Any]:
+        """The full metric glossary as ``{key: {term, definition}}`` — the single
+        source the frontend uses for hover tooltips (no duplicated definitions)."""
+        def do():
+            from .glossary import GLOSSARY
+            return {k: {"term": e.term, "definition": e.definition} for k, e in GLOSSARY.items()}
+
+        return self._guard(do)
+
     def get_config(self) -> dict[str, Any]:
         from .config import load_config
 

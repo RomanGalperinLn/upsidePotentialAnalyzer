@@ -131,6 +131,18 @@ GLOSSARY: dict[str, GlossaryEntry] = dict([
        "Ownership by large investors that file quarterly 13F reports, published with up to a 45-day lag."),
     _e("active_share", "Active share",
        "The percentage of a portfolio's holdings that differ from its benchmark."),
+    _e("effective_n", "Effective number of holdings",
+       "How many equally-weighted positions would give the same concentration as the fund; "
+       "far below the raw holding count means a few names dominate. It is 1 ÷ HHI."),
+    _e("hhi", "HHI (concentration)",
+       "The Herfindahl–Hirschman Index — the sum of squared weights. Higher means more "
+       "concentrated; its reciprocal is the effective number of holdings."),
+    _e("tracking_error", "Tracking error",
+       "The annualized standard deviation of the fund's return minus its benchmark's — how "
+       "tightly it follows the benchmark. Higher means it diverges more."),
+    _e("alpha", "Alpha (Jensen's)",
+       "The annualized return the fund earned beyond what its beta exposure to the benchmark "
+       "would predict — a historical residual, not a forecast."),
     _e("turnover", "Portfolio turnover",
        "How much of a fund's portfolio the manager traded over a period, as a percentage of "
        "assets; 100% is roughly the equivalent of replacing the whole portfolio once a year. "

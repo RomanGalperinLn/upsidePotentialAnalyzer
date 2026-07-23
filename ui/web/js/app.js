@@ -12,7 +12,17 @@ const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
 
 let CONFIG = { theme: "dark" };
+let GLOSSARY = {};   // key -> {term, definition}; fetched once at boot (single source)
 const state = {}; // per-tab last result, preserved across tab switches
+
+// Definition text for a glossary key, or "" if undefined. Used for hover hints.
+function hint(key) { const e = GLOSSARY[key]; return e ? `${e.term} — ${e.definition}` : ""; }
+// Apply a hover definition to an element (native tooltip + dotted-underline cue).
+function withHint(elm, key) {
+  const h = hint(key);
+  if (h) { elm.title = h; elm.classList.add("hint"); }
+  return elm;
+}
 const DEFAULT_HOLDING_ROWS = 25;
 const holdingCache = new Map();   // fund:symbol:window -> detail (§3.7 instant reopen)
 
@@ -30,6 +40,8 @@ function isAnalyzable(r) {
 async function boot() {
   const cfg = await call("get_config");
   if (cfg && cfg.ok) CONFIG = cfg.data;
+  const gl = await call("glossary");
+  if (gl && gl.ok) GLOSSARY = gl.data;
   const themeParam = new URLSearchParams(location.search).get("theme");
   applyTheme(themeParam || CONFIG.theme || "dark");
   wireNav();
@@ -97,6 +109,7 @@ function tableFromRows(headers, rows) {
   headers.forEach(h => {
     const th = el("th", h.cls, h.label);
     if (h.sort) { th.dataset.sort = h.sort; th.classList.add("sortable"); }
+    if (h.hint) withHint(th, h.hint);          // hover definition on the column header
     htr.appendChild(th);
   });
   thead.appendChild(htr); t.appendChild(thead);
@@ -184,11 +197,11 @@ Views.analyze = {
     const cov = d.top_n_weight ? d.coverage / d.top_n_weight : null;
     $("#an-cards").innerHTML = "";
     const blendLabel = modeKey === "implied_move" ? "Implied move" : "Blended upside";
-    [[blendLabel, directional ? fmt.pct(blended, 1, true) : fmt.pct(blended, 1), `coverage ${fmt.pct(cov)}`],
-     ["Effective N", fmt.num(d.effective_n, 1), `HHI ${fmt.num(d.hhi, 4)}`],
-     ["Analyzed", fmt.pct(d.top_n_weight), `tail ${fmt.pct(d.unanalyzed_tail)} unanalyzed`],
-     ["Source", (d.holdings_source || "").split(" ")[0], d.holdings_as_of ? `as of ${d.holdings_as_of}` : ""]]
-     .forEach(([k, v, c]) => { const m = el("div", "metric"); m.innerHTML = `<span class="v">${v}</span><span class="k">${k}</span><span class="c">${c || ""}</span>`; $("#an-cards").appendChild(m); });
+    [[blendLabel, directional ? fmt.pct(blended, 1, true) : fmt.pct(blended, 1), `coverage ${fmt.pct(cov)}`, "upside"],
+     ["Effective N", fmt.num(d.effective_n, 1), `HHI ${fmt.num(d.hhi, 4)}`, "effective_n"],
+     ["Analyzed", fmt.pct(d.top_n_weight), `tail ${fmt.pct(d.unanalyzed_tail)} unanalyzed`, null],
+     ["Source", (d.holdings_source || "").split(" ")[0], d.holdings_as_of ? `as of ${d.holdings_as_of}` : "", null]]
+     .forEach(([k, v, c, hkey]) => { const m = el("div", "metric"); m.innerHTML = `<span class="v">${v}</span><span class="k">${k}</span><span class="c">${c || ""}</span>`; if (hkey) withHint(m.querySelector(".k"), hkey); $("#an-cards").appendChild(m); });
     const caveat = mode && mode.caveat ? `<div class="caveat">${mode.caveat}</div>` : "";
     const dq = d.data_quality && d.data_quality.line
       ? `<div class="dataquality${d.data_quality.all_ok ? "" : " degraded"}">ⓘ ${d.data_quality.line}</div>` : "";
@@ -225,7 +238,8 @@ Views.analyze = {
     const all = (d.rows_ext || []).slice().sort((a, b) => (b.weight || 0) - (a.weight || 0));
     const shown = state.analyzeShowAll ? all : all.slice(0, DEFAULT_HOLDING_ROWS);
     const headers = [{ label: "Symbol", cls: "l" }, { label: "Name", cls: "l col-lo" }, { label: "Sector", cls: "l col-lo" },
-      { label: "Weight" }, { label: "Price" }, { label: "Target" }, { label: "Upside" }, { label: "Dispersion", cls: "col-lo" }, { label: "Analysts" }];
+      { label: "Weight" }, { label: "Price" }, { label: "Target", hint: "target" }, { label: "Upside", hint: "upside" },
+      { label: "Dispersion", cls: "col-lo", hint: "dispersion" }, { label: "Analysts", hint: "analyst_coverage" }];
     const trs = shown.map(r => {
       const tr = el("tr");
       const clickable = isAnalyzable(r);

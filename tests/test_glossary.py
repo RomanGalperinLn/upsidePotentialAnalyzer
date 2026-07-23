@@ -150,3 +150,21 @@ def test_mark_returns_display_term():
     assert c.mark("beta") == "Beta"
     assert "beta" in c.terms
     assert c.mark("unknown_key") == "unknown_key"          # graceful for undefined
+
+
+# --- app-wide glossary bridge + fund-metric terms ----------------------------
+
+def test_fund_metric_terms_present_and_clean():
+    from fund_analyzer.report.narrative import check_compliance
+    for key in ("effective_n", "hhi", "tracking_error", "alpha", "beta", "dispersion", "upside"):
+        assert key in gl.GLOSSARY
+        assert check_compliance(gl.GLOSSARY[key].definition) == []
+
+
+def test_api_glossary_bridge_returns_all_terms():
+    from fund_analyzer.api import Api
+    r = Api().glossary()
+    assert r["ok"] is True
+    assert set(r["data"]) == set(gl.GLOSSARY)          # single source, no subset/drift
+    assert r["data"]["beta"]["term"] == "Beta"
+    assert "definition" in r["data"]["beta"]
