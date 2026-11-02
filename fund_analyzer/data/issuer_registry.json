@@ -52,8 +52,8 @@
   },
   "QQQ": {
     "issuer": "invesco",
-    "format": "invesco_csv",
-    "url": "https://www.invesco.com/us/financial-products/etfs/holdings/main/holdings/0?audienceType=Investor&action=download&ticker={ticker}"
+    "format": "invesco_json",
+    "url": "https://dng-api.invesco.com/cache/v1/accounts/en_US/shareclasses/{ticker}/holdings/fund?idType=ticker&interval=monthly&productType=ETF"
   },
   "DIA": {
     "issuer": "ssga",

@@ -334,6 +334,60 @@ def _invesco_asset_class(symbol: str, name: str | None, share_class: str | None)
     return share_class or "Equity"
 
 
+def parse_invesco_json(text: str) -> tuple[list[Holding], str | None]:
+    """Parse Invesco's holdings API (``dng-api.invesco.com/.../holdings/fund``).
+
+    Invesco retired the CSV download (validated 2026-11-02: the old URL now
+    serves the website's HTML). The JSON carries ``effectiveBusinessDate`` and a
+    ``holdings`` list with ``ticker``, ``issuerName``, percent-scaled
+    ``percentageOfTotalNetAssets`` and ``securityTypeName``. Rows without a
+    weight (zero-position currency lines) are skipped. No sector field — the
+    engine falls back to the quote's sector.
+    """
+    data = json.loads(text)
+    rows = data.get("holdings") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        raise ValueError("Invesco JSON: no 'holdings' list")
+    holdings: list[Holding] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        weight = _parse_weight_percent(row.get("percentageOfTotalNetAssets"))
+        symbol = _clean_symbol(row.get("ticker"))
+        name = (str(row.get("issuerName")).strip() or None) if row.get("issuerName") else None
+        if weight is None or (not symbol and not name):
+            continue
+        holdings.append(
+            Holding(
+                symbol=symbol,
+                weight=weight,
+                name=name,
+                sector=None,
+                asset_class=_invesco_security_type(row.get("securityTypeName")),
+            )
+        )
+    if not holdings:
+        raise ValueError("Invesco JSON: holdings list parsed to zero rows")
+    as_of = data.get("effectiveBusinessDate") or data.get("effectiveDate")
+    return holdings, (str(as_of)[:10] if as_of else None)
+
+
+def _invesco_security_type(security_type: Any) -> str:
+    """Map Invesco's securityTypeName onto the asset classes the engine knows.
+
+    "Currency" must become "Cash": it is not in NON_EQUITY_ASSET_CLASSES, so
+    passing it through would send the cash line to a price-target lookup.
+    """
+    t = str(security_type or "").strip().lower()
+    if "collateral" in t:
+        return "Collateral"
+    if "future" in t:
+        return "Futures"
+    if "currency" in t or "cash" in t or "money market" in t:
+        return "Cash"
+    return "Equity"
+
+
 def parse_ark_csv(text: str) -> tuple[list[Holding], str | None]:
     """Parse an ARK daily-holdings CSV (validated live 2026-07-20).
 
@@ -393,6 +447,7 @@ PARSERS: dict[str, Callable[..., tuple[list[Holding], str | None]]] = {
     "ishares_csv": parse_ishares_csv,
     "ssga_xlsx": parse_ssga_xlsx,
     "invesco_csv": parse_invesco_csv,
+    "invesco_json": parse_invesco_json,
     "ark_csv": parse_ark_csv,
 }
 

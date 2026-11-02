@@ -1,0 +1,96 @@
+{
+ "cusip": "QQQ",
+ "effectiveDate": "2026-11-01",
+ "effectiveBusinessDate": "2026-10-30",
+ "totalNumberOfHoldings": 8,
+ "holdings": [
+  {
+   "ticker": "AAPL",
+   "issuerName": "Apple Inc",
+   "units": 109972726,
+   "percentageOfTotalNetAssets": 8.169369,
+   "securityTypeName": "Common Stock",
+   "cusip": "037833100",
+   "currency": "USD",
+   "localCurrencyName": "US Dollar",
+   "securityTypeCode": "COM"
+  },
+  {
+   "ticker": "NVDA",
+   "issuerName": "NVIDIA Corp",
+   "units": 181602774,
+   "percentageOfTotalNetAssets": 8.010571,
+   "securityTypeName": "Common Stock",
+   "cusip": "67066G104",
+   "currency": "USD",
+   "localCurrencyName": "US Dollar",
+   "securityTypeCode": "COM"
+  },
+  {
+   "ticker": "MSFT",
+   "issuerName": "Microsoft Corp",
+   "units": 55952796,
+   "percentageOfTotalNetAssets": 6.294596,
+   "securityTypeName": "Common Stock",
+   "cusip": "594918104",
+   "currency": "USD",
+   "localCurrencyName": "US Dollar",
+   "securityTypeCode": "COM"
+  },
+  {
+   "ticker": "ASML",
+   "issuerName": "ASML Holding NV",
+   "units": 1955770,
+   "percentageOfTotalNetAssets": 0.661015,
+   "securityTypeName": "American Depository Receipt - NY",
+   "cusip": "N07059210",
+   "currency": "USD",
+   "localCurrencyName": "US Dollar",
+   "securityTypeCode": "DRNY"
+  },
+  {
+   "ticker": "USD",
+   "issuerName": "CASH &amp; EQUIVALENTS",
+   "units": 687936948.36,
+   "percentageOfTotalNetAssets": 0.148286,
+   "securityTypeName": "Currency",
+   "cusip": "CASHUSD00",
+   "currency": "USD",
+   "localCurrencyName": null,
+   "securityTypeCode": "CURR"
+  },
+  {
+   "ticker": "NQZ6",
+   "issuerName": "CME E-Mini NASDAQ 100 Index Future",
+   "units": 1125,
+   "percentageOfTotalNetAssets": 0.138387,
+   "securityTypeName": "Index Future",
+   "cusip": "NQZ6",
+   "currency": "USD",
+   "localCurrencyName": "US Dollar",
+   "securityTypeCode": "IFUT"
+  },
+  {
+   "ticker": null,
+   "issuerName": "CASH COLLATERAL",
+   "units": 40277847,
+   "percentageOfTotalNetAssets": 0.008682,
+   "securityTypeName": "Currency Collateral",
+   "cusip": "USDMTM",
+   "currency": "USD",
+   "localCurrencyName": null,
+   "securityTypeCode": "CURRCOL"
+  },
+  {
+   "ticker": "USDPDV",
+   "issuerName": "USD Pending Dividends",
+   "units": 0,
+   "percentageOfTotalNetAssets": null,
+   "securityTypeName": "Currency",
+   "cusip": null,
+   "currency": "USD",
+   "localCurrencyName": null,
+   "securityTypeCode": "CURR"
+  }
+ ]
+}

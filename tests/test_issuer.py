@@ -17,6 +17,7 @@ from fund_analyzer.providers.issuer_holdings import (
     load_registry,
     parse_ark_csv,
     parse_invesco_csv,
+    parse_invesco_json,
     parse_ishares_csv,
     parse_ssga_xlsx,
 )
@@ -157,6 +158,62 @@ class TestInvescoParser:
     def test_weights_fractions(self, parsed):
         holdings, _ = parsed
         assert holdings[0].weight == pytest.approx(0.0758)
+
+
+# --- Invesco JSON (dng-api; replaced the retired CSV download) --------------
+
+
+class TestInvescoJsonParser:
+    """Fixture is a trimmed copy of the live QQQ response (2026-10-30): three
+    stocks, an ADR, a cash line, an index future, ticker-less collateral, and a
+    zero-position currency row with a null weight."""
+
+    @pytest.fixture(scope="class")
+    def parsed(self):
+        return parse_invesco_json((DATA / "invesco_sample.json").read_text())
+
+    def test_null_weight_row_skipped(self, parsed):
+        holdings, _ = parsed
+        assert len(holdings) == 7                      # 8 rows, USDPDV has no weight
+        assert "USDPDV" not in {h.symbol for h in holdings}
+
+    def test_weights_are_fractions(self, parsed):
+        holdings, _ = parsed
+        assert holdings[0].symbol == "AAPL"
+        assert holdings[0].weight == pytest.approx(0.08169369)   # 8.169369 %
+
+    def test_as_of_is_iso_business_date(self, parsed):
+        assert parsed[1] == "2026-10-30"               # effectiveBusinessDate, ISO for turnover
+
+    def test_adr_is_equity(self, parsed):
+        holdings, _ = parsed
+        asml = next(h for h in holdings if h.symbol == "ASML")
+        assert is_equity_asset_class(asml.asset_class)
+
+    def test_non_equity_rows_classified(self, parsed):
+        holdings, _ = parsed
+        by = {h.symbol or h.name: h.asset_class for h in holdings}
+        assert by["USD"] == "Cash"                     # "Currency" would otherwise be priced
+        assert by["NQZ6"] == "Futures"
+        assert not is_equity_asset_class(by["USD"])
+        assert not is_equity_asset_class(by["NQZ6"])
+        collateral = next(h for h in holdings if not h.symbol)
+        assert collateral.asset_class == "Collateral"
+        assert not is_equity_asset_class(collateral.asset_class)
+
+    def test_no_holdings_list_raises(self):
+        with pytest.raises(ValueError):
+            parse_invesco_json('{"cusip": "QQQ"}')
+
+    def test_html_bot_wall_raises(self):
+        with pytest.raises(ValueError):
+            parse_invesco_json("<!DOCTYPE html><html></html>")
+
+    def test_registry_points_qqq_at_json_api(self):
+        from fund_analyzer.providers.issuer_holdings import load_registry
+        entry = load_registry()["QQQ"]
+        assert entry["format"] == "invesco_json"
+        assert "dng-api.invesco.com" in entry["url"]
 
 
 # --- ARK CSV ----------------------------------------------------------------
