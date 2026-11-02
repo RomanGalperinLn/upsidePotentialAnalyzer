@@ -18,7 +18,7 @@ jobs:
     # T1: fail on any secret-shaped content in the diff OR anywhere in history.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0            # gitleaks scans the FULL history, not just HEAD
       - name: gitleaks
@@ -32,7 +32,7 @@ jobs:
     # <0.14 pin — see requirements.txt / SECURITY.md). Any NEW vuln fails here.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
