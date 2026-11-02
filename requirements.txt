@@ -48,7 +48,7 @@ weasyprint>=60,<70
 # downloads ~150 MB. Install it yourself to use --pdf-engine playwright.
 
 # --- Test-only (offline suite: `python -m pytest`) --------------------------
-pytest>=8.0,<9
+pytest>=9.2.0,<10
 
 # Build-only (Windows packaging) is installed separately by build.bat / CI:
 #   pip install pyinstaller
