@@ -23,7 +23,7 @@ pywebview>=6.2,<7
 # --- Desktop GUI (customtkinter, legacy fallback) ---------------------------
 # The pre-migration desktop UI, kept as the WebView2-less fallback (§9.5).
 customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
-matplotlib>=3.8,<4        # embedded chart via TkAgg; also renders report/export PNGs
+matplotlib>=3.11.2,<4        # embedded chart via TkAgg; also renders report/export PNGs
 
 # --- v2: issuer full-holdings files ------------------------------------------
 openpyxl>=3.1,<4          # SSGA/SPDR publish holdings as XLSX (also in the spec)
