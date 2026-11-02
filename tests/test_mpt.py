@@ -126,8 +126,10 @@ class TestProp5_9MVP:
         rng = np.random.RandomState(seed)
         n = 5
         sig = rng.uniform(0.1, 0.4, n)
-        A = rng.normal(size=(n, n))
-        corr = np.corrcoef(A)                      # a valid PD correlation
+        # 4n observations of n variables: corrcoef of an n×n sample is rank n−1
+        # (singular), so the closed-form inverse would only work by float noise.
+        A = rng.normal(size=(n, 4 * n))
+        corr = np.corrcoef(A)                      # full-rank ⇒ PD correlation
         C = _cov(sig, corr)
         w_closed = mpt.mvp_weights(C)
         # numerical: minimize wCwᵀ s.t. Σw = 1 (shorts allowed)

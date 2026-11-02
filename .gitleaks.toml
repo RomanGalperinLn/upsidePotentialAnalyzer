@@ -1,0 +1,13 @@
+# gitleaks config: default rules + an allowlist for the deliberately FAKE keys the
+# test suite uses to prove redaction and the secret scanner work. Matched by value
+# (not commit fingerprint) so it survives history rewrites. Never add a real key here.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "fake test keys"
+regexes = [
+  '''abcd1234ef567890abcd1234ef567890''',
+  '''a1b2c3d4e5f60718293a4b5c6d7e8f90''',
+  '''td_secret_key_abcdef0123456789''',
+]
