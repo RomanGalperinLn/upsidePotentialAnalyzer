@@ -1,0 +1,5 @@
+{
+  "_comment": "What the website covers. Edit and push; the next build picks it up. Each ticker adds ~1-2 min to the build.",
+  "funds": ["QQQ", "SPY", "VTI", "ARKK", "ARTSX", "XLK"],
+  "stocks": ["AAPL", "MSFT", "NVDA"]
+}

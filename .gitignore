@@ -20,3 +20,6 @@ secrets.json
 
 # Claude Code: personal permissions (shared config is .claude/settings.json)
 .claude/settings.local.json
+
+# static website build output (tools/build_site.py)
+_site/

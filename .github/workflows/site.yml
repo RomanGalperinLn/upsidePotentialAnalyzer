@@ -1,0 +1,71 @@
+name: site
+
+# Builds the static website (tools/build_site.py) and publishes it to Cloudflare
+# Pages. Runs every weekday morning, on demand, and when the ticker list or the
+# builder changes. Until the Cloudflare secrets exist the deploy step is skipped
+# and the built site is still downloadable as the "site" artifact.
+#
+# Secrets (Settings → Secrets and variables → Actions):
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID   required to publish
+#   FMP_API_KEY                                   optional: fuller stock pages
+
+on:
+  schedule:
+    - cron: "30 11 * * 1-5"      # 11:30 UTC Mon–Fri ≈ before the US open
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["site/**", "tools/build_site.py", ".github/workflows/site.yml"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
+      HAS_CLOUDFLARE: ${{ secrets.CLOUDFLARE_API_TOKEN != '' && secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+
+      - name: Build site
+        run: python tools/build_site.py --out _site
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: _site
+          retention-days: 7
+
+      - name: Create Cloudflare Pages project (first run only)
+        if: env.HAS_CLOUDFLARE == 'true'
+        continue-on-error: true          # already exists on every later run
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages project create upside-potential --production-branch=main
+
+      - name: Publish to Cloudflare Pages
+        if: env.HAS_CLOUDFLARE == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy _site --project-name=upside-potential --branch=main
+
+      - name: Not published yet
+        if: env.HAS_CLOUDFLARE != 'true'
+        run: echo "::notice::Built but not published — add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets. Download the 'site' artifact to preview."
