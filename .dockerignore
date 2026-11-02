@@ -1,0 +1,7 @@
+# Allowlist: only what the website needs goes into the image.
+*
+!fund_analyzer/
+!requirements.txt
+!requirements-web.txt
+**/__pycache__
+**/*.pyc

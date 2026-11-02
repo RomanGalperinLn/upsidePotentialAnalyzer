@@ -17,9 +17,7 @@ import datetime as dt
 import html
 import json
 import os
-import subprocess
 import sys
-import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -29,6 +27,7 @@ sys.path.insert(0, str(ROOT))
 from fund_analyzer.report.narrative import check_compliance  # noqa: E402
 from fund_analyzer.report.text import DISCLAIMER  # noqa: E402
 from fund_analyzer.security import sanitize_ticker  # noqa: E402
+from fund_analyzer.web.builder import build_report_file  # noqa: E402
 
 PER_TICKER_TIMEOUT = 15 * 60
 
@@ -60,22 +59,8 @@ def load_tickers(path: Path) -> dict[str, list[str]]:
 
 
 def build_page(kind: str, ticker: str, out_dir: Path) -> PageResult:
-    target = out_dir / kind / f"{ticker}.html"
-    target.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ([sys.executable, "-m", "fund_analyzer", "report", ticker, "--yes", "--out", str(target)]
-           if kind == "fund" else
-           [sys.executable, "-m", "fund_analyzer", "stock-report", ticker, "--out", str(target)])
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=PER_TICKER_TIMEOUT)
-        ok = proc.returncode == 0 and target.exists() and target.stat().st_size > 0
-        tail = (proc.stderr or proc.stdout).strip().splitlines()[-1:] if not ok else []
-        detail = tail[0][:200] if tail else ""
-    except subprocess.TimeoutExpired:
-        ok, detail = False, f"timed out after {PER_TICKER_TIMEOUT // 60} min"
-    if not ok and target.exists():
-        target.unlink()
-    return PageResult(kind, ticker, ok, time.monotonic() - start, detail)
+    r = build_report_file(kind, ticker, out_dir / kind / f"{ticker}.html", timeout=PER_TICKER_TIMEOUT)
+    return PageResult(kind, ticker, r.ok, r.seconds, r.detail)
 
 
 def render_index(results: list[PageResult], built_at: dt.datetime) -> str:

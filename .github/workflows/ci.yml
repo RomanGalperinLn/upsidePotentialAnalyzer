@@ -24,7 +24,7 @@ jobs:
       - name: Install dependencies (exactly what a fresh clone gets)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-web.txt   # engine + website server
 
       - uses: actions/setup-node@v4
         with:
@@ -49,3 +49,32 @@ jobs:
             git diff
             exit 1
           fi
+
+  docker:
+    # The website image, built and exercised for real: healthz, a live fund
+    # report through the container (network on), a bad ticker, and a non-root check.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t upside-potential:${{ github.sha }} .
+      - name: Run container
+        run: |
+          docker run -d --name web -p 8000:8000 upside-potential:${{ github.sha }}
+          for i in $(seq 1 30); do curl -sf localhost:8000/healthz && break; sleep 1; done
+          echo; test "$(docker exec web id -u)" != "0" && echo "runs as non-root ✓"
+      - name: Smoke test
+        run: |
+          set -e
+          test "$(curl -s -o /dev/null -w '%{http_code}' 'localhost:8000/go?q=QQQ%3Brm')" = 400
+          curl -s localhost:8000/ | grep -q "Not investment advice"
+          curl -s localhost:8000/fund/SPY | grep -q "Building the fund report for SPY"
+          for i in $(seq 1 60); do
+            if curl -s localhost:8000/fund/SPY | grep -q "<title>SPY research report"; then echo "live SPY report served ✓"; break; fi
+            sleep 5
+          done
+          curl -s localhost:8000/fund/SPY | grep -q "<title>SPY research report"
+      - name: Container logs
+        if: always()
+        run: docker logs web 2>&1 | tail -40

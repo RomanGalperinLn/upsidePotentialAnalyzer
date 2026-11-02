@@ -46,6 +46,6 @@ jobs:
         #     is never shipped and never touches the key or user data at runtime.
         # Any OTHER known-vulnerable dependency fails this job.
         run: >
-          pip-audit -r requirements.txt --progress-spinner off
+          pip-audit -r requirements-web.txt --progress-spinner off
           --ignore-vuln PYSEC-2026-2431
           --ignore-vuln PYSEC-2026-1845

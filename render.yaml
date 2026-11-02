@@ -1,0 +1,22 @@
+# Render Blueprint — free web service built from the Dockerfile.
+# Render → New → Blueprint → pick this repo. Pushes to main redeploy automatically.
+services:
+  - type: web
+    name: upside-potential
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      # Abuse limits — conservative to start; raise after watching /ops/stats.
+      - key: MAX_CONCURRENT_BUILDS
+        value: "1"
+      - key: BUILDS_PER_IP_PER_HOUR
+        value: "5"
+      - key: DAILY_BUILD_CAP
+        value: "150"
+      - key: REPORT_TTL_HOURS
+        value: "6"
+      # Password for /ops/stats — Render generates it; find it under Environment.
+      - key: OPS_TOKEN
+        generateValue: true

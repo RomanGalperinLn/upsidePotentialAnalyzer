@@ -14,6 +14,7 @@ node --test "tests/js/*.test.mjs"                                 # frontend log
 .venv/bin/python -m fund_analyzer QQQ                             # live run (needs network)
 .venv/bin/python -m fund_analyzer benchmark-debug ARTSX           # explain benchmark choice
 .venv/bin/python fund_webview.py --serve                          # UI in a normal browser
+.venv/bin/python -m uvicorn fund_analyzer.web.app:app --port 8000  # the website, locally
 ```
 Subcommands: overlap, screen, report, stock-report, turnover, benchmark-debug,
 portfolio, attribution, holding, active.
@@ -25,7 +26,10 @@ portfolio, attribution, holding, active.
 - `core.py` / `analytics.py` / `mpt.py` / `benchmark.py` — pure math, no I/O.
 - `engine.py` — `analyze_fund()` facade the UIs call. `api.py` — the pywebview JS bridge.
 - `report/` — HTML report builder, charts, PDF (WeasyPrint), narrative text.
-- `ui/web/` — frontend; talks to Python via `window.pywebview.api` (not HTTP).
+- `ui/web/` — desktop frontend; talks to Python via `window.pywebview.api` (not HTTP).
+- `web/` — the website (FastAPI): ticker → report via the CLI in a subprocess, shared cache,
+  per-IP/daily/queue limits (`service.py`). One process only — state is in memory.
+  Packaged by `Dockerfile`, hosted via `render.yaml`. Site text must pass the banned-phrase filter.
 - `tests/` — fully offline: fake providers, fixtures in `tests/data/`.
 
 ## Rules (non-negotiable)
