@@ -49,7 +49,7 @@ weasyprint>=70,<71
 
 # --- Test-only (offline suite: `python -m pytest`) --------------------------
 pytest>=8.0,<9
-pypdf>=6,<7             # PDF tests read back rendered pages (pagination, links)
+pypdf>=6.21.4,<7             # PDF tests read back rendered pages (pagination, links)
 
 # Build-only (Windows packaging) is installed separately by build.bat / CI:
 #   pip install pyinstaller
