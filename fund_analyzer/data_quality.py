@@ -107,13 +107,15 @@ def assess(
     *,
     resolution: Mapping[str, Any] | None = None,
     meta: Mapping[str, Any] | None = None,
+    turnover: Mapping[str, Any] | None = None,
 ) -> DataQuality:
     """Assemble the confidence line from whatever is available (pure).
 
     ``analysis`` is the flat analyze result (coverage/depth/as-of are enough for
     the always-available basis + freshness facts). ``meta`` adds the category
     fact; ``resolution`` (report/benchmark paths only) adds the benchmark
-    empirical-validation fact.
+    empirical-validation fact; ``turnover`` adds a flag when the reported ratio
+    failed the plausibility check (§3.4).
     """
     facts = [_basis_fact(analysis)]
     if meta is not None:
@@ -121,5 +123,119 @@ def assess(
     if resolution is not None:
         facts.append(_benchmark_fact(resolution))
     facts.append(_staleness_fact(analysis))
+    if turnover is not None and turnover.get("reported_suspect"):
+        facts.append(DataQualityFact(
+            "turnover", "Reported turnover",
+            "source value failed a plausibility check — suppressed", False))
     line = "Based on " + " · ".join(f.value for f in facts) + "."
     return DataQuality(line=line, facts=facts)
+
+
+# --- per-stock confidence line (§2.7) ----------------------------------------
+
+#: Below this many covering analysts, the consensus figures are thin enough to
+#: flag — it matches the stock checklist's own coverage threshold.
+_THIN_COVERAGE = 5
+
+#: An R² this low means the benchmark explains almost nothing, so the beta
+#: printed beside it should be read with that in mind.
+_WEAK_FIT_R2 = 0.20
+
+
+def _coverage_fact(n_analysts: Any) -> DataQualityFact:
+    if not n_analysts:
+        return DataQualityFact("coverage", "Analyst coverage",
+                               "no analyst coverage", False)
+    n = int(n_analysts)
+    plural = "analyst" if n == 1 else "analysts"
+    return DataQualityFact("coverage", "Analyst coverage", f"{n} {plural}",
+                           n >= _THIN_COVERAGE)
+
+
+def _figures_fact(present: int, total: int) -> DataQualityFact:
+    if not total:
+        return DataQualityFact("figures", "Fundamentals", "no fundamentals", False)
+    return DataQualityFact("figures", "Fundamentals",
+                           f"{present} of {total} key figures",
+                           present >= total * 0.4)
+
+
+def _peers_fact(peer_count: Any) -> DataQualityFact:
+    n = int(peer_count or 0)
+    if n == 0:
+        return DataQualityFact("peers", "Peer set", "no comparable peers", False)
+    plural = "peer" if n == 1 else "peers"
+    return DataQualityFact("peers", "Peer set", f"{n} sector {plural}", n >= 3)
+
+
+def _fit_fact(benchmark: Any, r2: Any) -> DataQualityFact | None:
+    if not benchmark:
+        return None
+    if r2 is None:
+        return DataQualityFact("fit", "Benchmark fit", f"{benchmark} (fit not measured)", False)
+    ok = float(r2) >= _WEAK_FIT_R2
+    tail = "" if ok else " — weak fit, beta is imprecise"
+    return DataQualityFact("fit", "Benchmark fit", f"{benchmark} R²={float(r2):.2f}{tail}", ok)
+
+
+def _price_asof_fact(as_of: Any) -> DataQualityFact:
+    if as_of:
+        return DataQualityFact("staleness", "Price freshness", f"prices to {as_of}", True)
+    return DataQualityFact("staleness", "Price freshness", "as-of date unavailable", False)
+
+
+def assess_stock(
+    *,
+    n_analysts: Any = None,
+    figures_present: int = 0,
+    figures_total: int = 0,
+    peer_count: Any = 0,
+    benchmark: Any = None,
+    r2: Any = None,
+    as_of: Any = None,
+    degraded: bool = False,
+    corroboration: Mapping[str, Any] | None = None,
+) -> DataQuality:
+    """The per-stock confidence line (§2.7). Pure.
+
+    The stock report's counterpart to :func:`assess`: same
+    :class:`DataQualityFact` vocabulary and the same "state the fact, never a
+    grade" rule, but the facts that calibrate a *single security* are how many
+    analysts cover it, how much of the fundamentals table the provider actually
+    disclosed, how many comparable peers backed the medians, and whether the
+    benchmark explains its moves at all.
+
+    ``degraded`` (no fundamentals provider) is stated as its own fact rather
+    than silently lowering the others, so the reader can tell "the provider has
+    no data on this company" apart from "we were run without a provider".
+    """
+    facts = [_coverage_fact(n_analysts)]
+    # The figures fact is accurate in both modes — a reduced run still shows the
+    # key figures Yahoo supplies, so report the count rather than a blanket
+    # "no data" that the visible 9-of-23 table would contradict.
+    facts.append(_figures_fact(figures_present, figures_total))
+    if degraded:
+        facts.append(DataQualityFact(
+            "provider", "Provider",
+            "no company-data provider (FMP) — peers, earnings & ownership omitted", False))
+    else:
+        facts.append(_peers_fact(peer_count))
+    fit = _fit_fact(benchmark, r2)
+    if fit is not None:
+        facts.append(fit)
+    facts.append(_price_asof_fact(as_of))
+    corr = _corroboration_fact(corroboration)
+    if corr is not None:
+        facts.append(corr)
+    line = "Based on " + " · ".join(f.value for f in facts) + "."
+    return DataQuality(line=line, facts=facts)
+
+
+def _corroboration_fact(check: Mapping[str, Any] | None) -> DataQualityFact | None:
+    """A second-source corroboration/disagreement fact for the confidence line
+    (§5.4). ``ok`` is True for agreement (quiet corroboration), False for a
+    flagged disagreement — the reported number is unchanged either way."""
+    if not check:
+        return None
+    return DataQualityFact("corroboration", "Second source",
+                           str(check.get("text") or ""), bool(check.get("agree")))

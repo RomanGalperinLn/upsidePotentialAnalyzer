@@ -24,6 +24,7 @@ from typing import Any, Mapping, Sequence
 import pandas as pd
 
 from .. import analytics as an
+from .. import format as fmt
 from ..benchmarks import BENCHMARK_FIT_CAVEAT
 from . import charts
 from .narrative import build_conclusion, check_compliance, render_conclusion_text
@@ -39,7 +40,7 @@ SCENARIO_CAVEAT = (
 
 #: Sections in render order (v4.1: fundamentals/dividends/technicals/signals
 #: removed).
-SECTIONS = ("dashboard", "performance", "risk", "holdings", "conclusion", "sources")
+SECTIONS = ("dashboard", "performance", "risk", "holdings", "conclusion", "glossary", "sources")
 
 
 # --- formatting helpers -------------------------------------------------------
@@ -96,7 +97,8 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
         "fund": fund,
         "fund_name": meta.get("name"),
         "data_quality": _dq.assess(
-            analysis, resolution=bundle.get("benchmark_resolution"), meta=meta).to_dict(),
+            analysis, resolution=bundle.get("benchmark_resolution"), meta=meta,
+            turnover=bundle.get("turnover")).to_dict(),
         "generated_at": bundle.get("generated_at"),
         "window": window,
         "frequency": frequency,
@@ -197,8 +199,14 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
     result["bubble_map"] = bundle.get("bubble_map")
     result["quality_matrix"] = bundle.get("quality_matrix")
     if result["active"] and (result["active"].get("sector_active")):
+        av = result["active"]
+        bsym = av.get("benchmark_symbol") or "benchmark"
+        src = (f"Holdings: {fund} issuer file"
+               + (f" ({av['fund_as_of']})" if av.get("fund_as_of") else "")
+               + f"; {bsym} issuer file"
+               + (f" ({av['benchmark_as_of']})" if av.get("benchmark_as_of") else ""))
         result["charts"]["active_sectors"] = charts.chart_active_sectors(
-            result["active"]["sector_active"], dpi)
+            result["active"]["sector_active"], dpi, source=src)
     if result["bubble_map"]:
         result["charts"]["bubble"] = charts.chart_bubble_map(result["bubble_map"], dpi)
     if result["quality_matrix"]:
@@ -265,6 +273,18 @@ def compute_report(bundle: Mapping[str, Any]) -> dict[str, Any]:
     if turnover_conclusion:
         from .narrative import Sentence
         result["conclusion"].append(Sentence("turnover", turnover_conclusion))
+
+    # -- glossary (§10): auto-collected from the figures this report renders --
+    from .. import glossary as _gl
+
+    collector = _gl.TermCollector()
+    _gl.register_fund_report_terms(collector, result)
+    entries, missing = _gl.build_glossary(collector.terms)
+    if missing:  # pragma: no cover - would be a drift bug (a marked term lacks a definition)
+        log.warning("fund glossary drift: marked terms without definitions: %s", missing)
+    result["glossary"] = [
+        {"key": e.key, "term": e.term, "definition": e.definition} for e in entries
+    ]
     return result
 
 
@@ -294,6 +314,8 @@ def render_html(data: Mapping[str, Any], sections: Sequence[str] | None = None) 
         parts.extend(_render_composite_matrix(data))
     if "conclusion" in enabled:
         parts.extend(_render_conclusion(data))
+    if "glossary" in enabled:
+        parts.extend(_render_glossary(data))
     if "sources" in enabled:
         parts.extend(_render_sources(data))
     parts.append(
@@ -367,22 +389,51 @@ def _render_benchmark_rationale(resolution: Any) -> list[str]:
     style = res.get("style")
     cap = res.get("median_cap")
     cap_text = f" · holdings-weighted median cap {_fmt_cap(cap)}" if cap else ""
+    # Index name vs ETF proxy stated explicitly (§2.1): an investor cannot buy an
+    # index, only the proxy — so the report names both and labels which is which.
+    primary_lbl = (f"<b>{_esc(res.get('primary_name'))}</b> — via {_esc(res.get('primary'))} "
+                   "<span class='ctx'>(ETF proxy)</span>")
+    # R² of the primary, pulled from the empirical-fit candidates for the both-shown line.
+    prim_r2 = next((c.get("r_squared") for c in res.get("candidates") or []
+                    if str(c.get("symbol", "")).upper() == str(res.get("primary", "")).upper()
+                    and c.get("r_squared") is not None), None)
     parts = [
         "<h3>Benchmark rationale</h3>",
         "<div class='sub'>"
-        f"Region <b>{_esc(region)}</b> <span class='ctx'>({_esc(res.get('region_source'))})</span> · "
+        f"Asset class <b>{_esc(res.get('asset_class', 'equity'))}</b> · "
+        f"region <b>{_esc(region)}</b> <span class='ctx'>({_esc(res.get('region_source'))})</span> · "
         f"tier <b>{_esc(tier or '—')}</b> <span class='ctx'>({_esc(res.get('tier_source'))})</span> · "
         f"style <b>{_esc(style or '—')}</b> <span class='ctx'>({_esc(res.get('style_source'))})</span>"
         f"{_esc(cap_text)}.</div>",
-        "<div class='sub'>Primary <b>"
-        f"{_esc(res.get('primary'))}</b> ({_esc(res.get('primary_name'))})"
-        + (f" · stated <b>{_esc(res.get('stated'))}</b> ({_esc(res.get('stated_name'))})"
-           if res.get("stated") else "")
-        + (f" · context <b>{_esc(res.get('secondary'))}</b> ({_esc(res.get('secondary_name'))})"
-           if res.get("secondary") else "")
+        f"<div class='sub'>Primary {primary_lbl}"
         + (" · <b>empirically validated</b>" if res.get("validated") else "")
         + ".</div>",
     ]
+    # Currency treatment (§2.2): stated for every fund; an international
+    # comparison flags the hedged/unhedged basis as a possible mismatch.
+    ct = res.get("currency_treatment")
+    if ct:
+        cur_line = f"Currency treatment: <b>{_esc(ct)}</b>."
+        if res.get("currency_mismatch_possible"):
+            cur_line += (" A currency-hedged fund compared with this unhedged proxy is a "
+                         "basis mismatch — relative return and volatility are affected.")
+        parts.append(f"<div class='sub'>{cur_line}</div>")
+    # Stated (prospectus) benchmark — shown ALONGSIDE the empirical primary when
+    # they differ, never silently replaced (§2.1).
+    stated = res.get("stated")
+    if stated and str(stated).upper() != str(res.get("primary", "")).upper():
+        r2_txt = f" (R²={prim_r2:.2f})" if prim_r2 is not None else ""
+        parts.append(
+            "<div class='sub'>Stated (prospectus) benchmark: "
+            f"<b>{_esc(res.get('stated_name') or stated)}</b> — via {_esc(stated)}. "
+            f"Empirically closest: <b>{_esc(res.get('primary_name'))}</b> — via "
+            f"{_esc(res.get('primary'))}{r2_txt}. Both are shown; the stated benchmark is "
+            "not replaced.</div>")
+    if res.get("secondary"):
+        parts.append(
+            f"<div class='sub'>Broad-market context: <b>{_esc(res.get('secondary_name'))}</b> "
+            f"— via {_esc(res.get('secondary'))} <span class='ctx'>(context, not a "
+            "like-for-like benchmark)</span>.</div>")
     # disclosures (auto-switch / conflict / proxy-gap / unresolved / unsupported)
     for line in res.get("disclosures") or []:
         cls = "warn" if any(f in line for f in ("CONFLICT", "UNRESOLVED", "UNSUPPORTED")) else "caveat"
@@ -442,7 +493,8 @@ def _render_toc(enabled: set[str]) -> list[str]:
     labels = {
         "dashboard": "Executive dashboard", "performance": "Performance",
         "risk": "Risk &amp; sensitivity", "holdings": "Holdings detail",
-        "conclusion": "Conclusion", "sources": "Sources &amp; methodology",
+        "conclusion": "Conclusion", "glossary": "Glossary",
+        "sources": "Sources &amp; methodology",
     }
     items = "".join(
         f'<li><a href="#{key}">{label}</a></li>'
@@ -486,23 +538,33 @@ def _render_dashboard(data: Mapping[str, Any]) -> list[str]:
         _metric(_num(analysis.get("effective_n"), 1), "Effective holdings (N)",
                 f"HHI {_num(analysis.get('hhi'), 4)}"),
     ]
-    # §4A.1 — active share, expense pairing, and the fee-drag line as headline facts
+    # §4A.1 — active share, expense pairing, and the fee-drag line as headline facts.
+    # A degenerate/suppressed comparison shows a single honest card, not a 0.0%
+    # active share or a fund-vs-itself expense pairing (§D1/§D4).
     active = data.get("active") or {}
     if active:
         bench = active.get("benchmark_symbol")
-        if active.get("suppressed") or active.get("active_share") is None:
-            cards.append(_metric("n/a", f"Active share vs {bench}",
-                                 "partial benchmark coverage — suppressed"))
-        else:
-            cards.append(_metric(_pct(active.get("active_share")), f"Active share vs {bench}",
-                                 _esc(active.get("active_share_read"))))
         fe = active.get("fund_expense")
-        be = active.get("benchmark_expense")
-        drag = active.get("fee_drag") or {}
-        cards.append(_metric(
-            f"{_pct(fe, 2)} vs {_pct(be, 2)}", f"Expense ratio vs {bench}",
-            (f"fee difference ≈ ${drag['cumulative_cost']:,.0f} over {drag['years']}y (illustration)"
-             if drag else "expense ratio unavailable")))
+        if active.get("suppressed"):
+            reason = active.get("suppression_reason")
+            ctx = ("fund is its own benchmark" if reason == "degenerate"
+                   else "benchmark comparison not available")
+            cards.append(_metric("n/a", "Active share", ctx))
+            cards.append(_metric(_pct(fe, 2), "Expense ratio",
+                                 "relative-cost comparison not applicable"))
+        else:
+            if active.get("active_share") is None:
+                cards.append(_metric("n/a", f"Active share vs {bench}",
+                                     "partial benchmark coverage — suppressed"))
+            else:
+                cards.append(_metric(_pct(active.get("active_share")), f"Active share vs {bench}",
+                                     _esc(active.get("active_share_read"))))
+            be = active.get("benchmark_expense")
+            drag = active.get("fee_drag") or {}
+            cards.append(_metric(
+                f"{_pct(fe, 2)} vs {_pct(be, 2)}", f"Expense ratio vs {bench}",
+                (f"fee difference ≈ ${drag['cumulative_cost']:,.0f} over {drag['years']}y (illustration)"
+                 if drag else "expense ratio unavailable")))
     warnings = "".join(f"<div class='warn'>⚠ {_esc(w)}</div>" for w in data.get("warnings") or [])
     # §5: one turnover line in the dashboard (reported ratio + latest active).
     turnover_line = ""
@@ -527,9 +589,17 @@ def _render_turnover(data: Mapping[str, Any]) -> list[str]:
     if not t:
         return []
     out = ["<h2 id='turnover' class='section'>Holdings changes &amp; turnover</h2>"]
-    # Tier 1 — reported ratio (always the headline).
-    as_of = f" (as of {_esc(t.get('reported_as_of'))})" if t.get("reported_as_of") else ""
+    # Tier 1 — reported ratio (always the headline), dated to its fiscal period
+    # (the figure is annual/fiscal, so it is always dated — §4).
+    from ..turnover import reported_asof_note
+
+    as_of = ""
+    if t.get("reported_ratio") is not None:
+        as_of = f" ({_esc(reported_asof_note(t.get('reported_as_of')))})"
     out.append(f"<p><b>Reported annual turnover:</b> {_esc(t.get('reported_read'))}{as_of}.</p>")
+    if t.get("reported_suspect"):
+        out.append("<p class='caveat'>The source's reported-turnover value failed a "
+                   "plausibility check and is not shown; see the confidence line.</p>")
 
     if t.get("tier") == "snapshot-derived" and t.get("latest"):
         latest = t["latest"]
@@ -712,7 +782,7 @@ def _render_holdings(data: Mapping[str, Any]) -> list[str]:
             "<tr>"
             f"<td class='txt'>{_esc(row.get('symbol'))}{flags}</td>"
             f"<td class='txt'>{_esc(row.get('name') or '—')}</td>"
-            f"<td class='txt'>{_esc(row.get('sector') or '—')}</td>"
+            f"<td class='txt'>{_esc(fmt.display_sector(row.get('sector')) if row.get('sector') else '—')}</td>"
             f"<td>{_pct(row.get('weight'), 2)}</td>"
             f"{_signed_cell(row.get('contribution'))}"      # v7: realized contribution
             f"<td>{_num(row.get('price'))}</td>"
@@ -803,12 +873,28 @@ def _active_rows(items) -> str:
     )
 
 
+def _asof(value: Any) -> str:
+    """As-of date, or an honest 'not disclosed' — never a bare 'n/a' (§D8)."""
+    return _esc(value) if value else "not disclosed by source"
+
+
 def _render_allocation_vs_benchmark(data: Mapping[str, Any]) -> list[str]:
-    """§4A.2 — active share, sector over/underweights, top over/underweight tables."""
+    """§4A.2 — active share, sector over/underweights, top over/underweight tables.
+
+    A degenerate / all-zero / missing-data comparison is replaced by one honest
+    line rather than a wall of zeros (§1.2) — the ``suppressed`` flag and its
+    ``note`` come from the shared viability gate.
+    """
     active = data.get("active")
     if not active:
         return []
     bench = _esc(active.get("benchmark_symbol"))
+    if active.get("suppressed"):
+        note = active.get("note") or (
+            "Allocation-vs-benchmark comparison is not applicable for this fund.")
+        return ["<h2 class='section'>Allocation vs benchmark</h2>",
+                f"<div class='sub'>{_esc(note)}</div>"]
+
     share = active.get("active_share")
     share_txt = (f"<b>{_pct(share)}</b> — {_esc(active.get('active_share_read'))}"
                  if share is not None else "<b>n/a</b> (suppressed — partial benchmark coverage)")
@@ -819,24 +905,46 @@ def _render_allocation_vs_benchmark(data: Mapping[str, Any]) -> list[str]:
         f"<div class='sub'>Active share versus {bench}: {share_txt}. "
         "0% = identical to the benchmark, 100% = no overlap. Active weights are "
         "shown, not proposed.</div>",
-        f"<div class='sub'>Holdings as of: fund {_esc(active.get('fund_as_of') or 'n/a')} · "
-        f"{bench} {_esc(active.get('benchmark_as_of') or 'n/a')}.</div>",
+        f"<div class='sub'>Holdings as of: fund {_asof(active.get('fund_as_of'))} · "
+        f"{bench} {_asof(active.get('benchmark_as_of'))}.</div>",
         _chart(data, "active_sectors", "Sector allocation vs benchmark"),
-        "<h3 style='font-size:14px'>Top overweights</h3>",
-        f"<table><thead>{hdr}</thead><tbody>{_active_rows(active.get('overweights') or [])}</tbody></table>",
-        "<h3 style='font-size:14px'>Top underweights</h3>",
-        f"<table><thead>{hdr}</thead><tbody>{_active_rows(active.get('underweights') or [])}</tbody></table>",
     ]
+    # Over/underweight tables are disjoint by construction and each is shown only
+    # when it has rows — an empty side is dropped, never rendered as a header
+    # over an empty body (§D2).
+    over = active.get("overweights") or []
+    under = active.get("underweights") or []
+    if over:
+        parts += ["<h3 style='font-size:14px'>Top overweights</h3>",
+                  f"<table><thead>{hdr}</thead><tbody>{_active_rows(over)}</tbody></table>"]
+    if under:
+        parts += ["<h3 style='font-size:14px'>Top underweights</h3>",
+                  f"<table><thead>{hdr}</thead><tbody>{_active_rows(under)}</tbody></table>"]
+    if not over and not under:
+        parts.append("<div class='sub'>No material over- or underweights versus the "
+                     "benchmark on the analyzed holdings.</div>")
     for c in active.get("caveats") or []:
         parts.append(f"<div class='caveat'>{_esc(c)}</div>")
     return parts
 
 
 def _render_costs(data: Mapping[str, Any]) -> list[str]:
-    """§4A.2 — expense ratios + fee-drag illustration + the one factual sentence."""
+    """§4A.2 — expense ratios + fee-drag illustration + the one factual sentence.
+
+    Suppressed when the comparison is degenerate: a fund-vs-itself fee table
+    (the same 0.18% twice, $0 drag) is meaningless (§D4)."""
     active = data.get("active")
     if not active:
         return []
+    if active.get("suppressed"):
+        # Show the fund's own fee as a fact, but no relative comparison / drag.
+        fe = active.get("fund_expense")
+        line = (f"Expense ratio: {_pct(fe, 2)}." if fe is not None
+                else "Expense ratio not disclosed by source.")
+        return ["<h2 class='section'>Costs</h2>",
+                f"<div class='sub'>{line} A relative-cost comparison is not applicable "
+                "(no distinct benchmark for this fund).</div>"]
+
     bench = _esc(active.get("benchmark_symbol"))
     fe, be = active.get("fund_expense"), active.get("benchmark_expense")
     drag = active.get("fee_drag")
@@ -849,8 +957,8 @@ def _render_costs(data: Mapping[str, Any]) -> list[str]:
     if drag:
         parts.append(f"<div class='sub'>{_esc(drag.get('illustration_note'))}</div>")
     else:
-        parts.append("<div class='caveat'>Expense ratio unavailable for one or both funds — "
-                     "fee-drag illustration omitted (n/a).</div>")
+        parts.append("<div class='caveat'>Expense ratio not disclosed by source for one or "
+                     "both funds — fee-drag illustration omitted.</div>")
     parts.append("<div class='sub'>The fee difference is a certain, compounding cost; most "
                  "other figures in this report are estimates.</div>")
     return parts
@@ -887,6 +995,30 @@ def _render_composite_matrix(data: Mapping[str, Any]) -> list[str]:
     for c in matrix.get("caveats") or []:
         parts.append(f"<div class='sub'>{_esc(c)}</div>")
     return parts
+
+
+def _render_glossary(data: Mapping[str, Any]) -> list[str]:
+    """Plain-language definitions of the metrics this report shows (§10).
+
+    Auto-collected in :func:`compute_report`, so it lists exactly the terms the
+    report renders — nothing more, nothing less. ``data-term`` on each entry
+    lets the two-way-sync test pair markers with definitions."""
+    entries = data.get("glossary") or []
+    if not entries:
+        return []
+    out = [
+        "<h2 id='glossary' class='section'>Glossary</h2>",
+        "<div class='legend'>Plain-language definitions of every metric this "
+        "report shows — descriptive only, in the order a general reader meets them.</div>",
+        "<dl class='glossary'>",
+    ]
+    for e in entries:
+        out.append(
+            f"<dt data-term='{_esc(e['key'])}'>{_esc(e['term'])}</dt>"
+            f"<dd>{_esc(e['definition'])}</dd>"
+        )
+    out.append("</dl>")
+    return out
 
 
 def _render_conclusion(data: Mapping[str, Any]) -> list[str]:
@@ -960,6 +1092,16 @@ def _render_sources(data: Mapping[str, Any]) -> list[str]:
         rows.append(("Composite vs risk", "Computed (v3 composite)", "—",
                      "y = v3 composite percentile (reconstructable from its shown components); "
                      "x = volatility or beta; gridlines at the medians."))
+    turnover = data.get("turnover")
+    if turnover:
+        from ..turnover import reported_asof_note
+        t_as_of = (reported_asof_note(turnover.get("reported_as_of"))
+                   if turnover.get("reported_ratio") is not None else "—")
+        rows.append(("Reported turnover", "Fund meta (Yahoo)", _esc(t_as_of),
+                     "The lesser of total purchases or total sales over the fiscal year ÷ average "
+                     "monthly net assets (the 'lesser of' strips out investor flows). Stored as a "
+                     "fraction; a value implausibly large to be a fraction is recovered by one ÷100, "
+                     "and a value still impossible after that is suppressed (plausibility guard)."))
     body = "".join(
         f"<tr><td class='txt'>{name}</td><td class='txt'>{source}</td>"
         f"<td class='txt'>{as_of}</td><td class='txt'>{formula}</td></tr>"

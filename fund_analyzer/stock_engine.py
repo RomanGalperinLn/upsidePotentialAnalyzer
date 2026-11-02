@@ -16,10 +16,11 @@ Design contracts:
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from . import analytics as an
 from . import benchmark as bench
+from . import data_quality as _dq
 from . import glossary as gl
 from . import history
 from . import stock_checklist as sc
@@ -28,6 +29,7 @@ from . import stock_report as srp
 from . import stock_sections as ss
 from .config import Config
 from .core import Holding, evaluate_quote, fetch_quotes
+from .report import collapse as _collapse
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +73,8 @@ def build_stock_report(
     progress: Callable[[int, int, str], None] | None = None,
     save_snapshot: bool = True,
     now: str | None = None,
+    news_provider: Any = None,
+    td_client: Any = None,
 ) -> dict[str, Any]:
     """Fetch, compose, and assemble the per-stock report dict (§11).
 
@@ -102,7 +106,20 @@ def build_stock_report(
     if fmp_client is None:
         from .engine import build_signals_client
         fmp_client = build_signals_client(config)
-    has_fmp = bool(fmp_client and getattr(fmp_client, "available", lambda: False)())
+    if td_client is None:
+        from .engine import build_twelvedata_client
+        td_client = build_twelvedata_client(config)
+    # Two distinct capabilities, previously conflated into one flag:
+    #   * signals_available — SOME provider answered (Yahoo or FMP). Enough for
+    #     fundamentals and the composite score.
+    #   * has_fmp — the provider is the rich company-data one (FMP), i.e. it
+    #     actually offers profile / peers / earnings / logo.
+    # The old code set has_fmp = "any provider is available", so a Yahoo signals
+    # provider (available() → True, but with none of those endpoints) produced a
+    # report that silently dropped identity, peers and earnings AND never flagged
+    # itself degraded. Discriminate on an FMP-only method instead.
+    signals_available = bool(fmp_client and getattr(fmp_client, "available", lambda: False)())
+    has_fmp = signals_available and hasattr(fmp_client, "get_profile")
 
     step(1, 8, f"Fetching quote for {symbol}")
     quotes = fetch_quotes([Holding(symbol, 1.0)], quote_provider)
@@ -123,9 +140,22 @@ def build_stock_report(
     symbol_prices = _price(market, symbol)
     as_of = _as_of(market, symbol) or (profile or {}).get("as_of")
 
+    # -- Twelve Data second source (single stock → cross-validate + gap-fill) -
+    # Priority (§2.4): gap-fill the price if we have none, else cross-validate the
+    # price we do have. Single-symbol only — never the fund's full holdings.
+    td_provenance: list[dict[str, Any]] = []
+    price_check = _second_source_price(
+        symbol, quote, td_client, config, as_of, td_provenance)
+
     # -- benchmark + sector ETF ----------------------------------------------
     step(3, 8, "Resolving benchmark & sector")
     meta = _safe(market, "get_fund_meta", symbol) or {}
+    # Backfill identity from the Yahoo meta we already have. Without FMP the
+    # profile is None, but Yahoo supplies the company name, sector, industry,
+    # description and market cap — so the header need not fall back to the bare
+    # ticker. For a real FMP profile every field is already present and this is a
+    # no-op.
+    profile = _merge_identity(profile, meta, quote)
     if profile and profile.get("sector"):
         meta.setdefault("category", profile.get("sector"))
     resolution = _resolve_benchmark(symbol, meta, market, config)
@@ -139,11 +169,15 @@ def build_stock_report(
     step(4, 8, "Fetching peers & signals")
     peers = (_safe(fmp_client, "get_peers", symbol) or []) if has_fmp else []
     peers = [p for p in peers if p and p != symbol][:6]
-    self_bundle, peer_bundles = _signal_bundles(symbol, quote, peers, fmp_client, config, has_fmp)
+    self_bundle, peer_bundles = _signal_bundles(
+        symbol, quote, peers, fmp_client, config, signals_available)
 
     # -- extended fundamentals / key metrics / earnings / dividends ----------
     step(5, 8, "Fetching fundamentals & earnings")
-    fundamentals = _safe(fmp_client, "get_fundamentals", symbol) if has_fmp else None
+    # Fundamentals come from ANY signals provider (Yahoo offers get_fundamentals);
+    # the rest are FMP-only, so a Yahoo-only run shows fundamentals + identity but
+    # omits peers/earnings/dividends with an explanation rather than silently.
+    fundamentals = _safe(fmp_client, "get_fundamentals", symbol) if signals_available else None
     key_metrics = _safe(fmp_client, "get_key_metrics", symbol) if has_fmp else None
     earnings = _safe(fmp_client, "get_earnings", symbol) if has_fmp else None
     dividends_raw = _safe(fmp_client, "get_dividends", symbol) if has_fmp else None
@@ -192,6 +226,26 @@ def build_stock_report(
 
     peer_table = _peer_table(symbol, data, peer_bundles, peers, has_fmp)
 
+    # -- recent headlines (§B): additive, never blocks the report ------------
+    generated_at = now or history.utc_now_iso()
+    news_block = _fetch_news(symbol, config, fmp_client, market, news_provider, now)
+
+    # -- confidence line (§2.7) ----------------------------------------------
+    figures = key_figures.get("figures") or []
+    quality = _dq.assess_stock(
+        n_analysts=data.n_analysts,
+        figures_present=sum(1 for f in figures if f.get("value") is not None),
+        figures_total=len(figures),
+        peer_count=peer_table.get("peer_count", 0),
+        benchmark=benchmark_symbol, r2=data.r2_to_benchmark, as_of=as_of,
+        degraded=data.degraded,
+        corroboration=price_check.to_dict() if price_check else None)
+    # Carry the disagreement flag onto the quote's flags (surfaced like the
+    # existing targets-disagree flag), without changing any reported number.
+    if price_check and price_check.flag:
+        if price_check.flag not in data.flags:
+            data.flags.append(price_check.flag)
+
     # -- change tracking (prior snapshot) ------------------------------------
     snapshot = sc.snapshot_from_data(data, checklist)
     prior = history.latest_stock_snapshot(history_db, symbol) if history_db else None
@@ -216,9 +270,14 @@ def build_stock_report(
     step(8, 8, "Finalizing")
     report = {
         "kind": "stock", "symbol": symbol, "window": window, "as_of": as_of,
-        "generated_at": now or history.utc_now_iso(),
+        "generated_at": generated_at,
         "degraded": data.degraded, "degraded_reasons": list(data.degraded_reasons),
         "data": data.to_dict(),
+        "data_quality": quality.to_dict(),
+        "news": news_block.to_dict(),
+        # The renderer's n/a-wall threshold travels with the report so a
+        # rendered document is reproducible from its own dict (§2.1).
+        "min_data_ratio": _collapse.min_data_ratio(config),
         "evaluation": _eval_to_dict(evaluation),
         "key_points": [{"key": p.key, "text": p.text, "materiality": p.materiality} for p in key_points],
         "checklist": _checklist_to_dict(checklist),
@@ -230,9 +289,16 @@ def build_stock_report(
         "benchmark": {"symbol": benchmark_symbol,
                       "name": getattr(resolution, "primary_name", None) if resolution else None},
         "sector": sector_info,
-        "provenance": _provenance(data, has_fmp, resolution, sector_info, window),
+        "provenance": _provenance(data, has_fmp, resolution, sector_info, window,
+                                  td_provenance, price_check.to_dict() if price_check else None),
         "charts": charts,
         "caveats": list(data.caveats),
+        # Second-source (Twelve Data) findings, for tests/operator visibility.
+        "cross_validation": price_check.to_dict() if price_check else None,
+        "gap_filled": list(td_provenance),
+        # Credit usage surfaced alongside FMP for the operator metrics view (§2.5).
+        "twelvedata_status": (td_client.status()
+                              if td_client is not None and hasattr(td_client, "status") else None),
     }
     return report
 
@@ -255,6 +321,53 @@ def generate_stock_report(ticker: str, **kw: Any) -> dict[str, Any]:
 # --- helpers ------------------------------------------------------------------
 
 
+def _fetch_news(symbol: str, config: Config, fmp_client: Any, market: Any,
+                news_provider: Any, generated_at: str | None) -> Any:
+    """Headlines for the report (§B). Never raises — news is additive.
+
+    ``news_provider`` is the injection seam: tests (and the determinism suite)
+    pass a fixture provider so the section is fixed, while production goes down
+    the FMP → yfinance → unavailable ladder.
+
+    The fetch timestamp is derived from the report's own ``generated_at`` when
+    one was pinned, so a build with a fixed clock is byte-reproducible; only the
+    headline set itself is genuinely time-varying (§B5).
+    """
+    from .providers import news as _news
+
+    enabled = bool(getattr(config, "enable_news", True))
+    stamp = _parse_generated_at(generated_at)
+    if news_provider is not None:
+        try:
+            return news_provider(symbol, enabled=enabled, now=stamp)
+        except Exception:  # noqa: BLE001
+            log.debug("injected news provider failed for %s", symbol, exc_info=True)
+            return _news.NewsBlock(False, [], None, "", _news.UNAVAILABLE_NOTE)
+    try:
+        return _news.fetch_news(
+            symbol, fmp_client=fmp_client, cache=getattr(market, "_cache", None),
+            enabled=enabled, now=stamp,
+            count=int(getattr(config, "news_count", 8)),
+            window_days=int(getattr(config, "news_window_days", 30)),
+            ttl_minutes=int(getattr(config, "news_ttl_minutes", 45)))
+    except Exception:  # noqa: BLE001 — a headline block never breaks a report
+        log.debug("news fetch failed for %s", symbol, exc_info=True)
+        return _news.NewsBlock(False, [], None, "", _news.UNAVAILABLE_NOTE)
+
+
+def _parse_generated_at(value: str | None):
+    """The pinned build clock as an aware UTC datetime, or None for 'now'."""
+    if not value:
+        return None
+    import datetime as _dt
+
+    try:
+        parsed = _dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=_dt.timezone.utc)
+
+
 def _safe(client: Any, method: str, *args) -> Any:
     if client is None:
         return None
@@ -263,6 +376,36 @@ def _safe(client: Any, method: str, *args) -> Any:
     except Exception:
         log.debug("%s failed", method, exc_info=True)
         return None
+
+
+#: Identity fields the Yahoo meta / quote can supply when there is no FMP
+#: profile. (meta key, quote attribute) — quote is the second-choice source.
+_IDENTITY_FIELDS = (
+    ("name", None), ("sector", "sector"), ("industry", None), ("exchange", None),
+    ("country", None), ("website", None), ("description", None),
+    ("currency", "currency"), ("market_cap", "market_cap"),
+    ("beta", None), ("avg_volume", None), ("shares_outstanding", None),
+)
+
+
+def _merge_identity(profile: dict | None, meta: Mapping[str, Any],
+                    quote: Any) -> dict | None:
+    """Complete a (possibly missing) FMP profile from the Yahoo meta + quote.
+
+    Fills only the fields that are absent, so a real FMP profile is returned
+    unchanged and a Yahoo-only run still gets a real company identity instead of
+    the bare ticker. Returns None only when there is genuinely nothing to show.
+    """
+    merged = dict(profile or {})
+    for meta_key, quote_attr in _IDENTITY_FIELDS:
+        if merged.get(meta_key) not in (None, ""):
+            continue
+        value = meta.get(meta_key)
+        if value in (None, "") and quote_attr:
+            value = getattr(quote, quote_attr, None)
+        if value not in (None, ""):
+            merged[meta_key] = value
+    return merged or None
 
 
 def _resolve_benchmark(symbol, meta, market, config):
@@ -288,9 +431,13 @@ def srp_resolve_sector(profile, config):
         return None
 
 
-def _signal_bundles(symbol, quote, peers, fmp_client, config, has_fmp):
-    """Stock + peer bundles via the shared signal fetch (same as the fund path)."""
-    if not has_fmp:
+def _signal_bundles(symbol, quote, peers, fmp_client, config, signals_available):
+    """Stock + peer bundles via the shared signal fetch (same as the fund path).
+
+    Runs against ANY available provider (Yahoo scores fundamentals too), not FMP
+    specifically — otherwise a Yahoo-only report would lose its composite score.
+    """
+    if not signals_available:
         self_bundle = {"symbol": symbol, "weight": None, "upside": quote.upside,
                        "price": quote.price, "price_avg_200": None, "grades": None,
                        "insider": None, "institutional": None, "fundamentals": None}
@@ -373,24 +520,85 @@ def _render_charts(symbol, sp, bp, xp, bench_sym, sector_sym, window, earnings_b
     return charts
 
 
-def _provenance(data, has_fmp, resolution, sector_info, window):
-    src_fmp = "FMP" if has_fmp else "unavailable (no key)"
-    return [
-        {"block": "Identity & profile", "source": src_fmp, "as_of": data.as_of,
-         "formula": "Company profile endpoint; logo base64-embedded."},
+def _second_source_price(symbol, quote, td_client, config, as_of, provenance_out):
+    """Twelve Data second-source step for the ONE symbol (§2.4/§5).
+
+    Priority: gap-fill the price if the primary has none, otherwise cross-validate
+    the price the primary reported. Single symbol only — never fanned across a
+    fund's holdings (§6). Returns the :class:`CrossCheck` finding, or None. Never
+    changes ``quote.price`` except to FILL a genuinely-missing one (gap-fill).
+    """
+    if td_client is None or not getattr(td_client, "available", lambda: False)():
+        return None
+    from . import second_source as ss
+
+    # (a) gap-fill: the primary providers returned no price at all.
+    if quote.price is None:
+        try:
+            td_price = td_client.get_price(quote.resolved_symbol or symbol)
+        except Exception:  # noqa: BLE001 — TD never breaks the report
+            td_price = None
+        if td_price is not None and td_price > 0:
+            quote.price = td_price
+            provenance_out.append(
+                ss.gapfill_provenance("current price", as_of=as_of,
+                                      note="primary providers returned no price").to_dict())
+        return None
+
+    # (b) cross-validate the price we DO have (high-impact single figure).
+    if not bool(getattr(config, "enable_cross_validation", True)):
+        return None
+    try:
+        td_close = td_client.last_close(quote.resolved_symbol or symbol)
+    except Exception:  # noqa: BLE001
+        td_close = None
+    if not td_close:
+        return None
+    td_value, td_as_of = td_close
+    return ss.cross_validate(
+        kind="price", label="current price",
+        primary_value=quote.price, primary_source="Yahoo/FMP",
+        second_value=td_value,
+        tolerance=float(getattr(config, "crossvalidate_price_tolerance", 0.01)),
+        as_of_primary=as_of, as_of_second=td_as_of)
+
+
+def _provenance(data, has_fmp, resolution, sector_info, window,
+                td_provenance=None, price_check=None):
+    # Identity + fundamentals fall back to Yahoo when FMP is absent (they are
+    # populated from ticker.info); peers/earnings/ownership are FMP-only and are
+    # honestly labelled unavailable rather than blamed on Yahoo.
+    identity_src = "FMP" if has_fmp else "Yahoo Finance"
+    fmp_only = "FMP" if has_fmp else "unavailable (needs FMP)"
+    rows = [
+        {"block": "Identity & profile", "source": identity_src, "as_of": data.as_of,
+         "formula": "Company profile (name, sector, industry, description, market cap)."},
         {"block": "Analyst view", "source": "Yahoo / FMP consensus", "as_of": data.as_of,
          "formula": "upside = target / price − 1 (third-party consensus)."},
         {"block": "Global Evaluation", "source": "v3 signal engine", "as_of": data.as_of,
          "formula": "Weighted mean of available sub-scores; percentile among peers."},
         {"block": "Risk", "source": "Price history", "as_of": data.as_of,
          "formula": f"OLS beta/R² vs {getattr(resolution,'primary',None)} over {window}; annualized σ."},
-        {"block": "Fundamentals & key figures", "source": src_fmp, "as_of": data.as_of,
-         "formula": "key-metrics + ratios endpoints; negative-earnings multiples → n/a."},
+        {"block": "Fundamentals & key figures", "source": identity_src, "as_of": data.as_of,
+         "formula": "key-metrics + ratios; negative-earnings multiples → n/a."},
+        {"block": "Peers & earnings", "source": fmp_only, "as_of": data.as_of,
+         "formula": "Peer set + 5y revenue/EPS history + surprises."},
         {"block": "Technicals", "source": "Price history", "as_of": data.as_of,
          "formula": "SMA/RSI(14)/MACD/12-1 momentum; descriptive only."},
-        {"block": "Ownership", "source": src_fmp, "as_of": data.as_of,
+        {"block": "Ownership", "source": fmp_only, "as_of": data.as_of,
          "formula": "Insider net + 13F QoQ (reported with a lag)."},
     ]
+    # Per-field Twelve Data attribution (§4.3): gap-filled fields, then any
+    # cross-validation finding — a mixed-source report shows which came from where.
+    for pv in td_provenance or []:
+        rows.append({"block": pv.get("field", "figure"), "source": pv.get("source"),
+                     "as_of": pv.get("as_of"),
+                     "formula": f"Gap-filled from Twelve Data — {pv.get('note', '')}".strip(" —")})
+    if price_check:
+        rows.append({"block": "Price cross-validation", "source": price_check["second_source"],
+                     "as_of": price_check.get("as_of_second"),
+                     "formula": price_check["text"]})
+    return rows
 
 
 def _eval_to_dict(ev):

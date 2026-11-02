@@ -25,10 +25,14 @@ from typing import Any
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 #: Forward-only migrations: version N is reached by applying MIGRATIONS[N].
 MIGRATIONS: dict[int, list[str]] = {
+    6: [
+        # No schema change — version 6 triggers the one-time §A2 coalescing of
+        # duplicate snapshot clusters (handled in _migrate, not SQL).
+    ],
     5: [
         # Turnover/weight-drift needs a clean DEPTH signal per run so the depth
         # guard (top-10 vs full-holdings) never fabricates entries/exits from a
@@ -149,6 +153,12 @@ def connect(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+#: Default snapshot window used by the one-time coalescing migration (§A2). The
+#: live path reads the config value; the migration uses this fixed default so the
+#: DB upgrade is deterministic regardless of the user's current config.
+_MIGRATION_COALESCE_HOURS = 6.0
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
     """Apply forward-only migrations up to :data:`SCHEMA_VERSION`."""
     current = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -159,10 +169,65 @@ def _migrate(conn: sqlite3.Connection) -> None:
             raise RuntimeError(f"no migration defined for schema version {nxt}")
         for statement in statements:
             conn.execute(statement)
+        if nxt == 6:
+            # §A2 one-time cleanup: collapse the historical duplicate clusters
+            # (12 runs seconds apart) that predate snapshot hygiene, keeping the
+            # latest per same-basis cluster and preserving distinct-basis rows.
+            _coalesce_all(conn, _MIGRATION_COALESCE_HOURS)
         conn.execute(f"PRAGMA user_version = {nxt}")
         conn.commit()
         log.info("history DB migrated to schema version %d", nxt)
         current = nxt
+
+
+def _coalesce_all(conn: sqlite3.Connection, min_interval_hours: float) -> int:
+    """Collapse same-basis runs within the window to their latest row (§A2).
+
+    Returns how many duplicate rows were deleted. Distinct-basis rows and rows
+    farther apart than the window are preserved untouched."""
+    funds = [r["fund"] for r in conn.execute("SELECT DISTINCT fund FROM runs").fetchall()]
+    to_delete: list[int] = []
+    for fund in funds:
+        rows = conn.execute(
+            "SELECT id, ts_utc, depth_desc, provider, holdings_full FROM runs "
+            "WHERE fund = ? ORDER BY ts_utc ASC, id ASC", (fund,)).fetchall()
+        # Walk oldest→newest; a run joins the open cluster when it shares the
+        # basis AND falls within the window of the cluster's latest kept row.
+        cluster_basis = None
+        cluster_last_ts = None
+        cluster_keep = None
+        for r in rows:
+            b = basis_key(r["depth_desc"], r["provider"], r["holdings_full"])
+            gap = _hours_between(r["ts_utc"], cluster_last_ts) if cluster_last_ts else None
+            if (cluster_keep is not None and b == cluster_basis
+                    and gap is not None and gap < float(min_interval_hours)):
+                # same cluster → the older kept row is now a duplicate
+                to_delete.append(cluster_keep)
+                cluster_keep = int(r["id"])
+                cluster_last_ts = r["ts_utc"]
+            else:
+                cluster_basis, cluster_keep, cluster_last_ts = b, int(r["id"]), r["ts_utc"]
+    if to_delete:
+        qmarks = ",".join("?" for _ in to_delete)
+        conn.execute(f"DELETE FROM run_holdings WHERE run_id IN ({qmarks})", to_delete)
+        conn.execute(f"DELETE FROM runs WHERE id IN ({qmarks})", to_delete)
+    return len(to_delete)
+
+
+def coalesce_history(path: str | Path, min_interval_hours: float = 6.0) -> int:
+    """Public one-shot coalescing (§A2) — returns rows removed. Never raises."""
+    try:
+        conn = connect(path)
+    except Exception:
+        return 0
+    try:
+        with conn:
+            return _coalesce_all(conn, min_interval_hours)
+    except Exception:
+        log.warning("history coalescing failed", exc_info=True)
+        return 0
+    finally:
+        conn.close()
 
 
 def attach_signals(
@@ -219,14 +284,68 @@ def utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def basis_key(depth_desc: Any, holdings_source: Any, holdings_full: Any) -> tuple:
+    """The comparability basis of a run: depth × provider × full-vs-top (§A2/§A3).
+
+    Two runs share a basis only when all three match — a blended-upside series
+    may connect same-basis runs only, and re-analyses that share a basis inside
+    the snapshot window coalesce rather than pile up."""
+    return (str(depth_desc or ""), str(holdings_source or ""),
+            bool(holdings_full) if holdings_full is not None else None)
+
+
+def _hours_between(a_iso: str | None, b_iso: str | None) -> float | None:
+    """Absolute hours between two ISO-8601 UTC timestamps, or None."""
+    import datetime as _dt
+    if not a_iso or not b_iso:
+        return None
+    def _parse(s):
+        try:
+            return _dt.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    a, b = _parse(a_iso), _parse(b_iso)
+    if a is None or b is None:
+        return None
+    if a.tzinfo is None:
+        a = a.replace(tzinfo=_dt.timezone.utc)
+    if b.tzinfo is None:
+        b = b.replace(tzinfo=_dt.timezone.utc)
+    return abs((a - b).total_seconds()) / 3600.0
+
+
+def _run_columns_values(result: dict[str, Any], target_source: str, mode_key: str,
+                        ts: str) -> tuple[list[str], list[Any]]:
+    cols = ["ts_utc", "fund", "provider", "depth_desc", "target_source", "target_stat",
+            "blended_upside", "coverage", "top_n_weight", "holdings_as_of", "hhi",
+            "effective_n", "holdings_full", "total_holdings_count"]
+    vals = [
+        ts, result["fund"], result.get("holdings_source"), result.get("depth_desc"),
+        target_source, ",".join(result.get("target_stats_used") or []) or mode_key,
+        result.get("blended_upside"), result.get("coverage"), result.get("top_n_weight"),
+        result.get("holdings_as_of"), result.get("hhi"), result.get("effective_n"),
+        (1 if result.get("holdings_full") else 0) if result.get("holdings_full") is not None else None,
+        result.get("total_holdings_count"),
+    ]
+    return cols, vals
+
+
 def record_run(
     path: str | Path,
     result: dict[str, Any],
     target_source: str = "yahoo",
     mode_key: str = "analyst",
     ts_utc: str | None = None,
+    min_interval_hours: float = 0.0,
 ) -> int | None:
-    """Insert one successful analysis snapshot; returns the run id.
+    """Record one analysis snapshot; returns the run id.
+
+    Snapshot hygiene (§A2): when ``min_interval_hours`` > 0 and the fund's latest
+    snapshot shares this run's BASIS (depth × provider × full-vs-top) and is
+    within the window, the latest row is UPDATED in place instead of appending a
+    new one — so re-analysing a fund a dozen times in a few minutes leaves one
+    current snapshot per basis, not a dozen incomparable rows. A basis change (or
+    an older latest) always inserts a new row.
 
     Never raises: any failure (locked DB, corrupt file, read-only disk) is
     logged and swallowed, returning None — history must never break an
@@ -238,33 +357,36 @@ def record_run(
         log.warning("history DB unavailable at %s — snapshot skipped", path, exc_info=True)
         return None
     try:
+        ts = ts_utc if ts_utc is not None else utc_now_iso()
+        cols, vals = _run_columns_values(result, target_source, mode_key, ts)
         with conn:  # transaction
-            cursor = conn.execute(
-                """
-                INSERT INTO runs (ts_utc, fund, provider, depth_desc,
-                                  target_source, target_stat, blended_upside,
-                                  coverage, top_n_weight, holdings_as_of,
-                                  hhi, effective_n, holdings_full, total_holdings_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ts_utc if ts_utc is not None else utc_now_iso(),
-                    result["fund"],
-                    result.get("holdings_source"),
-                    result.get("depth_desc"),
-                    target_source,
-                    ",".join(result.get("target_stats_used") or []) or mode_key,
-                    result.get("blended_upside"),
-                    result.get("coverage"),
-                    result.get("top_n_weight"),
-                    result.get("holdings_as_of"),
-                    result.get("hhi"),
-                    result.get("effective_n"),
-                    (1 if result.get("holdings_full") else 0) if result.get("holdings_full") is not None else None,
-                    result.get("total_holdings_count"),
-                ),
-            )
-            run_id = int(cursor.lastrowid)
+            # -- snapshot hygiene (§A2): update the latest same-basis run inside
+            #    the window instead of appending a new incomparable row.
+            update_id = None
+            if min_interval_hours and min_interval_hours > 0:
+                prev = conn.execute(
+                    "SELECT id, ts_utc, depth_desc, provider, holdings_full FROM runs "
+                    "WHERE fund = ? ORDER BY ts_utc DESC, id DESC LIMIT 1",
+                    (result["fund"],)).fetchone()
+                if prev is not None:
+                    within = _hours_between(ts, prev["ts_utc"])
+                    same_basis = basis_key(result.get("depth_desc"),
+                                           result.get("holdings_source"),
+                                           result.get("holdings_full")) == basis_key(
+                        prev["depth_desc"], prev["provider"], prev["holdings_full"])
+                    if same_basis and within is not None and within < float(min_interval_hours):
+                        update_id = int(prev["id"])
+            if update_id is not None:
+                conn.execute(
+                    f"UPDATE runs SET {', '.join(c + ' = ?' for c in cols)} WHERE id = ?",
+                    (*vals, update_id))
+                conn.execute("DELETE FROM run_holdings WHERE run_id = ?", (update_id,))
+                run_id = update_id
+            else:
+                cursor = conn.execute(
+                    f"INSERT INTO runs ({', '.join(cols)}) "
+                    f"VALUES ({', '.join('?' for _ in cols)})", vals)
+                run_id = int(cursor.lastrowid)
             rows_ext = result.get("rows_ext")
             if rows_ext:
                 payload = [

@@ -142,8 +142,24 @@ def identity_line(
 
     Purely factual identification — no adjectives, no advice. Used as the
     headline description; the (optional) quoted blurb sits beneath it.
+
+    When no company name is known (degraded mode), the subject *is* the ticker,
+    so the parenthetical is dropped — the old form rendered "AAPL (AAPL)
+    operates in…", which reads as a bug rather than as missing data.
     """
     subject = name or symbol
+    if subject.upper() == symbol.upper():
+        # Subject and ticker are the same string; naming it twice looks broken.
+        head = symbol
+        if industry and sector:
+            body = f" operates in the {industry} industry within the {sector} sector."
+        elif industry:
+            body = f" operates in the {industry} industry."
+        elif sector:
+            body = f" operates in the {sector} sector."
+        else:
+            body = " — company profile unavailable."
+        return head + body + (f" It is listed on {exchange}." if exchange else "")
     parts = [subject]
     if industry and sector:
         parts.append(f"operates in the {industry} industry within the {sector} sector")
@@ -269,6 +285,35 @@ def _returns(prices: pd.Series | None, window: str, frequency: str) -> pd.Series
     return an.to_returns(an.window_slice(prices, window), frequency)
 
 
+def day_move(prices: pd.Series | None) -> dict[str, Any]:
+    """Last close, prior close and the move between them (§2.2 page-1 band).
+
+    The quote carries a price but no previous close, so the day move is derived
+    from the last two points of the (dividend-adjusted) price series. It is
+    dated with the series' own last date rather than "today": on a weekend or a
+    holiday the freshest close is not today's, and labeling it as today's would
+    be a small lie in the most-read line of the report.
+
+    Returns all-None when there are fewer than two closes — never 0.
+    """
+    empty = {"last_close": None, "previous_close": None, "day_change": None,
+             "day_change_pct": None, "day_move_as_of": None}
+    if prices is None:
+        return empty
+    series = an.to_series(prices).dropna()
+    if len(series) < 2:
+        return empty
+    last = float(series.iloc[-1])
+    prev = float(series.iloc[-2])
+    return {
+        "last_close": last,
+        "previous_close": prev,
+        "day_change": last - prev,
+        "day_change_pct": (last / prev - 1.0) if prev else None,
+        "day_move_as_of": str(series.index[-1])[:10],
+    }
+
+
 def _peer_medians(
     peer_funds: Sequence[Mapping[str, Any]]
 ) -> tuple[dict[str, float], dict[str, int]]:
@@ -322,6 +367,13 @@ class StockReportData:
     logo_data_uri: str = ""
     logo_is_monogram: bool = True
 
+    # -- last close & day move (§2.2 page-1 band; derived from the price series)
+    last_close: float | None = None
+    previous_close: float | None = None
+    day_change: float | None = None            # last − previous, in currency
+    day_change_pct: float | None = None        # last / previous − 1
+    day_move_as_of: str | None = None          # the date `last_close` belongs to
+
     # -- analyst view (verbatim from the shared quote → consistency) ----------
     price: float | None = None
     target: float | None = None
@@ -371,6 +423,8 @@ class StockReportData:
             "market_cap", "website", "identity_line", "description",
             "description_is_quoted", "nominative_note", "logo_data_uri",
             "logo_is_monogram",
+            "last_close", "previous_close", "day_change", "day_change_pct",
+            "day_move_as_of",
             "price", "target", "upside", "target_low", "target_high",
             "target_stat", "n_analysts", "dispersion", "flags",
             "trailing_pe", "forward_pe", "own_metrics", "peer_medians",
@@ -455,6 +509,10 @@ def compose_stock_report(
     data.trailing_pe = quote.trailing_pe
     data.forward_pe = quote.forward_pe
 
+    # -- last close & day move (page-1 band) ----------------------------------
+    for field_name, value in day_move(symbol_prices).items():
+        setattr(data, field_name, value)
+
     # -- peer cross-section: own metrics + peer medians (§2 valuation/quality) -
     own_metrics = {k: float(v) for k, v in (fundamentals or {}).items()
                    if isinstance(v, (int, float)) and k in DISPLAY_METRICS}
@@ -508,14 +566,20 @@ def compose_stock_report(
     data.fundamentals = dict(fundamentals) if fundamentals else None
 
     # -- degradation notes (§13.9) --------------------------------------------
+    # "Reduced" ≠ "empty": without FMP the report still carries a full Yahoo
+    # identity, price, analyst targets and Yahoo fundamentals. What is genuinely
+    # missing is the FMP-only material, and the note names exactly that so a
+    # reader is not left wondering why sections are absent.
     if not has_fmp:
         data.degraded = True
         data.degraded_reasons.append(
-            "No FMP data provider configured — company profile, peers, earnings, "
-            "insider/institutional signals, and fundamentals are unavailable; "
-            "showing Yahoo-sourced price and analyst-target fields only."
+            "Running without a company-data provider (FMP): the peer comparison, "
+            "earnings history, dividends and insider/institutional ownership are "
+            "unavailable. Company identity, price, analyst targets and Yahoo-sourced "
+            "fundamentals are shown."
         )
     if not profile:
-        data.degraded_reasons.append("Company profile unavailable from the data provider.")
+        data.degraded_reasons.append(
+            "Company identity could not be resolved from any provider.")
 
     return data

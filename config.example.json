@@ -1,6 +1,9 @@
 {
-  "_comment": "Copy to your per-user config (see README) and fill in fmp_api_key, OR set the FMP_API_KEY environment variable instead. NEVER commit a real key. The app reads the key from the FMP_API_KEY env var or this file; the env var is preferred for anything shared.",
+  "_comment": "Copy to your per-user config (see README) and fill in keys, OR set the *_API_KEY environment variables instead. NEVER commit a real key. Env vars are preferred for anything shared.",
   "fmp_api_key": "YOUR_FMP_API_KEY_HERE_OR_USE_ENV_VAR",
+  "twelvedata_api_key": "YOUR_TWELVEDATA_API_KEY_HERE_OR_USE_ENV_VAR",
   "signals_provider": "yahoo",
-  "fmp_call_budget": 250
+  "fmp_call_budget": 250,
+  "twelvedata_daily_credit_budget": 800,
+  "twelvedata_rate_limit_per_min": 8
 }

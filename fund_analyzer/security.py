@@ -159,18 +159,35 @@ _SECRET_PATTERNS = [
 _REDACTION = "***"
 
 
+#: Live API keys registered at startup (FMP, Twelve Data, …). Redacted by exact
+#: match in EVERY log record and error string, so a bare key that never appeared
+#: in ``apikey=`` form is still scrubbed globally — this is how the one logging
+#: filter covers each provider's key without the call site having to pass it.
+_LIVE_SECRETS: set[str] = set()
+
+
+def register_secret(value: str | None) -> None:
+    """Register a live key so the log filter redacts it everywhere (idempotent)."""
+    if value and len(str(value).strip()) >= 8:
+        _LIVE_SECRETS.add(str(value).strip())
+
+
 def redact_secrets(text: str, *, extra: str | None = None) -> str:
     """Scrub secret-shaped substrings from ``text``.
 
     ``extra`` (the live key, when a caller knows it) is redacted first by exact
-    match; then the shape-based patterns catch keys the code never held (e.g. a
-    key pasted into a config a user is debugging).
+    match; every :func:`register_secret`-registered key is scrubbed too; then the
+    shape-based patterns catch keys the code never held (e.g. a key pasted into a
+    config a user is debugging).
     """
     if text is None:
         return text
     out = str(text)
     if extra:
         out = out.replace(extra, _REDACTION)
+    for secret in _LIVE_SECRETS:
+        if secret in out:
+            out = out.replace(secret, _REDACTION)
     for pat in _SECRET_PATTERNS:
         out = pat.sub(lambda m: m.group(1) + _REDACTION, out)
     return out

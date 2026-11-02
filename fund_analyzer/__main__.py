@@ -541,6 +541,14 @@ def _print_holding_detail(d: dict) -> None:
               f"net margin {_num(f.get('net_margin'))} · D/E {_num(f.get('debt_equity'))}")
     elif d.get("fundamentals_note"):
         print(f"\n  {d['fundamentals_note']}")
+    news = d.get("news") or {}
+    if news.get("enabled"):
+        print("\n  Recent headlines (third-party titles, verbatim; links shown for attribution):")
+        if not news.get("items"):
+            print(f"    {news.get('note') or 'none'}")
+        for item in news.get("items", []):
+            print(f"    · {item['title']}")
+            print(f"      {item['publisher']} · {item['published'] or 'date not supplied'} · {item['url']}")
     print()
     for c in d.get("caveats", []):
         print(f"  · {c}")
@@ -780,8 +788,10 @@ def _print_turnover(out: dict) -> None:
     t = out.get("turnover") or {}
     name = f" — {out['fund_name']}" if out.get("fund_name") else ""
     print(f"\nHoldings changes & turnover for {out.get('fund')}{name}")
-    print(f"  Reported turnover: {t.get('reported_read')}"
-          + (f" (as of {t.get('reported_as_of')})" if t.get("reported_as_of") else ""))
+    from .turnover import reported_asof_note
+
+    asof = f" ({reported_asof_note(t.get('reported_as_of'))})" if t.get("reported_ratio") is not None else ""
+    print(f"  Reported turnover: {t.get('reported_read')}{asof}")
     if t.get("tier") == "snapshot-derived" and t.get("latest"):
         lt = t["latest"]
         pct = lambda x: "n/a" if x is None else f"{x*100:.1f}%"  # noqa: E731

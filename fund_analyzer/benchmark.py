@@ -60,6 +60,7 @@ FLAG_METADATA_CONFLICT = "METADATA_CONFLICT"      # returns track a different-re
 FLAG_AUTO_SWITCH = "AUTO_SWITCH"                  # Layer 3 switched within region
 FLAG_PROXY_GAP = "PROXY_GAP"                       # proxy is an approximation (SMID→VXF)
 FLAG_UNSUPPORTED = "UNSUPPORTED_ASSET_CLASS"       # bond/allocation → equity metrics suppressed
+FLAG_DEGENERATE = "DEGENERATE_SELF"               # fund IS its own index → self-benchmark
 
 # Region is the mandatory top axis (R2).
 REGIONS = ("us", "intl", "global", "sector", "bond")
@@ -624,6 +625,43 @@ class BenchmarkResolution:
     trace: list[TraceLayer] = field(default_factory=list)
     median_cap: float | None = None
     validated: bool = False
+    #: Set when the fund IS its own index (QQQ→Nasdaq-100): the ticker/index the
+    #: primary was substituted AWAY from, so downstream consumers can suppress
+    #: like-for-like comparisons structurally rather than parsing a disclosure.
+    self_index: str | None = None
+    self_index_name: str | None = None
+
+    @property
+    def degenerate(self) -> bool:
+        """The fund is its own benchmark — relative-allocation/-cost are void (§2.3)."""
+        return FLAG_DEGENERATE in self.flags
+
+    @property
+    def asset_class(self) -> str:
+        """The resolved asset class (§2.2). Bond mandates map to an aggregate
+        bond reference, not an equity one, and equity-only analytics stay
+        suppressed for them (FLAG_UNSUPPORTED)."""
+        if self.region == "bond":
+            return "fixed income"
+        return "equity"
+
+    @property
+    def currency_treatment(self) -> str:
+        """Whether the benchmark PROXY carries foreign-currency exposure (§2.2).
+
+        The app's international proxies (VXUS/IEFA/VEA/VWO/ACWX/VT) are all
+        *unhedged*, so an international comparison is currency-exposed. A fund
+        that hedges its currency, compared to an unhedged proxy, is a silent
+        mismatch — disclosed here rather than left implicit.
+        """
+        if self.region in ("intl", "global"):
+            return "unhedged (USD-denominated proxy, foreign-currency exposed)"
+        return "single-currency (USD)"
+
+    @property
+    def currency_mismatch_possible(self) -> bool:
+        """International comparison → the hedged/unhedged basis may differ."""
+        return self.region in ("intl", "global")
 
     # -- consumers -----------------------------------------------------------
 
@@ -671,6 +709,11 @@ class BenchmarkResolution:
             "style_source": self.style_source,
             "flags": list(self.flags), "disclosures": list(self.disclosures),
             "validated": self.validated, "median_cap": self.median_cap,
+            "degenerate": self.degenerate,
+            "self_index": self.self_index, "self_index_name": self.self_index_name,
+            "asset_class": self.asset_class,
+            "currency_treatment": self.currency_treatment,
+            "currency_mismatch_possible": self.currency_mismatch_possible,
             "candidates": [
                 {"symbol": c.symbol, "index_name": c.index_name, "r_squared": c.r_squared,
                  "tracking_error": c.tracking_error, "observations": c.observations,
@@ -900,9 +943,16 @@ def resolve(
     # degenerate self-benchmark: fund IS its own index → substitute primary
     if _same_index(res.primary, fund):
         substitute = res.secondary or ("IVV" if _same_index("VTI", fund) else "VTI")
+        # Record the self-index STRUCTURALLY (flag + fields), not just as prose:
+        # the allocation/cost sections read this to suppress like-for-like
+        # comparisons instead of silently benchmarking the fund against itself.
+        res.flags.append(FLAG_DEGENERATE)
+        res.self_index = res.primary
+        res.self_index_name = res.primary_name
         res.disclosures.append(
-            f"{fund} tracks its own index ({res.primary_name}); the primary is substituted to "
-            f"{substitute} so the report isn't a fund-vs-itself beta 1.0 / R² 1.0."
+            f"{fund} tracks its own index ({res.primary_name}), which is its own benchmark; "
+            "relative-allocation and relative-cost analysis are not applicable. "
+            f"{substitute} is shown for broad-market context only, not as a like-for-like benchmark."
         )
         res.trace.append(TraceLayer("matrix", res.primary, substitute, "degenerate self-benchmark substituted"))
         res.primary = substitute

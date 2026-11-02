@@ -49,6 +49,34 @@ def test_info_category_still_wins_when_present():
     assert meta["category"] == "Large Value"
 
 
+class _StockTicker:
+    """An equity's .info, carrying the company-identity fields the stock report
+    needs when no FMP profile is configured."""
+
+    def __init__(self, symbol):
+        self.info = {"longName": "Apple Inc.", "quoteType": "EQUITY",
+                     "sector": "Technology", "industry": "Consumer Electronics",
+                     "fullExchangeName": "NasdaqGS", "country": "United States",
+                     "website": "https://www.apple.com",
+                     "longBusinessSummary": "Apple Inc. designs consumer electronics.",
+                     "marketCap": 3.28e12, "currency": "USD", "beta": 1.1,
+                     "averageVolume": 5.4e7, "sharesOutstanding": 1.5e10}
+        self.funds_data = None
+
+
+def test_stock_identity_fields_surfaced_from_info():
+    """The report was empty because these fields were fetched but never
+    extracted — get_fund_meta now surfaces them (no extra network call)."""
+    meta = MarketDataProvider(ticker_factory=_StockTicker).get_fund_meta("AAPL")
+    assert meta["name"] == "Apple Inc."
+    assert meta["sector"] == "Technology"
+    assert meta["industry"] == "Consumer Electronics"
+    assert meta["exchange"] == "NasdaqGS"
+    assert meta["description"].startswith("Apple Inc. designs")
+    assert meta["market_cap"] == 3.28e12
+    assert meta["shares_outstanding"] == 1.5e10
+
+
 class _FundsDataOps:
     """funds_data with a fund_operations frame carrying turnover + expense rows."""
     def __init__(self, turnover=0.27, expense=0.0075):

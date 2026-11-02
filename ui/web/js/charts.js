@@ -216,6 +216,52 @@ export function historyChart(canvasId, runs) {
   });
 }
 
+// Comparability-segmented history (§A3/A4): one time-axis line PER basis segment,
+// so a depth/provider change renders as a BREAK (a new line), never a connecting
+// cliff. Basis changes get a dashed vertical annotation. A ≥5-point segment is
+// downsampled visually (nth-point) so a dense cluster doesn't smear the line.
+export function historySegmentedChart(canvasId, seg) {
+  const t = theme();
+  const segColors = [t.accent, t.pos, t.warn || "#e0a13c", t.neg, t.dim];
+  const toXY = pts => pts.filter(r => r.blended_upside != null)
+    .map(r => ({ x: (r.ts_utc || "").replace("T", " ").slice(0, 16), y: r.blended_upside * 100 }));
+  const downsample = xy => {
+    if (xy.length <= 12) return xy;                 // keep small series intact
+    const step = Math.ceil(xy.length / 12);
+    const out = xy.filter((_, i) => i % step === 0);
+    if (out[out.length - 1] !== xy[xy.length - 1]) out.push(xy[xy.length - 1]);  // always keep the last
+    return out;
+  };
+  const datasets = (seg.segments || []).map((s, i) => {
+    const xy = downsample(toXY(s.points));
+    const color = segColors[i % segColors.length];
+    return {
+      label: s.basis_label, data: xy, borderColor: color, backgroundColor: "transparent",
+      tension: 0.1, pointRadius: 3, pointBackgroundColor: color,
+      showLine: s.connectable !== false && xy.length >= 2,   // 1-point segment = lone marker
+      spanGaps: false,                                        // gaps render as gaps (§A4)
+    };
+  });
+  // y-limits from data with sane padding.
+  const ys = datasets.flatMap(d => d.data.map(p => p.y));
+  const pad = ys.length ? Math.max(2, (Math.max(...ys) - Math.min(...ys)) * 0.12) : 5;
+  render(canvasId, {
+    type: "line",
+    data: { datasets },
+    options: { ...base(t),
+      plugins: { ...base(t).plugins,
+        legend: { display: datasets.length > 1, labels: { color: t.dim, boxWidth: 10, font: { size: 10 } } },
+        tooltip: { callbacks: { title: items => items[0].raw.x } } },
+      scales: {
+        x: { type: "category", ticks: { color: t.dim, maxRotation: 40, autoSkip: true, maxTicksLimit: 8 },
+             grid: { color: t.grid } },
+        y: { title: { display: true, text: "Blended upside % (same-basis only)", color: t.dim },
+             suggestedMin: ys.length ? Math.min(...ys) - pad : undefined,
+             suggestedMax: ys.length ? Math.max(...ys) + pad : undefined,
+             ticks: { color: t.dim }, grid: { color: t.grid } } } },
+  });
+}
+
 // Efficient frontier scatter: the frontier line, resampled cloud, CML, and the
 // named-portfolio points — all annualized. `result` is the portfolio result dict.
 export function frontierChart(canvasId, result) {
@@ -246,18 +292,4 @@ export function frontierChart(canvasId, result) {
       filter: it => it.text && it.text !== "resampled" && it.text !== undefined } } },
     scales: { x: { title: { display: true, text: "Volatility σ % (ann.)", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } },
       y: { title: { display: true, text: "Return μ % (ann.)", color: t.dim }, ticks: { color: t.dim }, grid: { color: t.grid } } } } });
-}
-
-// Signals composite bars (percentile).
-export function signalsChart(canvasId, scores) {
-  const t = theme();
-  const rows = Object.values(scores).filter(s => s.percentile != null)
-    .sort((a, b) => b.percentile - a.percentile).slice(0, 15).reverse();
-  render(canvasId, {
-    type: "bar",
-    data: { labels: rows.map(r => r.symbol), datasets: [{ data: rows.map(r => r.percentile),
-      backgroundColor: t.accent, barPercentage: 0.7 }] },
-    options: { ...base(t), indexAxis: "y", plugins: { ...base(t).plugins, legend: { display: false } },
-      scales: { ...base(t).scales, x: { ...base(t).scales.x, min: 0, max: 100 } } },
-  });
 }

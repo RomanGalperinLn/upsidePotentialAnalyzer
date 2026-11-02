@@ -70,26 +70,26 @@ class TestResolveWeightColumn:
 class TestParseTopHoldings:
     def test_percent_weights_normalized_to_fractions(self):
         df = _df({"Name": ["A", "B"], "Holding Percent": [8.3, 2.1]}, ["AAA", "BBB"])
-        holdings = parse_top_holdings(df, "FAKE")
+        holdings = parse_top_holdings(df, "FAKE", min_rows=1)   # mechanic test, floor N/A
         assert [h.weight for h in holdings] == pytest.approx([0.083, 0.021])
 
     def test_fraction_weights_kept(self):
         df = _df({"Holding Percent": [0.083, 0.021]}, ["AAA", "BBB"])
-        holdings = parse_top_holdings(df, "FAKE")
+        holdings = parse_top_holdings(df, "FAKE", min_rows=1)
         assert [h.weight for h in holdings] == pytest.approx([0.083, 0.021])
 
     def test_symbols_coerced_to_str(self):
         df = _df({"Holding Percent": [0.05, 0.04]}, [1306, "AAPL"])
-        holdings = parse_top_holdings(df, "FAKE")
+        holdings = parse_top_holdings(df, "FAKE", min_rows=1)
         assert [h.symbol for h in holdings] == ["1306", "AAPL"]
 
     def test_names_captured_when_present(self):
         df = _df({"Name": ["Alpha"], "Holding Percent": [0.05]}, ["AAA"])
-        assert parse_top_holdings(df, "FAKE")[0].name == "Alpha"
+        assert parse_top_holdings(df, "FAKE", min_rows=1)[0].name == "Alpha"
 
     def test_nan_weight_becomes_zero(self):
         df = _df({"Holding Percent": [0.05, float("nan")]}, ["AAA", "BBB"])
-        holdings = parse_top_holdings(df, "FAKE")
+        holdings = parse_top_holdings(df, "FAKE", min_rows=1)
         assert holdings[1].weight == 0.0
 
     @pytest.mark.parametrize("df", [None, pd.DataFrame()])
@@ -97,9 +97,14 @@ class TestParseTopHoldings:
         with pytest.raises(HoldingsUnavailableError, match="unsupported|may not"):
             parse_top_holdings(df, "SOMEFUND")
 
-    def test_fewer_than_ten_rows_ok(self):
-        df = _df({"Holding Percent": [0.5, 0.3]}, ["AAA", "BBB"])
-        assert len(parse_top_holdings(df, "FAKE")) == 2
+    def test_five_to_nine_rows_ok_but_below_floor_rejected(self):
+        # New policy (§A1): a degenerately-small frame (<5) is transient/partial
+        # data and rejected; 5-9 rows is a normal partial top-holdings list.
+        ok = _df({"Holding Percent": [0.2] * 6}, [f"S{i}" for i in range(6)])
+        assert len(parse_top_holdings(ok, "FAKE")) == 6
+        few = _df({"Holding Percent": [0.5, 0.3]}, ["AAA", "BBB"])
+        with pytest.raises(HoldingsUnavailableError, match="too few"):
+            parse_top_holdings(few, "FAKE")
 
 
 # --- dot→dash fallback (§ punctuation mismatch) -----------------------------
@@ -305,7 +310,9 @@ class TestFetchQuoteFields:
 class TestGetHoldings:
     def test_parses_dataframe(self, fake_yahoo):
         registry, _ = fake_yahoo
-        df = _df({"Name": ["Alpha"], "Holding Percent": [0.08]}, ["AAA"])
+        df = _df({"Name": ["Alpha", "B", "C", "D", "E"],
+                  "Holding Percent": [0.08, 0.06, 0.05, 0.04, 0.03]},
+                 ["AAA", "BBB", "CCC", "DDD", "EEE"])   # ≥5 rows clears the floor
         registry["FUND"] = {"funds_data": _FakeFundsData(df)}
         holdings = _provider().get_holdings("FUND")
         assert holdings[0].symbol == "AAA"
@@ -325,7 +332,8 @@ class TestGetHoldings:
 
     def test_holdings_cached(self, fake_yahoo, tmp_path):
         registry, calls = fake_yahoo
-        df = _df({"Holding Percent": [0.08]}, ["AAA"])
+        df = _df({"Holding Percent": [0.08, 0.06, 0.05, 0.04, 0.03]},
+                 ["AAA", "BBB", "CCC", "DDD", "EEE"])   # ≥5 rows clears the floor
         registry["FUND"] = {"funds_data": _FakeFundsData(df)}
         store = Cache(tmp_path)
         provider = YahooProvider(cache=store, sleep=lambda s: None)

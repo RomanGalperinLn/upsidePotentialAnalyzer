@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .report.narrative import check_compliance
+from . import format as fmt
 from .stock_report import StockReportData
 
 MAX_KEY_POINTS = 6
@@ -46,33 +47,12 @@ PERCENTILE_LABEL = "composite percentile among sector peers within coverage"
 # --- formatting (deterministic) ----------------------------------------------
 
 
-def _pct(value: float | None, places: int = 1, signed: bool = False) -> str:
-    if value is None:
-        return "n/a"
-    return f"{value * 100.0:{'+' if signed else ''}.{places}f}%"
-
-
-def _mult(value: float | None, places: int = 1) -> str:
-    return "n/a" if value is None else f"{value:.{places}f}×"
-
-
-def _num(value: float | None, places: int = 2) -> str:
-    return "n/a" if value is None else f"{value:.{places}f}"
-
-
-def _money(value: float | None) -> str:
-    if value is None:
-        return "n/a"
-    a = abs(value)
-    if a >= 1e12:
-        return f"${value / 1e12:.2f}T"
-    if a >= 1e9:
-        return f"${value / 1e9:.2f}B"
-    if a >= 1e6:
-        return f"${value / 1e6:.2f}M"
-    if a >= 100:
-        return f"${value:,.0f}"
-    return f"${value:,.2f}"
+# Aliases onto the one formatting module (§2.4) — never reimplemented here.
+_pct = fmt.pct
+_mult = fmt.mult
+_num = fmt.num
+_money = fmt.money        # dollar aggregates (insider flow)
+_price = fmt.price        # share prices / analyst targets
 
 
 def _metric_str(metric: str, value: float | None) -> str:
@@ -96,14 +76,6 @@ def _rel_dev(value: float | None, median: float | None) -> float | None:
         return None
     denom = abs(value) + abs(median)
     return abs(value - median) / denom if denom > 0 else None
-
-
-def _ordinal(n: int) -> str:
-    if 10 <= n % 100 <= 20:
-        suffix = "th"
-    else:
-        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-    return f"{n}{suffix}"
 
 
 # --- Global Evaluation --------------------------------------------------------
@@ -235,9 +207,10 @@ def _eval_headline(percentile: float | None, composite: float | None, peers: int
     if percentile is None or composite is None:
         return ("Composite standing is unavailable — too few peer dimensions were "
                 "measured to place this security within coverage.")
-    return (f"Composite standing: {_ordinal(round(percentile))} percentile among "
-            f"{peers} sector peers within coverage "
-            f"(composite {composite:+.2f} on a −1 to +1 scale).")
+    peer_phrase = f"{peers} sector peer" + ("" if peers == 1 else "s")
+    return (f"Composite standing: {fmt.ordinal(round(percentile))} percentile among "
+            f"{peer_phrase} within coverage "
+            f"(composite {fmt.score(composite)} on a −1 to +1 scale).")
 
 
 # --- Key Points (rules engine) -----------------------------------------------
@@ -273,13 +246,13 @@ def _candidates(data: StockReportData) -> list[KeyPoint]:
     if data.upside is not None and data.target is not None:
         rng = ""
         if data.target_low is not None and data.target_high is not None:
-            rng = f"; range {_money(data.target_low)}–{_money(data.target_high)}"
+            rng = f"; range {_price(data.target_low)}–{_price(data.target_high)}"
         na = f"{data.n_analysts} analyst{'s' if (data.n_analysts or 0) != 1 else ''}" \
             if data.n_analysts else "analyst consensus"
         stat = data.target_stat or "consensus"
         out.append(KeyPoint(
             "analyst",
-            (f"Analyst {stat} target of {_money(data.target)} is {_pct(data.upside, signed=True)} "
+            (f"Analyst {stat} target of {_price(data.target)} is {_pct(data.upside, signed=True)} "
              f"versus the current price ({na}{rng})."),
             abs(data.upside), {"target": data.target, "upside": data.upside}))
 
@@ -337,7 +310,7 @@ def _candidates(data: StockReportData) -> list[KeyPoint]:
         out.append(KeyPoint(
             f"quality_{metric}",
             (f"{METRIC_LABELS.get(metric, metric)} of {_metric_str(metric, info.get('value'))}"
-             f"{med_str} ({_ordinal(round(info['percentile']))} percentile among peers)."),
+             f"{med_str} ({fmt.ordinal(round(info['percentile']))} percentile among peers)."),
             materiality, {"value": float(info["value"]) if info.get("value") is not None else 0.0}))
 
     # Trend: price vs its 200-day average.

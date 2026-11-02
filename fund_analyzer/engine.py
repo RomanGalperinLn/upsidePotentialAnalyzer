@@ -77,13 +77,42 @@ def resolve_fmp_key(config: Config) -> str:
     return (config.fmp_api_key or os.getenv("FMP_API_KEY", "")).strip()
 
 
+def resolve_twelvedata_key(config: Config) -> str:
+    """Twelve Data key from config or the TWELVEDATA_API_KEY env var (config wins)."""
+    return (getattr(config, "twelvedata_api_key", "") or
+            os.getenv("TWELVEDATA_API_KEY", "")).strip()
+
+
+def build_twelvedata_client(config: Config, cache: Cache | None = None):
+    """Shared TwelveDataClient, or None when no key is configured (§1.2).
+
+    Registers the key with the log-redaction filter so it can never surface in a
+    log or error, then hands it its OWN credit budget and per-minute ceiling from
+    config — independent of FMP's counters (§2.2)."""
+    from .providers.twelvedata import TwelveDataClient
+    from .security import register_secret
+
+    key = resolve_twelvedata_key(config)
+    if not key:
+        return None
+    register_secret(key)
+    return TwelveDataClient(
+        key,
+        cache=cache if cache is not None else Cache(),
+        rate_limit_per_min=max(1, int(getattr(config, "twelvedata_rate_limit_per_min", 8))),
+        daily_credit_budget=max(0, int(getattr(config, "twelvedata_daily_credit_budget", 800))),
+    )
+
+
 def build_fmp_client(config: Config, cache: Cache | None = None):
     """Shared FmpClient (or None when no key) with config TTLs/rate limit."""
     from .providers.fmp import FmpClient
+    from .security import register_secret
 
     key = resolve_fmp_key(config)
     if not key:
         return None
+    register_secret(key)
     hours = config.signal_ttls_hours or {}
 
     def _ttl(name: str, default_hours: float) -> float:
@@ -119,7 +148,8 @@ def build_quote_provider(config: Config, cache: Cache | None = None):
     cross-validation flag. No key → silent Yahoo fallback (§9.7).
     """
     store = cache if cache is not None else Cache()
-    yahoo = YahooProvider(cache=store)
+    yahoo = YahooProvider(cache=store,
+                          min_holdings=int(getattr(config, "yahoo_top_holdings_min", 5)))
     if "fmp" in [str(p).lower() for p in config.targets_providers]:
         client = build_fmp_client(config, store)
         if client is not None:
@@ -918,7 +948,27 @@ def analyze_holding(
         fundamentals=fundamentals, fundamentals_configured=fundamentals_configured,
         cross_fund=cross_fund,
     )
-    return detail.to_dict()
+    payload = detail.to_dict()
+
+    # Recent headlines (§B6) — the SAME block the stock report renders, built by
+    # the same component so the two surfaces cannot drift. The markup is
+    # produced here rather than reimplemented in JS for exactly that reason.
+    from .providers import news as _news
+    from .report.news_block import render_news
+
+    try:
+        client = build_signals_client(config, cache) if fundamentals_configured else None
+    except Exception:  # noqa: BLE001
+        client = None
+    news_block = _news.fetch_news(
+        target, fmp_client=client, cache=cache,
+        enabled=bool(getattr(config, "enable_news", True)),
+        count=int(getattr(config, "news_count", 8)),
+        window_days=int(getattr(config, "news_window_days", 30)),
+        ttl_minutes=int(getattr(config, "news_ttl_minutes", 45)))
+    payload["news"] = news_block.to_dict()
+    payload["news_html"] = "".join(render_news(payload["news"]))
+    return payload
 
 
 def fund_visual_analytics(
@@ -1048,29 +1098,56 @@ def fund_active_weights(
     provider = YahooProvider(cache=cache)
     chain = build_holdings_chain(provider, cache, config.holdings_providers)
 
-    # resolve the benchmark; the stated/prospectus proxy is the natural "vs
-    # benchmark" target (degenerate self-benchmark handled by the resolver).
+    # Resolve the benchmark. For allocation the STATED/prospectus proxy is the
+    # like-for-like target — EXCEPT when the fund is its own index (QQQ→Nasdaq),
+    # in which case there is no like-for-like reference and the whole section is
+    # suppressed (§1.2/§2.3). The old code silently benchmarked such a fund
+    # against ITSELF (bench_rows = fund_rows), producing 0% active share, all
+    # +0.00% actives, identical over/under tables and a fund-vs-itself cost row.
     if progress:
         progress(2, 4, "Resolving benchmark")
     resolution = bench.resolve(ticker, market.get_fund_meta(ticker) or {},
                                holdings=fund_rows, config=bench.ResolverConfig.from_config(config))
+
+    fund_meta = market.get_fund_meta(ticker) or {}
+
+    if resolution.degenerate:
+        # Fund IS its own benchmark: do NOT fetch or compare — hand the gate a
+        # degenerate flag and the disclosure line, and let it suppress.
+        label = resolution.self_index or ticker
+        degenerate_line = (
+            f"{ticker} tracks the {resolution.self_index_name or label}, which is its own "
+            "benchmark; relative-allocation and relative-cost analysis are not applicable.")
+        result = aw.compute_active_analysis(
+            ticker, label, fund_rows, [],
+            benchmark_name=resolution.self_index_name,
+            fund_as_of=analysis.get("holdings_as_of"),
+            fund_expense=fund_meta.get("expense_ratio"),
+            fund_sector_weights=fund_meta.get("sector_weights"),
+            unanalyzed_tail=analysis.get("unanalyzed_tail"),
+            min_coverage=float(getattr(config, "active_share_min_coverage", 0.9)),
+            canonicalize=canonical_symbol,
+            degenerate=True, degenerate_line=degenerate_line,
+        )
+        return result.to_dict()
+
     benchmark_symbol = resolution.stated or resolution.primary
     if not benchmark_symbol:
         raise ValueError(f"could not resolve a benchmark for {ticker}")
 
     if progress:
         progress(3, 4, f"Fetching {benchmark_symbol} holdings")
+    # A non-degenerate fund whose stated benchmark still resolves to the fund's
+    # own ticker (should not happen after the degenerate branch, but guard) is
+    # treated as missing rather than self-compared.
     if canonical_symbol(benchmark_symbol) == canonical_symbol(ticker):
-        bench_result = None
-        bench_rows = list(fund_rows)                    # self-benchmark → identical
-        bench_full, bench_as_of = True, analysis.get("holdings_as_of")
+        bench_rows, bench_full, bench_as_of = [], True, None
     else:
         bench_result = resolve_holdings(benchmark_symbol, provider, chain, [])
         bench_rows = [{"symbol": h.symbol, "weight": h.weight, "name": h.name,
                        "sector": getattr(h, "sector", None)} for h in bench_result.holdings]
         bench_full, bench_as_of = bench_result.full, bench_result.as_of
 
-    fund_meta = market.get_fund_meta(ticker) or {}
     bench_meta = market.get_fund_meta(benchmark_symbol) or {}
 
     result = aw.compute_active_analysis(
@@ -1464,8 +1541,48 @@ def list_history_funds(db: str | Path | None = None) -> list[str]:
     return history.list_funds(db if db is not None else paths.history_db_path())
 
 
+def _source_from_depth(depth_desc: str | None) -> str:
+    """Extract the holdings source from a depth_desc like
+    'top 10 (as reported by Yahoo top-10)' → 'Yahoo top-10'."""
+    if not depth_desc:
+        return "unknown source"
+    marker = "as reported by "
+    if marker in depth_desc:
+        tail = depth_desc.split(marker, 1)[1]
+        return tail.rstrip(") ").strip() or "unknown source"
+    return str(depth_desc)
+
+
+def _analyzed_count_from_depth(depth_desc: str | None) -> int | None:
+    """'top 10 (…)' → 10; None when not parseable."""
+    if not depth_desc:
+        return None
+    import re
+    m = re.search(r"top\s+(\d+)", str(depth_desc), re.IGNORECASE)
+    return int(m.group(1)) if m else None
+
+
+def history_segments(fund: str, db: str | Path | None = None,
+                     min_points: int | None = None) -> dict[str, Any]:
+    """Comparability-segmented history for the chart (§A3/A4). Never raises."""
+    from . import history_view as hv
+
+    try:
+        cfg_min = int(getattr(get_config(), "history_min_points", 3))
+    except Exception:  # noqa: BLE001
+        cfg_min = 3
+    runs = history_runs(fund, db)
+    return hv.segment_history(runs, min_points=min_points if min_points is not None else cfg_min)
+
+
 def history_runs(fund: str, db: str | Path | None = None) -> list[dict[str, Any]]:
-    """All snapshots for one fund as plain dicts, oldest first."""
+    """All snapshots for one fund as plain dicts, oldest first.
+
+    Each row gains its full, untruncated basis label and coverage band (§A5);
+    the caller (or :func:`history_segments`) uses the basis to segment the chart
+    so only same-basis runs connect (§A3)."""
+    from . import history_view as hv
+
     runs = history.runs_for_fund(
         db if db is not None else paths.history_db_path(), fund
     )
@@ -1478,6 +1595,17 @@ def history_runs(fund: str, db: str | Path | None = None) -> list[dict[str, Any]
             "top_n_weight": r.top_n_weight,
             "depth_desc": r.depth_desc,
             "holdings_as_of": r.holdings_as_of,
+            "holdings_full": r.holdings_full,
+            "total_holdings_count": r.total_holdings_count,
+            "holdings_source": _source_from_depth(r.depth_desc),
+            "basis_label": hv.basis_label({
+                "holdings_source": _source_from_depth(r.depth_desc),
+                "holdings_full": r.holdings_full, "top_n_weight": r.top_n_weight,
+                "coverage": r.coverage,
+                "analyzed_count": _analyzed_count_from_depth(r.depth_desc),
+                "total_holdings_count": r.total_holdings_count}),
+            "coverage_band": hv.coverage_band({"top_n_weight": r.top_n_weight,
+                                               "coverage": r.coverage}),
             "hhi": r.hhi,
             "effective_n": r.effective_n,
         }
@@ -1527,7 +1655,12 @@ def snapshot_and_delta(
     except Exception:
         log.warning("delta computation failed", exc_info=True)
         delta = None
-    result["run_id"] = history.record_run(db, result)  # never raises
+    # Snapshot hygiene (§A2): coalesce re-analyses within the configured window.
+    try:
+        min_interval = float(getattr(get_config(), "snapshot_min_interval_hours", 6.0))
+    except Exception:  # noqa: BLE001
+        min_interval = 6.0
+    result["run_id"] = history.record_run(db, result, min_interval_hours=min_interval)
     return delta
 
 

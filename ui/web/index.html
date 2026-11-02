@@ -22,10 +22,7 @@
         <button data-tab="analyze" class="active"><span class="ico">◎</span><span class="label">Analyze</span></button>
         <button data-tab="compare"><span class="ico">⇄</span><span class="label">Compare</span></button>
         <button data-tab="history"><span class="ico">◷</span><span class="label">History</span></button>
-        <button data-tab="signals"><span class="ico">⚡</span><span class="label">Signals</span></button>
-        <button data-tab="screener"><span class="ico">▦</span><span class="label">Screener</span></button>
         <button data-tab="portfolio"><span class="ico">◫</span><span class="label">Portfolio</span></button>
-        <button data-tab="stock"><span class="ico">◈</span><span class="label">Stock</span></button>
       </nav>
       <div class="spacer"></div>
       <button id="theme-toggle" class="theme-toggle" title="Toggle theme">
@@ -38,11 +35,12 @@
 
       <!-- Analyze -->
       <section class="view active" id="view-analyze">
-        <h2>Analyze a fund</h2>
-        <p class="lead">Weighted upside across a fund's holdings, blended by portfolio weight with coverage and concentration context.</p>
+        <h2>Analyze</h2>
+        <p class="lead">Enter any ticker. A fund or ETF gets the holdings-upside analysis; a stock gets its per-stock report — one search figures out which.</p>
         <div class="row">
-          <div class="field"><label>Ticker</label><input type="text" id="an-ticker" placeholder="QQQ" autocomplete="off" /></div>
-          <div class="field"><label>Mode</label>
+          <div class="field" style="flex:1 1 220px"><label>Ticker</label><input type="text" id="an-ticker" placeholder="QQQ or AAPL" autocomplete="off" /></div>
+          <!-- fund-only controls: hidden when the result is a stock -->
+          <div class="field fund-only"><label>Mode</label>
             <select id="an-mode">
               <option value="analyst">Analyst</option>
               <option value="valuation">Valuation</option>
@@ -50,11 +48,21 @@
             </select>
           </div>
           <div class="field"><label>&nbsp;</label><button class="btn" id="an-run">Analyze</button></div>
-          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-report" disabled>Report</button></div>
-          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-pdf" disabled>PDF</button></div>
-          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="an-why">Why this benchmark?</button></div>
+          <div class="field fund-only"><label>&nbsp;</label><button class="btn ghost" id="an-report" disabled>Report</button></div>
+          <div class="field fund-only"><label>&nbsp;</label><button class="btn ghost" id="an-pdf" disabled>PDF</button></div>
+          <div class="field fund-only"><label>&nbsp;</label><button class="btn ghost" id="an-why">Why this benchmark?</button></div>
+          <!-- stock-only control: the per-stock report export -->
+          <div class="field stock-only hidden"><label>&nbsp;</label><button class="btn ghost" id="an-stock-export" disabled>Export HTML/PDF</button></div>
         </div>
         <div class="status" id="an-status"></div>
+
+        <!-- stock result: the self-contained per-stock report -->
+        <div id="an-stock" class="hidden">
+          <iframe id="an-stock-host" title="Stock report" style="width:100%;height:74vh;border:1px solid var(--border,#ccc);border-radius:8px;background:#fff"></iframe>
+        </div>
+
+        <!-- fund result: everything below is the fund analysis -->
+        <div id="an-fund">
         <div id="an-warnings"></div>
         <div class="cards" id="an-cards"></div>
         <div class="panel hidden" id="an-benchmark"></div>
@@ -105,6 +113,7 @@
           <div id="an-turnover-body"></div>
           <div class="chart-wrap" id="an-turnover-chartwrap" style="min-height:260px;display:none"><canvas id="an-turnover-chart"></canvas></div>
         </div>
+        </div><!-- /#an-fund -->
       </section>
 
       <!-- Compare -->
@@ -135,42 +144,12 @@
         <div class="caveat hidden" id="hist-empty">No runs logged yet — analyze a fund and it will appear here.</div>
         <div class="split wide-table">
           <div id="hist-table"></div>
-          <div class="chart-wrap"><canvas id="hist-chart"></canvas></div>
+          <div class="chart-wrap">
+            <div class="caveat hidden" id="hist-chart-note"></div>
+            <canvas id="hist-chart"></canvas>
+          </div>
         </div>
-      </section>
-
-      <!-- Signals -->
-      <section class="view" id="view-signals">
-        <h2>Signals</h2>
-        <p class="lead">Per-holding conviction — analyst consensus, insider buying, institutional flow — rolled up within the fund. Uses FMP when configured, else the free Yahoo source.</p>
-        <div class="row">
-          <div class="field"><label>Ticker</label><input type="text" id="sig-ticker" placeholder="QQQ" autocomplete="off" /></div>
-          <div class="field"><label>&nbsp;</label><button class="btn" id="sig-run">Score</button></div>
-        </div>
-        <div class="status" id="sig-status"></div>
-        <div class="cards" id="sig-cards"></div>
-        <div class="split wide-table">
-          <div id="sig-table"></div>
-          <div class="chart-wrap"><canvas id="sig-chart"></canvas></div>
-        </div>
-      </section>
-
-      <!-- Screener -->
-      <section class="view" id="view-screener">
-        <h2>Screener</h2>
-        <p class="lead">Find high-conviction names across one or more funds. Click a column header to re-sort. FMP-metered; over-budget runs ask for confirmation.</p>
-        <div class="row">
-          <div class="field" style="flex:1 1 260px"><label>Funds (space or comma separated)</label><input type="text" id="scr-funds" placeholder="QQQ SPY ARKK" autocomplete="off" /></div>
-        </div>
-        <div class="row">
-          <label class="check"><input type="checkbox" id="scr-insider" /> Insider buying</label>
-          <label class="check"><input type="checkbox" id="scr-inst" /> Institutions rising</label>
-          <div class="field"><label>Min upside %</label><input type="number" id="scr-upside" placeholder="10" /></div>
-          <div class="field"><label>Min percentile</label><input type="number" id="scr-pctile" placeholder="70" /></div>
-          <div class="field"><label>&nbsp;</label><button class="btn" id="scr-run">Run screen</button></div>
-        </div>
-        <div class="status" id="scr-status"></div>
-        <div id="scr-table"></div>
+        <p class="lead" style="margin-top:8px">Only runs sharing a basis (depth × source × coverage) are connected; a basis change is drawn as a break, so a depth artifact never reads as a market move.</p>
       </section>
 
       <!-- Portfolio -->
@@ -200,17 +179,6 @@
         <div id="pf-named"></div>
         <div class="panel hidden" id="pf-whatif"></div>
         <div id="pf-lookthrough"></div>
-      </section>
-
-      <section class="view" id="view-stock">
-        <div class="controls">
-          <div class="field"><label>Ticker</label><input type="text" id="st-ticker" placeholder="NVDA" autocomplete="off" /></div>
-          <div class="field"><label>&nbsp;</label><button class="btn" id="st-run">Build stock report</button></div>
-          <div class="field"><label>&nbsp;</label><button class="btn ghost" id="st-export" disabled>Export HTML/PDF</button></div>
-        </div>
-        <p class="muted small">A compact, exportable per-stock report — identity, a transparent (non-rating) evaluation, checklist, peers, fundamentals, and technicals. Descriptive only, never advice. A fund/ETF ticker redirects to the fund report.</p>
-        <div class="status" id="st-status"></div>
-        <iframe id="st-host" title="Stock report" style="width:100%;height:70vh;border:1px solid var(--border,#ccc);border-radius:8px;background:#fff;display:none"></iframe>
       </section>
 
     </main>

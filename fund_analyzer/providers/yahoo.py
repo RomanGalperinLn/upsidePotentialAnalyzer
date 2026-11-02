@@ -138,15 +138,32 @@ class HoldingsSchemaError(FundAnalyzerError, ValueError):
     """The holdings DataFrame has no recognizable weight column."""
 
 
-def parse_top_holdings(df: pd.DataFrame | None, ticker: str) -> list[Holding]:
+#: Yahoo's ``top_holdings`` returns up to ~10 rows for any real fund. A frame
+#: with fewer than this is a transient/partial-data artifact (rate-limiting, a
+#: half-populated funds_data), NOT a real concentrated fund — accepting it once
+#: produced a confident +14% on 2 holdings AND poisoned the 24h holdings cache
+#: with those 2 rows (the History cluster of "top 2" runs). Reject it instead, so
+#: the analysis refuses-and-says-why rather than banking a wrong basis (A1).
+YAHOO_TOP_HOLDINGS_MIN = 5
+
+
+def parse_top_holdings(df: pd.DataFrame | None, ticker: str, *,
+                       min_rows: int = YAHOO_TOP_HOLDINGS_MIN) -> list[Holding]:
     """Convert a raw ``top_holdings`` DataFrame into :class:`Holding` rows.
 
     Symbols come from the index (coerced to ``str``); weights are normalized
-    to fractions. Raises :class:`HoldingsUnavailableError` for None/empty
-    data (§ empty holdings).
+    to fractions. Raises :class:`HoldingsUnavailableError` for None/empty data,
+    and for a degenerately-small frame (fewer than ``min_rows`` rows) — the
+    latter is Yahoo returning partial data, which must not become a "valid"
+    holdings basis or get cached (§A1).
     """
     if df is None or len(df) == 0:
         raise HoldingsUnavailableError(_unavailable_message(ticker))
+    if 0 < len(df) < max(1, int(min_rows)):
+        raise HoldingsUnavailableError(
+            f"Yahoo returned only {len(df)} holding(s) for '{ticker}' — too few to "
+            "analyze reliably (a real fund's top holdings number ~10; this is a "
+            "transient/partial-data response). Not analyzed; retry shortly.")
     column = resolve_weight_column(df)
     raw_weights: list[float] = []
     for value in df[column].tolist():
@@ -220,9 +237,11 @@ class YahooProvider:
         self,
         cache: CacheLike | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        min_holdings: int = YAHOO_TOP_HOLDINGS_MIN,
     ) -> None:
         self._cache: CacheLike = cache if cache is not None else NullCache()
         self._sleep = sleep
+        self._min_holdings = int(min_holdings)
 
     # -- fund type ----------------------------------------------------------
 
@@ -265,8 +284,8 @@ class YahooProvider:
             log.debug("holdings fetch failed for %s", ticker, exc_info=True)
             raise HoldingsUnavailableError(_unavailable_message(ticker)) from exc
 
-        holdings = parse_top_holdings(df, ticker)
-        self._cache.set(key, [asdict(h) for h in holdings])
+        holdings = parse_top_holdings(df, ticker, min_rows=self._min_holdings)
+        self._cache.set(key, [asdict(h) for h in holdings])   # only reached if the floor passed
         return holdings
 
     def get_holdings_as_of(self, ticker: str) -> str | None:

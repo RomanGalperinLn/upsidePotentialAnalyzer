@@ -20,99 +20,58 @@ Design rules enforced here:
 
 from __future__ import annotations
 
-import base64
-import io
 import logging
 from typing import Any, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.figure import Figure
 
 from .. import analytics as an
+from . import chartstyle as cs
 
 log = logging.getLogger(__name__)
 
-DEFAULT_DPI = 150
+DEFAULT_DPI = cs.DEFAULT_DPI
 
-# Print palette: dark ink on white. The fund is always the first colour.
-FUND_COLOR = "#1f4e79"
-BENCH_COLORS = ("#c1121f", "#2a9d8f", "#e09f3e", "#6a4c93")
-POSITIVE = "#2a7f45"
-NEGATIVE = "#b3261e"
-NEUTRAL = "#5a6472"
-GRID = "#d8dce2"
-INK = "#1c1e21"
+# The palette and type scale live in chartstyle — the single visual language
+# every figure in the app is drawn in (§2.3). Re-exported here because callers
+# and tests have imported these names from `charts` since v1.
+FUND_COLOR = cs.FUND_COLOR
+BENCH_COLORS = cs.BENCH_COLORS
+POSITIVE = cs.POSITIVE
+NEGATIVE = cs.NEGATIVE
+NEUTRAL = cs.NEUTRAL
+GRID = cs.GRID
+INK = cs.INK
 
-_PALETTE_CACHE: dict[str, str] = {}
+SOURCE_PRICES = cs.SOURCE_PRICES
+SOURCE_COMPUTED = cs.SOURCE_COMPUTED
 
-
-def series_color(name: str, fund: str | None = None) -> str:
-    """Stable colour for a named series across every chart in the report."""
-    if fund is not None and name == fund:
-        return FUND_COLOR
-    if name not in _PALETTE_CACHE:
-        _PALETTE_CACHE[name] = BENCH_COLORS[len(_PALETTE_CACHE) % len(BENCH_COLORS)]
-    return _PALETTE_CACHE[name]
-
-
-def reset_palette() -> None:
-    """Clear cached colours (keeps successive builds deterministic)."""
-    _PALETTE_CACHE.clear()
+series_color = cs.series_color
+reset_palette = cs.reset_palette
+placeholder = cs.placeholder
 
 
 # --- plumbing ----------------------------------------------------------------
 
 
 def _new_figure(width: float = 9.0, height: float = 4.4) -> tuple[Figure, Any]:
-    figure = Figure(figsize=(width, height), facecolor="white")
-    axes = figure.add_subplot(111)
-    axes.set_facecolor("white")
-    for spine in ("top", "right"):
-        axes.spines[spine].set_visible(False)
-    for spine in ("left", "bottom"):
-        axes.spines[spine].set_color(GRID)
-    axes.tick_params(colors=INK, labelsize=8)
-    axes.grid(True, color=GRID, linewidth=0.6, alpha=0.8)
-    axes.set_axisbelow(True)
-    return figure, axes
+    return cs.new_figure(width, height)
 
 
-def _finish(figure: Figure, axes: Any, title: str, source: str, dpi: int) -> str:
-    axes.set_title(title, color=INK, fontsize=11, loc="left", pad=10)
-    figure.text(
-        0.005, 0.005, source, fontsize=6.5, color=NEUTRAL,
-        ha="left", va="bottom",
-    )
-    figure.tight_layout(rect=(0, 0.03, 1, 1))
-    return _to_base64(figure, dpi)
+def _finish(figure: Figure, axes: Any, title: str, note: str, dpi: int,
+            *, source: str = cs.SOURCE_PRICES, window: str | None = None,
+            as_of: str | None = None) -> str:
+    """Delegate to the shared finisher so every figure gets the same title +
+    subtitle band (source/window/as-of). Looked up through ``cs`` at call time
+    so the §3.3 test can observe every figure's title and subtitle."""
+    return cs.finish(figure, axes, title, note=note, source=source,
+                     window=window, as_of=as_of, dpi=dpi)
 
 
 def _to_base64(figure: Figure, dpi: int = DEFAULT_DPI) -> str:
-    """Render once to PNG and base64-encode, stripping non-deterministic metadata."""
-    buffer = io.BytesIO()
-    FigureCanvasAgg(figure)
-    # metadata Software=None: matplotlib otherwise stamps its version into the
-    # PNG, which would make byte-comparison across builds fail (§14.6).
-    figure.savefig(
-        buffer, format="png", dpi=dpi, facecolor="white",
-        bbox_inches="tight", metadata={"Software": None},
-    )
-    return base64.b64encode(buffer.getvalue()).decode("ascii")
-
-
-def placeholder(title: str, message: str, dpi: int = DEFAULT_DPI) -> str:
-    """A labeled 'no data' panel — never a broken or empty image."""
-    figure, axes = _new_figure(height=2.6)
-    axes.grid(False)
-    axes.set_xticks([])
-    axes.set_yticks([])
-    axes.text(
-        0.5, 0.5, message, ha="center", va="center",
-        color=NEUTRAL, fontsize=10, transform=axes.transAxes, wrap=True,
-    )
-    return _finish(figure, axes, title, "", dpi)
+    return cs.to_base64(figure, dpi)
 
 
 def _guard(title: str, condition: bool, message: str, dpi: int):
@@ -132,10 +91,7 @@ def chart_rebased_performance(
 ) -> str:
     """Fund vs benchmarks, total-return, rebased to 100 at window start (§4.2)."""
     title = f"Total-return performance, rebased to 100 — {window}"
-    source = (
-        "Source: Yahoo Finance adjusted close (dividends reinvested). "
-        f"Window: {window}. Past performance does not indicate future results."
-    )
+    note = "Past performance does not indicate future results"
     fund_window = an.window_slice(fund_prices, window)
     if (bad := _guard(title, len(fund_window) >= 2, "Insufficient price history for this window.", dpi)):
         return bad
@@ -156,8 +112,8 @@ def chart_rebased_performance(
     axes.axhline(100, color=NEUTRAL, linewidth=0.7, linestyle=":")
     axes.set_ylabel("Growth of 100", color=INK, fontsize=9)
     axes.set_xlabel("Date", color=INK, fontsize=9)
-    axes.legend(frameon=False, fontsize=8, loc="best")
-    return _finish(figure, axes, title, source, dpi)
+    axes.legend(frameon=False, fontsize=cs.FONT_LEGEND, loc="best")
+    return _finish(figure, axes, title, note, dpi, window=window)
 
 
 # --- 2. cumulative excess return ---------------------------------------------
@@ -173,10 +129,7 @@ def chart_excess_return(
 ) -> str:
     """Cumulative outperformance of the fund over its primary benchmark."""
     title = f"Cumulative return difference: {fund} minus {benchmark} — {window}"
-    source = (
-        "Source: Yahoo Finance adjusted close. Difference of rebased total-return "
-        f"indices over {window}. Descriptive of the past only."
-    )
+    note = "Difference of rebased total-return indices; descriptive of the past only"
     fund_window = an.window_slice(fund_prices, window)
     bench_window = an.window_slice(benchmark_prices, window)
     aligned_fund, aligned_bench = an.align(fund_window, bench_window)
@@ -196,7 +149,7 @@ def chart_excess_return(
     axes.axhline(0, color=NEUTRAL, linewidth=0.8)
     axes.set_ylabel("Index points vs benchmark", color=INK, fontsize=9)
     axes.set_xlabel("Date", color=INK, fontsize=9)
-    return _finish(figure, axes, title, source, dpi)
+    return _finish(figure, axes, title, note, dpi, window=window)
 
 
 # --- 3. drawdown --------------------------------------------------------------
@@ -212,10 +165,7 @@ def chart_drawdown(
 ) -> str:
     """Underwater plot: decline from each series' own running peak."""
     title = f"Drawdown from running peak — {window}"
-    source = (
-        "Source: Yahoo Finance adjusted close. Drawdown = price / running peak − 1. "
-        f"Window: {window}."
-    )
+    note = "Drawdown = price / running peak − 1"
     fund_window = an.window_slice(fund_prices, window)
     if (bad := _guard(title, len(fund_window) >= 2, "Insufficient price history.", dpi)):
         return bad
@@ -238,8 +188,8 @@ def chart_drawdown(
             )
     axes.set_ylabel("Drawdown (%)", color=INK, fontsize=9)
     axes.set_xlabel("Date", color=INK, fontsize=9)
-    axes.legend(frameon=False, fontsize=8, loc="lower left")
-    return _finish(figure, axes, title, source, dpi)
+    axes.legend(frameon=False, fontsize=cs.FONT_LEGEND, loc="lower left")
+    return _finish(figure, axes, title, note, dpi, window=window)
 
 
 # --- 4. beta scatter ----------------------------------------------------------
@@ -255,10 +205,8 @@ def chart_beta_scatter(
 ) -> str:
     """Periodic-return scatter with the fitted OLS line, beta and R² annotated."""
     title = f"{fund} vs {benchmark} periodic returns with fitted line"
-    source = (
-        f"Source: Yahoo Finance adjusted close. {regression.frequency.title()} returns, "
-        f"{regression.observations} observations. Regression is descriptive, not predictive."
-    )
+    note = (f"{regression.frequency.title()} returns, {regression.observations} "
+            "observations; regression is descriptive, not predictive")
     asset, bench = an.align(fund_returns, benchmark_returns)
     if (bad := _guard(title, len(asset) >= an.MIN_OBSERVATIONS and regression.beta is not None,
                       "Insufficient overlapping history to fit a regression.", dpi)):
@@ -283,7 +231,7 @@ def chart_beta_scatter(
     )
     axes.set_xlabel(f"{benchmark} return (%)", color=INK, fontsize=9)
     axes.set_ylabel(f"{fund} return (%)", color=INK, fontsize=9)
-    return _finish(figure, axes, title, source, dpi)
+    return _finish(figure, axes, title, note, dpi)
 
 
 # --- 5. per-holding upside with dispersion -----------------------------------
@@ -296,10 +244,8 @@ def chart_holding_upside(
 ) -> str:
     """Analyst-implied upside per holding with low/high dispersion whiskers."""
     title = "Analyst-target implied move by holding (third-party opinion)"
-    source = (
-        "Source: consensus price targets via Yahoo Finance / FMP. Whiskers span the "
-        "low-to-high analyst target. Targets are opinions, not guarantees."
-    )
+    note = ("Whiskers span the low-to-high analyst target; "
+            "targets are opinions, not guarantees")
     usable = [r for r in rows if r.get("upside") is not None][:limit]
     if (bad := _guard(title, bool(usable), "No holdings had usable analyst targets.", dpi)):
         return bad
@@ -325,7 +271,8 @@ def chart_holding_upside(
     axes.set_yticks(list(y))
     axes.set_yticklabels(labels, fontsize=8)
     axes.set_xlabel("Implied move to consensus target (%)", color=INK, fontsize=9)
-    return _finish(figure, axes, title, source, dpi)
+    return _finish(figure, axes, title, note, dpi,
+                   source="Consensus price targets via Yahoo Finance / FMP")
 
 
 # --- 6. index sensitivity -----------------------------------------------------
@@ -340,7 +287,7 @@ def chart_scenarios(
 ) -> str:
     """Modeled fund response across the index-move grid (linear approximation)."""
     title = f"Modeled {fund} response to {benchmark} moves (linear β approximation)"
-    source = (
+    note = (
         f"First-order approximation: fund move = β ({beta:.2f}) × index move. "
         "Ignores idiosyncratic risk, non-linearity and changing correlations. "
         "NOT a forecast." if beta is not None else "Beta unavailable."
@@ -360,8 +307,8 @@ def chart_scenarios(
                       xytext=(0, 7), ha="center", fontsize=7, color=INK)
     axes.set_xlabel(f"{benchmark} move (%)", color=INK, fontsize=9)
     axes.set_ylabel(f"Modeled {fund} move (%)", color=INK, fontsize=9)
-    axes.legend(frameon=False, fontsize=8, loc="upper left")
-    return _finish(figure, axes, title, source, dpi)
+    axes.legend(frameon=False, fontsize=cs.FONT_LEGEND, loc="upper left")
+    return _finish(figure, axes, title, note, dpi, source=cs.SOURCE_COMPUTED)
 
 
 # --- 7. sector allocation -----------------------------------------------------
@@ -442,7 +389,8 @@ def chart_bubble_map(bubble: dict, dpi: int = DEFAULT_DPI) -> str:
     cbar.set_label("correlation to fund", fontsize=7)
     axes.legend(fontsize=7, loc="best")
     title = "Holdings: risk & return map"
-    return _finish(figure, axes, title, bubble.get("subtitle", ""), dpi)
+    return _finish(figure, axes, title, bubble.get("subtitle", ""), dpi,
+                   source=cs.SOURCE_COMPUTED)
 
 
 def chart_quality_matrix(matrix: dict, dpi: int = DEFAULT_DPI) -> str:
@@ -470,26 +418,44 @@ def chart_quality_matrix(matrix: dict, dpi: int = DEFAULT_DPI) -> str:
     axes.set_xlabel(("Volatility (%)" if matrix.get("risk_axis") == "vol" else "Beta"), color=INK, fontsize=9)
     axes.set_ylabel("Composite percentile", color=INK, fontsize=9)
     return _finish(figure, axes, "Holdings: composite vs risk",
-                   "quadrant gridlines at the medians; " + matrix.get("caveat", ""), dpi)
+                   "quadrant gridlines at the medians; " + matrix.get("caveat", ""), dpi,
+                   source=cs.SOURCE_COMPUTED)
 
 
-def chart_active_sectors(sector_active: list, dpi: int = DEFAULT_DPI) -> str:
-    """Sector over/underweights vs benchmark (extends the sector comparison, §3.1)."""
+def chart_active_sectors(sector_active: list, dpi: int = DEFAULT_DPI,
+                         source: str | None = None) -> str:
+    """Sector over/underweights vs benchmark (extends the sector comparison, §3.1).
+
+    Values are active weight as a FRACTION; multiplied to percentage points here
+    so the "(pp)" axis label is truthful (§D6). ``source`` cites the upstream
+    holdings + as-of rather than the circular "computed from the report" (§D10).
+    """
+    from .. import format as _fmt
+
     rows = sorted([s for s in (sector_active or []) if s.get("sector")],
                   key=lambda s: s.get("active_weight", 0.0))
     if not rows:
         return placeholder("Sector active weights", "no sector data")
     figure, axes = _new_figure(8.4, max(3.0, 0.4 * len(rows)))
-    labels = [s["sector"] for s in rows]
-    vals = [s["active_weight"] * 100 for s in rows]
+    labels = [_fmt.display_sector(s["sector"]) for s in rows]
+    vals = [s["active_weight"] * 100 for s in rows]    # fraction → percentage points
     colors = [POSITIVE if v >= 0 else NEGATIVE for v in vals]
     axes.barh(range(len(rows)), vals, color=colors, alpha=0.85)
     axes.set_yticks(range(len(rows)))
     axes.set_yticklabels(labels, fontsize=8)
     axes.axvline(0, color=INK, linewidth=0.8)
-    axes.set_xlabel("Active weight vs benchmark (pp)", color=INK, fontsize=9)
+    # Value label on each bar (§C2) — signed pp, placed just past the bar end so
+    # the number that drives the bar is legible without reading off the axis.
+    span = max((abs(v) for v in vals), default=1.0) or 1.0
+    for i, v in enumerate(vals):
+        axes.annotate(f"{v:+.1f}", (v, i), xytext=(4 if v >= 0 else -4, 0),
+                      textcoords="offset points", va="center",
+                      ha="left" if v >= 0 else "right", fontsize=7, color=INK)
+    axes.set_xlim(-span * 1.28, span * 1.28)           # headroom for the labels
+    axes.set_xlabel("Active weight vs benchmark (percentage points)", color=INK, fontsize=9)
     return _finish(figure, axes, "Sector allocation vs benchmark",
-                   "positive = overweight, negative = underweight", dpi)
+                   "positive = overweight, negative = underweight", dpi,
+                   source=source or "Fund and benchmark issuer holdings")
 
 
 # --- turnover & weight-drift charts (§4) -------------------------------------
@@ -524,7 +490,8 @@ def chart_turnover_over_time(intervals: list, dpi: int = DEFAULT_DPI) -> str:
     axes.set_ylabel("% of portfolio weight", color=INK, fontsize=9)
     axes.legend(fontsize=8, frameon=False)
     return _finish(figure, axes, "Turnover over time (manager action vs market)",
-                   "active = manager trading; passive = price drift alone", dpi)
+                   "active = manager trading; passive = price drift alone", dpi,
+                   source=cs.SOURCE_COMPUTED)
 
 
 def chart_weight_change_tornado(interval: dict, dpi: int = DEFAULT_DPI) -> str:
@@ -553,7 +520,8 @@ def chart_weight_change_tornado(interval: dict, dpi: int = DEFAULT_DPI) -> str:
     axes.axvline(0, color=INK, linewidth=0.8)
     axes.set_xlabel("Active weight change (pp, beyond price movement)", color=INK, fontsize=9)
     return _finish(figure, axes, f"Largest active weight changes — {interval.get('interval_label','')}",
-                   "positive = added by the manager, negative = trimmed; (new)/(exit) marked", dpi)
+                   "positive = added by the manager, negative = trimmed; (new)/(exit) marked", dpi,
+                   source=cs.SOURCE_COMPUTED)
 
 
 def chart_weight_history(series: list, top_symbols: list, dpi: int = DEFAULT_DPI) -> str:
@@ -575,4 +543,5 @@ def chart_weight_history(series: list, top_symbols: list, dpi: int = DEFAULT_DPI
     axes.set_ylabel("weight (%)", color=INK, fontsize=9)
     axes.legend(fontsize=7, frameon=False, ncol=2)
     return _finish(figure, axes, "Top-holdings weight history",
-                   "stacked weights of the largest holdings across stored snapshots", dpi)
+                   "stacked weights of the largest holdings across stored snapshots", dpi,
+                   source=cs.SOURCE_COMPUTED)

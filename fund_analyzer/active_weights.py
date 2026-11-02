@@ -15,7 +15,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+from . import format as fmt
+
 # Plain-language active-share thresholds (disclosed, §4A.4). Descriptive only.
+ACTIVE_SHARE_IDENTICAL = 1e-4    # at/below this: the fund IS the benchmark
 ACTIVE_SHARE_MODEST = 0.20    # below this: "modestly different"
 ACTIVE_SHARE_SUBSTANTIAL = 0.60  # above this: "substantially different"
 
@@ -26,9 +29,15 @@ COVERAGE_CAVEAT = (
 
 
 def active_share_read(active_share: float | None) -> str:
-    """Plain-language reading of active share (thresholds disclosed)."""
+    """Plain-language reading of active share (thresholds disclosed).
+
+    The 0% boundary matters (§D5): active share of 0 means the fund holds
+    *exactly* the benchmark, so it reads "identical", never "modestly different".
+    """
     if active_share is None:
         return "n/a"
+    if active_share <= ACTIVE_SHARE_IDENTICAL:
+        return "identical to the benchmark"
     if active_share < ACTIVE_SHARE_MODEST:
         return "modestly different from the benchmark"
     if active_share > ACTIVE_SHARE_SUBSTANTIAL:
@@ -49,7 +58,8 @@ class ActiveWeight:
         return self.w_fund - self.w_benchmark
 
     def to_dict(self) -> dict[str, Any]:
-        return {"symbol": self.symbol, "name": self.name, "sector": self.sector,
+        return {"symbol": self.symbol, "name": self.name,
+                "sector": fmt.display_sector(self.sector),
                 "w_fund": self.w_fund, "w_benchmark": self.w_benchmark,
                 "active_weight": self.active_weight}
 
@@ -65,7 +75,7 @@ class SectorActive:
         return self.w_fund - self.w_benchmark
 
     def to_dict(self) -> dict[str, Any]:
-        return {"sector": self.sector, "w_fund": self.w_fund,
+        return {"sector": fmt.display_sector(self.sector), "w_fund": self.w_fund,
                 "w_benchmark": self.w_benchmark, "active_weight": self.active_weight}
 
 
@@ -124,12 +134,22 @@ class ActiveAnalysis:
     excluded: list[str] = field(default_factory=list)
     unanalyzed_tail: float | None = None
     caveats: list[str] = field(default_factory=list)
+    #: Machine-readable suppression cause (collapse.REASON_*), and the one honest
+    #: line the renderer shows in place of the tables/chart/costs (§1.2).
+    suppression_reason: str = "ok"
+    note: str = ""
 
     def overweights(self, n: int = 10) -> list[ActiveWeight]:
-        return sorted(self.active_weights, key=lambda a: -a.active_weight)[:n]
+        """Positive actives, largest first — disjoint from underweights by
+        construction (a zero active is in neither), so the two lists can never be
+        the identical set (§D2)."""
+        pos = [a for a in self.active_weights if a.active_weight > 0]
+        return sorted(pos, key=lambda a: -a.active_weight)[:n]
 
     def underweights(self, n: int = 10) -> list[ActiveWeight]:
-        return sorted(self.active_weights, key=lambda a: a.active_weight)[:n]
+        """Negative actives, most-negative first — disjoint from overweights."""
+        neg = [a for a in self.active_weights if a.active_weight < 0]
+        return sorted(neg, key=lambda a: a.active_weight)[:n]
 
     @property
     def summary_line(self) -> str:
@@ -140,18 +160,23 @@ class ActiveAnalysis:
         return f"expense ratio {fe} vs {be} for {self.benchmark_symbol}; active share {as_}"
 
     def to_dict(self, top_n: int = 10) -> dict[str, Any]:
+        # When the comparison is suppressed the over/under tables, sector chart
+        # and fee comparison are NOT emitted — the renderer shows `note` instead
+        # of a wall of zeros (§1.2). The identity facts (fund, expense) stay.
+        suppressed = self.suppressed
         return {
             "fund": self.fund, "benchmark_symbol": self.benchmark_symbol,
             "benchmark_name": self.benchmark_name,
             "active_share": self.active_share, "active_share_read": active_share_read(self.active_share),
-            "suppressed": self.suppressed, "partial_coverage": self.partial_coverage,
+            "suppressed": suppressed, "suppression_reason": self.suppression_reason,
+            "note": self.note, "partial_coverage": self.partial_coverage,
             "benchmark_coverage": self.benchmark_coverage, "fund_coverage": self.fund_coverage,
-            "overweights": [a.to_dict() for a in self.overweights(top_n)],
-            "underweights": [a.to_dict() for a in self.underweights(top_n)],
-            "sector_active": [s.to_dict() for s in self.sector_active],
+            "overweights": [] if suppressed else [a.to_dict() for a in self.overweights(top_n)],
+            "underweights": [] if suppressed else [a.to_dict() for a in self.underweights(top_n)],
+            "sector_active": [] if suppressed else [s.to_dict() for s in self.sector_active],
             "fund_as_of": self.fund_as_of, "benchmark_as_of": self.benchmark_as_of,
             "fund_expense": self.fund_expense, "benchmark_expense": self.benchmark_expense,
-            "fee_drag": self.fee_drag.to_dict() if self.fee_drag else None,
+            "fee_drag": None if suppressed else (self.fee_drag.to_dict() if self.fee_drag else None),
             "excluded": self.excluded, "unanalyzed_tail": self.unanalyzed_tail,
             "summary_line": self.summary_line, "caveats": self.caveats,
         }
@@ -208,6 +233,8 @@ def compute_active_analysis(
     fee_years: int = 10,
     fee_principal: float = 10_000.0,
     canonicalize=None,
+    degenerate: bool = False,
+    degenerate_line: str = "",
 ) -> ActiveAnalysis:
     """Assemble the full allocation-vs-benchmark analysis (§3).
 
@@ -262,37 +289,50 @@ def compute_active_analysis(
     # active share + coverage handling (§3.4)
     share = compute_active_share(fund_w, bench_w)
     partial = (not benchmark_full) or benchmark_coverage < min_coverage
-    suppressed = False
-    if not benchmark_full and benchmark_coverage < min_coverage:
-        suppressed = True
-        share = None
-        caveats.append(
-            f"Active share suppressed: benchmark holdings cover only "
-            f"{benchmark_coverage * 100:.0f}% of {benchmark_symbol} (< {min_coverage * 100:.0f}% "
-            "required); the figure would be unreliable.")
-    elif partial:
-        caveats.append(COVERAGE_CAVEAT)
-    if fund_coverage < 0.999:
-        caveats.append(
-            f"The fund's unanalyzed tail ({(1 - fund_coverage) * 100:.0f}% of weight) is counted "
-            "as not comparable, not zero — active share reflects the analyzed portion.")
-    if excluded:
-        caveats.append(f"Excluded from the union (cash/non-equity/non-positive): "
-                       f"{', '.join(sorted(set(excluded))[:8])}.")
-    if fund_as_of and benchmark_as_of and fund_as_of != benchmark_as_of:
-        caveats.append(f"Holdings as-of differ: fund {fund_as_of} vs benchmark {benchmark_as_of}.")
-    if fund_expense is None:
-        caveats.append("Fund expense ratio unavailable (n/a).")
-    if benchmark_expense is None:
-        caveats.append(f"{benchmark_symbol} expense ratio unavailable (n/a).")
 
-    drag = fee_drag(fund_expense, benchmark_expense, years=fee_years, principal=fee_principal)
+    # -- the section-viability gate (§1.2), shared with the stock report ------
+    from .report import collapse
+    viability = collapse.comparison_viability(
+        degenerate=degenerate, degenerate_line=degenerate_line,
+        active_weights=active_weights, benchmark_coverage=benchmark_coverage,
+        min_coverage=min_coverage, benchmark_full=benchmark_full,
+        fund=fund.upper(), benchmark=benchmark_symbol.upper())
+    suppressed = not viability.render
+    note = viability.line
+    reason = viability.reason
+
+    if suppressed:
+        # No number survives a suppressed comparison — an active share resting on
+        # a degenerate/partial reference would be exactly the misleading zero this
+        # gate exists to prevent. The caveats that only make sense beside a shown
+        # figure are dropped too; `note` carries the single honest line.
+        share = None
+    else:
+        if partial:
+            caveats.append(COVERAGE_CAVEAT)
+        if fund_coverage < 0.999:
+            caveats.append(
+                f"The fund's unanalyzed tail ({(1 - fund_coverage) * 100:.0f}% of weight) is counted "
+                "as not comparable, not zero — active share reflects the analyzed portion.")
+        if excluded:
+            caveats.append(f"Excluded from the union (cash/non-equity/non-positive): "
+                           f"{', '.join(sorted(set(excluded))[:8])}.")
+        if fund_as_of and benchmark_as_of and fund_as_of != benchmark_as_of:
+            caveats.append(f"Holdings as-of differ: fund {fund_as_of} vs benchmark {benchmark_as_of}.")
+        if fund_expense is None:
+            caveats.append("Fund expense ratio not disclosed by source.")
+        if benchmark_expense is None:
+            caveats.append(f"{benchmark_symbol} expense ratio not disclosed by source.")
+
+    drag = None if suppressed else fee_drag(
+        fund_expense, benchmark_expense, years=fee_years, principal=fee_principal)
 
     return ActiveAnalysis(
         fund=fund.upper(), benchmark_symbol=benchmark_symbol.upper(), benchmark_name=benchmark_name,
         active_weights=active_weights, sector_active=sector_active, active_share=share,
         benchmark_coverage=benchmark_coverage, fund_coverage=fund_coverage,
         partial_coverage=partial, suppressed=suppressed,
+        suppression_reason=reason, note=note,
         fund_as_of=fund_as_of, benchmark_as_of=benchmark_as_of,
         fund_expense=fund_expense, benchmark_expense=benchmark_expense, fee_drag=drag,
         excluded=sorted(set(excluded)), unanalyzed_tail=(1 - fund_coverage) if fund_coverage < 0.999 else None,
@@ -303,18 +343,22 @@ def compute_active_analysis(
 def _sector_active(active_weights, fund_sector_weights, benchmark_sector_weights) -> list[SectorActive]:
     """Sector-level over/underweights (§3.1). Uses supplied sector maps when
     present (fund/benchmark meta), else aggregates the holding-level weights."""
+    # Group on the CANONICAL display name so provider casing variants
+    # (``consumer_cyclical`` vs ``Consumer Cyclical``) merge into one row.
     if fund_sector_weights or benchmark_sector_weights:
-        sectors = set(fund_sector_weights or {}) | set(benchmark_sector_weights or {})
-        rows = [SectorActive(sector=s, w_fund=(fund_sector_weights or {}).get(s, 0.0),
-                             w_benchmark=(benchmark_sector_weights or {}).get(s, 0.0)) for s in sectors]
-    else:
         fund_by: dict[str, float] = {}
         bench_by: dict[str, float] = {}
+        for raw, w in (fund_sector_weights or {}).items():
+            fund_by[fmt.display_sector(raw)] = fund_by.get(fmt.display_sector(raw), 0.0) + float(w)
+        for raw, w in (benchmark_sector_weights or {}).items():
+            bench_by[fmt.display_sector(raw)] = bench_by.get(fmt.display_sector(raw), 0.0) + float(w)
+    else:
+        fund_by, bench_by = {}, {}
         for a in active_weights:
-            sec = a.sector or "Unknown"
+            sec = fmt.display_sector(a.sector)
             fund_by[sec] = fund_by.get(sec, 0.0) + a.w_fund
             bench_by[sec] = bench_by.get(sec, 0.0) + a.w_benchmark
-        sectors = set(fund_by) | set(bench_by)
-        rows = [SectorActive(sector=s, w_fund=fund_by.get(s, 0.0), w_benchmark=bench_by.get(s, 0.0))
-                for s in sectors]
+    sectors = set(fund_by) | set(bench_by)
+    rows = [SectorActive(sector=s, w_fund=fund_by.get(s, 0.0), w_benchmark=bench_by.get(s, 0.0))
+            for s in sectors]
     return sorted(rows, key=lambda s: -abs(s.active_weight))

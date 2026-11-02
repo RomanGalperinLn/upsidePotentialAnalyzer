@@ -183,7 +183,13 @@ def test_full_report_renders_offline_and_clean():
 
 
 def _without(rep, *keys):
-    return {k: v for k, v in rep.items() if k not in keys}
+    out = {k: v for k, v in rep.items() if k not in keys}
+    if "generated_at" in keys and isinstance(out.get("news"), dict):
+        # The news block's fetch time is the same build clock under another
+        # name (§B5: byte-equality *modulo timestamp*). The headline items
+        # themselves stay in the comparison.
+        out["news"] = {k: v for k, v in out["news"].items() if k != "fetched_at"}
+    return out
 
 
 def test_determinism_modulo_timestamp():

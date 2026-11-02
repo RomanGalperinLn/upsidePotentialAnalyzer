@@ -136,7 +136,7 @@ class TestRenderHtml:
 
     def test_only_surviving_sections(self, rendered):
         assert builder.SECTIONS == ("dashboard", "performance", "risk", "holdings",
-                                    "conclusion", "sources")
+                                    "conclusion", "glossary", "sources")
         for section in builder.SECTIONS:
             assert f"id='{section}'" in rendered and f'href="#{section}"' in rendered
         for gone in ("id='fundamentals'", "id='dividends'", "id='technicals'", "id='signals'"):

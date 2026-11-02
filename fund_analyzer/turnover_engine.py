@@ -78,6 +78,8 @@ def compute_turnover_block(
     annualize = bool(getattr(config, "turnover_annualize", True)) if config else True
     top_moves = int(getattr(config, "turnover_top_moves", 10)) if config else 10
     require_same_depth = bool(getattr(config, "turnover_require_same_depth", True)) if config else True
+    implausible_max = float(getattr(config, "turnover_implausible_max", tn.TURNOVER_IMPLAUSIBLE_MAX)) \
+        if config else tn.TURNOVER_IMPLAUSIBLE_MAX
     ret_fn = returns_between or _return_between
 
     runs = history.runs_for_fund(db, fund) if db is not None else []
@@ -106,7 +108,8 @@ def compute_turnover_block(
 
     return tn.assemble_turnover_block(
         reported_ratio=reported_ratio, reported_as_of=reported_as_of,
-        intervals=intervals, n_snapshots=len(snapshots), min_interval_days=min_days)
+        intervals=intervals, n_snapshots=len(snapshots), min_interval_days=min_days,
+        implausible_max=implausible_max)
 
 
 def weight_history_series(

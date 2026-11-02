@@ -58,9 +58,11 @@ class TestActiveWeights:
         fund = _rows([("AAPL", 0.5), ("MSFT", 0.5)])
         bench = _rows([("AAPL", 0.3), ("MSFT", 0.3)])   # sums to 0.6 (top-10 only)
         res = aw.compute_active_analysis("F", "B", fund, bench, benchmark_full=False, min_coverage=0.9)
-        # coverage 0.6 < 0.9 and not full → suppressed
+        # coverage 0.6 < 0.9 and not full → suppressed by the viability gate (§1.2),
+        # with the one honest line carried in `note`, not the caveat list.
         assert res.suppressed and res.active_share is None
-        assert any("suppressed" in c for c in res.caveats)
+        assert res.suppression_reason == "low_coverage"
+        assert "partial benchmark" in res.note.lower() and "suppressed" in res.note.lower()
 
     def test_partial_but_above_min_gives_caveat_not_suppress(self):
         fund = _rows([("AAPL", 0.5), ("MSFT", 0.5)])
@@ -70,15 +72,38 @@ class TestActiveWeights:
         assert any("partial" in c.lower() or "underestimated" in c.lower() for c in res.caveats)
 
     def test_as_of_dates_surfaced(self):
-        res = aw.compute_active_analysis("F", "B", _rows([("AAPL", 1.0)]), _rows([("AAPL", 1.0)]),
-                                         fund_as_of="2024-01-01", benchmark_as_of="2024-01-05")
+        # Genuinely different holdings so the comparison renders (not suppressed)
+        # and the differing-as-of caveat surfaces beside the shown figure.
+        res = aw.compute_active_analysis(
+            "F", "B", _rows([("AAPL", 0.6), ("MSFT", 0.4)]),
+            _rows([("AAPL", 0.4), ("MSFT", 0.6)]),
+            fund_as_of="2024-01-01", benchmark_as_of="2024-01-05")
+        assert not res.suppressed
         assert res.fund_as_of == "2024-01-01" and res.benchmark_as_of == "2024-01-05"
         assert any("as-of differ" in c for c in res.caveats)
 
-    def test_index_fund_self_benchmark_near_zero(self):
+    def test_index_fund_self_benchmark_all_zero_suppressed(self):
+        # A fund whose holdings match the benchmark exactly (any cause, even a
+        # different ticker) → every active is 0 → suppress with the all-zero note,
+        # NOT a misleading 0% active share (§1.2/§D2).
         holdings = _rows([("AAPL", 0.3), ("MSFT", 0.3), ("NVDA", 0.4)])
-        res = aw.compute_active_analysis("VOO", "VOO", holdings, holdings)
-        assert res.active_share == pytest.approx(0.0)   # tracking itself → 0 is correct
+        res = aw.compute_active_analysis("VOO", "IVV", holdings, holdings)
+        assert res.suppressed and res.active_share is None
+        assert res.suppression_reason == "all_zero"
+        assert res.overweights() == [] and res.underweights() == []
+
+    def test_degenerate_flag_suppresses_with_line(self):
+        # The resolver's degenerate flag suppresses before any holdings math.
+        res = aw.compute_active_analysis(
+            "QQQ", "QQQ", _rows([("AAPL", 1.0)]), [],
+            degenerate=True, degenerate_line="QQQ is its own benchmark.")
+        assert res.suppressed and res.suppression_reason == "degenerate"
+        assert res.note == "QQQ is its own benchmark." and res.active_share is None
+
+    def test_missing_benchmark_holdings_suppressed(self):
+        res = aw.compute_active_analysis("F", "B", _rows([("AAPL", 1.0)]), [])
+        assert res.suppressed and res.suppression_reason == "missing"
+        assert "no benchmark holdings" in res.note.lower()
 
 
 class TestFeeDrag:
@@ -95,10 +120,13 @@ class TestFeeDrag:
         assert aw.fee_drag(0.0095, None) is None
 
     def test_missing_expense_in_analysis_is_na_with_note(self):
-        res = aw.compute_active_analysis("F", "B", _rows([("AAPL", 1.0)]), _rows([("AAPL", 1.0)]),
-                                         fund_expense=None, benchmark_expense=0.0003)
+        # Different holdings so the comparison renders and the expense caveat shows.
+        res = aw.compute_active_analysis(
+            "F", "B", _rows([("AAPL", 0.6), ("MSFT", 0.4)]),
+            _rows([("AAPL", 0.4), ("MSFT", 0.6)]),
+            fund_expense=None, benchmark_expense=0.0003)
         assert res.fund_expense is None and res.fee_drag is None
-        assert any("expense ratio unavailable" in c for c in res.caveats)
+        assert any("not disclosed by source" in c for c in res.caveats)
         assert "n/a" in res.summary_line
 
 
