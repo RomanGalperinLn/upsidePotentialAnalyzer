@@ -18,7 +18,7 @@ yfinance==1.2.0
 # pythonnet (the WebView2 .NET loader); on macOS pyobjc; on Linux it needs the
 # system PyGObject/WebKitGTK. bottle + proxy_tools are pywebview's own deps
 # (the PyInstaller spec names them as hiddenimports).
-pywebview>=6.2,<7
+pywebview>=6.2.1,<7
 
 # --- Desktop GUI (customtkinter, legacy fallback) ---------------------------
 # The pre-migration desktop UI, kept as the WebView2-less fallback (§9.5).
