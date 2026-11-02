@@ -43,7 +43,7 @@ scipy>=1.10,<2
 # they need the GTK runtime, on macOS `brew install pango`, on Linux the
 # libpango/cairo packages. The app degrades to browser print when they are
 # absent, so this dependency is effectively optional at runtime.
-weasyprint>=60,<70
+weasyprint>=70.0,<71
 # playwright is NOT listed: the higher-fidelity Chromium engine is opt-in and
 # downloads ~150 MB. Install it yourself to use --pdf-engine playwright.
 
