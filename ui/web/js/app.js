@@ -1,7 +1,10 @@
-// App shell: theme, nav/tab routing, and the five tab views. Each view is a
-// thin renderer over engine JSON; no analysis lives here. Long tasks go
-// through startTask() (off-thread in Python, streamed back), with the client
-// half of the run-id guard handled in api.js.
+// App shell: theme, nav/tab routing, and the tab views (Analyze, Compare,
+// History, Portfolio). Analyze is a unified search — one ticker box that shows
+// the fund analysis for a fund/ETF or the per-stock report for an equity,
+// routed on the `kind` the engine returns. Each view is a thin renderer over
+// engine JSON; no analysis lives here. Long tasks go through startTask()
+// (off-thread in Python, streamed back), with the client half of the run-id
+// guard handled in api.js.
 
 import { call, startTask, isNative } from "./api.js";
 import * as fmt from "./format.js";
@@ -49,8 +52,6 @@ async function boot() {
   Views.analyze.init();
   Views.compare.init();
   Views.history.init();
-  Views.signals.init();
-  Views.screener.init();
   Views.portfolio.init();
   $("#mode-badge").textContent = isNative() ? "" : "browser-dev (mock data)";
   switchTab("analyze");
@@ -158,10 +159,8 @@ Views.analyze = {
       if ((e.key === "Enter" || e.key === " ") && e.target.closest("tr.clickable")) { e.preventDefault(); open(e); }
     });
     initHoldingModal();
-    // per-stock report (§11): direct ticker field + export
-    $("#st-run").addEventListener("click", () => runStockReport($("#st-ticker").value.trim()));
-    $("#st-ticker").addEventListener("keydown", e => { if (e.key === "Enter") runStockReport($("#st-ticker").value.trim()); });
-    $("#st-export").addEventListener("click", () => exportStock(state.stockSymbol, "both", $("#st-status")));
+    // Unified search also exports the per-stock report when the result is a stock.
+    $("#an-stock-export").addEventListener("click", () => exportStock(state.stockSymbol, "both", $("#an-status")));
   },
   whyBenchmark() {
     const ticker = (state.analyze?.fund || $("#an-ticker").value).trim();
@@ -181,11 +180,34 @@ Views.analyze = {
     const st = $("#an-status"); status(st, `Analyzing ${ticker.toUpperCase()}…`);
     $("#an-run").disabled = true;
     startTask("start_analyze", [ticker, { mode: $("#an-mode").value }], {
-      onProgress: m => status(st, `Fetching ${m.label} (${m.i}/${m.n})…`),
-      onDone: data => { $("#an-run").disabled = false; state.analyze = data; state.analyzeShowAll = false;
-        rememberSessionFund(data); this.render(data); status(st, `Done — ${data.fund}.`); },
+      onProgress: m => status(st, `Fetching ${m.label}${m.n ? ` (${m.i}/${m.n})` : ""}…`),
+      onDone: data => {
+        $("#an-run").disabled = false;
+        if (data.kind === "stock") { this.renderStock(data); status(st, data.degraded
+          ? "Reduced stock report — no data-provider (FMP) key configured." : `Stock — ${data.symbol}.`); return; }
+        // fund (default)
+        this.showKind("fund");
+        state.analyze = data; state.analyzeShowAll = false;
+        rememberSessionFund(data); this.render(data); status(st, `Fund — ${data.fund}.`);
+      },
       onError: m => { $("#an-run").disabled = false; onErr(st, m); },
     });
+  },
+  // Toggle the view between the fund analysis and the embedded stock report,
+  // and show only the controls that apply to what's on screen.
+  showKind(kind) {
+    const stock = kind === "stock";
+    $("#an-fund").classList.toggle("hidden", stock);
+    $("#an-stock").classList.toggle("hidden", !stock);
+    $$(".fund-only").forEach(e => e.classList.toggle("hidden", stock));
+    $$(".stock-only").forEach(e => e.classList.toggle("hidden", !stock));
+  },
+  renderStock(d) {
+    this.showKind("stock");
+    state.stockSymbol = d.symbol; state.stockHtml = d.html;
+    const host = $("#an-stock-host");
+    host.srcdoc = d.html;
+    $("#an-stock-export").disabled = false;
   },
   render(d) {
     // Active mode drives the blended value + caveat (never averaged across modes).
@@ -353,99 +375,38 @@ Views.history = {
     const fund = $("#hist-fund").value;
     if (!fund || fund.startsWith("(")) return;
     $("#hist-empty").classList.add("hidden");
-    const r = await call("history_runs", fund);
+    const [r, s] = await Promise.all([call("history_runs", fund), call("history_segments", fund)]);
     const runs = (r && r.ok) ? r.data : [];
     state.history = runs;
+    state.historySegments = (s && s.ok) ? s.data : null;
+    // Basis + coverage are now first-class columns; the basis string is full
+    // and untruncated (§A5). Rows newest-first.
     const rows = runs.slice().reverse().map(run => { const tr = el("tr");
       tr.appendChild(td((run.ts_utc || "").slice(0, 16).replace("T", " "), "l"));
-      tr.appendChild(tdSigned(run.blended_upside)); tr.appendChild(td(fmt.pct(run.coverage))); tr.appendChild(td(run.depth_desc || "—", "l col-lo")); return tr; });
+      tr.appendChild(tdSigned(run.blended_upside));
+      tr.appendChild(td(fmt.pct(run.coverage != null ? run.coverage : run.top_n_weight)));
+      tr.appendChild(td(run.basis_label || run.depth_desc || "—", "l col-lo"));
+      return tr; });
     const host = $("#hist-table"); host.innerHTML = "";
-    host.appendChild(tableFromRows([{ label: "Date", cls: "l" }, { label: "Blend" }, { label: "Coverage" }, { label: "Depth", cls: "l col-lo" }], rows));
+    host.appendChild(tableFromRows(
+      [{ label: "Date", cls: "l" }, { label: "Blended upside" }, { label: "Coverage" },
+       { label: "Basis (depth · source · coverage)", cls: "l col-lo" }], rows));
     this.redraw();
   },
-  redraw() { if (state.history) charts.historyChart("hist-chart", state.history); },
-};
-
-// ---- Signals ---------------------------------------------------------------
-Views.signals = {
-  init() { $("#sig-run").addEventListener("click", () => this.run()); },
-  run() {
-    const t = $("#sig-ticker").value.trim(); if (!t) return;
-    const st = $("#sig-status"); status(st, `Scoring ${t.toUpperCase()}…`); $("#sig-run").disabled = true;
-    startTask("start_signals", [t, {}], {
-      onProgress: m => status(st, `Signals: ${m.label} (${m.i}/${m.n})…`),
-      onDone: d => { $("#sig-run").disabled = false; state.signals = d; this.render(d); status(st, d.available ? `Source: ${d.source}` : (d.reason || "unavailable")); },
-      onError: m => { $("#sig-run").disabled = false; onErr(st, m); },
-    });
+  redraw() {
+    // Segmented chart: connect only same-basis runs; annotate basis changes;
+    // honest empty state below the minimum comparable points (§A3/A4).
+    const seg = state.historySegments;
+    const note = $("#hist-chart-note");
+    if (seg && !seg.chartable) {
+      if (note) { note.textContent = seg.reason; note.classList.remove("hidden"); }
+      charts.destroy("hist-chart");
+      return;
+    }
+    if (note) note.classList.add("hidden");
+    if (seg) charts.historySegmentedChart("hist-chart", seg);
+    else if (state.history) charts.historyChart("hist-chart", state.history);
   },
-  render(d) {
-    if (!d.available) { $("#sig-cards").innerHTML = ""; $("#sig-table").innerHTML = `<div class="caveat">${d.reason || "Signals unavailable — add an FMP key or leave it to the free Yahoo source."}</div>`; return; }
-    const ru = d.rollup || {};
-    $("#sig-cards").innerHTML = "";
-    [["Avg percentile", ru.avg_percentile != null ? fmt.ordinal(ru.avg_percentile) : "n/a", "within fund"],
-     ["Insider buying", String(ru.insider_buying_count || 0), "holdings"],
-     ["Rising 13F", String(ru.institutional_rising_count || 0), "holdings"],
-     ["Bullish consensus", String(ru.bullish_consensus_count || 0), "holdings"]]
-     .forEach(([k, v, c]) => { const m = el("div", "metric"); m.innerHTML = `<span class="v">${v}</span><span class="k">${k}</span><span class="c">${c}</span>`; $("#sig-cards").appendChild(m); });
-    const scores = Object.values(d.scores || {}).sort((a, b) => (b.percentile || 0) - (a.percentile || 0));
-    const rows = [];
-    scores.forEach(s => {
-      const tr = el("tr");
-      tr.appendChild(td(s.symbol, "l")); tr.appendChild(td(fmt.num(s.percentile, 0))); tr.appendChild(td(fmt.num(s.composite)));
-      const comps = (s.components || []).map(c => c.available && c.score != null ? `${c.key} ${c.score >= 0 ? "+" : ""}${c.score.toFixed(2)}×${Math.round((s.weights_used?.[c.key] || 0) * 100)}%` : `${c.key} n/a`).join(" · ");
-      tr.appendChild(td(comps, "l col-lo")); rows.push(tr);
-    });
-    const host = $("#sig-table"); host.innerHTML = "";
-    host.appendChild(tableFromRows([{ label: "Symbol", cls: "l" }, { label: "Pctile" }, { label: "Composite" }, { label: "Components (score×weight)", cls: "l col-lo" }], rows));
-    this.redraw();
-  },
-  redraw() { if (state.signals?.scores) charts.signalsChart("sig-chart", state.signals.scores); },
-};
-
-// ---- Screener --------------------------------------------------------------
-Views.screener = {
-  _needConfirm: false,
-  init() {
-    $("#scr-run").addEventListener("click", () => this.run(this._needConfirm));
-    // delegated: header clicks re-sort the already-fetched result set, no round-trip
-    $("#scr-table").addEventListener("click", e => {
-      const th = e.target.closest("th[data-sort]"); if (th) this.sort(th.dataset.sort);
-    });
-  },
-  criteria() { return {
-    insider_buying: $("#scr-insider").checked, inst_rising: $("#scr-inst").checked,
-    upside_min_pct: $("#scr-upside").value || null, percentile_min: $("#scr-pctile").value || null,
-    sort: "composite" }; },
-  run(confirm) {
-    const funds = $("#scr-funds").value.replace(/,/g, " ").split(/\s+/).filter(Boolean);
-    if (!funds.length) { status($("#scr-status"), "Enter at least one fund.", true); return; }
-    const st = $("#scr-status"); status(st, "Screening…"); $("#scr-run").disabled = true;
-    startTask("start_screen", [funds, this.criteria(), confirm], {
-      onProgress: m => status(st, `Signals: ${m.label} (${m.i}/${m.n})…`),
-      onDone: d => { $("#scr-run").disabled = false;
-        if (!d.available) {
-          if (d.over_budget) { this._needConfirm = true; $("#scr-run").textContent = "Confirm run";
-            status(st, `${d.reason} Click again to confirm.`, true); }
-          else status(st, d.reason, true); return; }
-        this._needConfirm = false; $("#scr-run").textContent = "Run screen";
-        state.screener = d; this._sortField = null; this.render(d);
-        status(st, `${d.matched} of ${d.universe_size} match (${d.actual_calls || 0} FMP calls).`); },
-      onError: m => { $("#scr-run").disabled = false; onErr(st, m); },
-    });
-  },
-  render(d) {
-    const rows = (d.rows || []).map(r => { const tr = el("tr");
-      tr.appendChild(td(r.symbol, "l")); tr.appendChild(td((r.funds || []).join("+"), "l col-lo"));
-      tr.appendChild(td(fmt.pct(r.aggregate_weight, 2))); tr.appendChild(tdSigned(r.upside));
-      tr.appendChild(td(fmt.num(r.percentile, 0))); tr.appendChild(td(fmt.num(r.insider)));
-      tr.appendChild(td(fmt.num(r.institutional))); tr.appendChild(td(r.sector || "—", "l col-lo")); return tr; });
-    const host = $("#scr-table"); host.innerHTML = "";
-    host.appendChild(tableFromRows([{ label: "Symbol", cls: "l" }, { label: "Funds", cls: "l col-lo" },
-      { label: "Agg wt", sort: "aggregate_weight" }, { label: "Upside", sort: "upside" },
-      { label: "Pctile", sort: "percentile" }, { label: "Insider", sort: "insider" },
-      { label: "Inst", sort: "institutional" }, { label: "Sector", cls: "l col-lo" }], rows));
-  },
-  sort(field) { if (!state.screener) return; state.screener.rows = fmt.sortRows(state.screener.rows, field); this.render(state.screener); },
 };
 
 // ---- "why this benchmark?" trace ------------------------------------------
@@ -690,11 +651,14 @@ function renderHoldingDetail(body, d) {
   const head = el("div", "hd-head");
   head.innerHTML = `<b>${d.symbol}</b> <span class="sub">${d.name || ""}</span>`
     + `<span class="pill">${d.sector || "—"}</span>`;
-  const stockBtn = el("button", "btn ghost small", "Export stock report");
+  const stockBtn = el("button", "btn ghost small", "Open stock report");
   stockBtn.style.marginLeft = "8px";
   stockBtn.addEventListener("click", () => {
-    switchTab("stock"); $("#st-ticker").value = d.symbol;
-    $("#holding-modal").classList.add("hidden"); runStockReport(d.symbol);
+    // The unified search renders the per-stock report inline: seed the ticker
+    // and run — it detects the equity and shows the stock view.
+    $("#holding-modal").classList.add("hidden");
+    $("#an-ticker").value = d.symbol;
+    Views.analyze.run();
   });
   head.appendChild(stockBtn);
   body.appendChild(head);
@@ -747,6 +711,16 @@ function renderHoldingDetail(body, d) {
       + `combined exposure ${fmt.pct(d.combined_exposure, 2)}.`));
     body.appendChild(cf);
   }
+  // Recent headlines (§B6). The markup comes from the SAME Python component the
+  // stock report uses (report/news_block.py) and arrives pre-escaped as
+  // `news_html`, so the two surfaces cannot drift apart. Headlines are
+  // third-party titles with attribution and a link — no article text.
+  if (d.news_html) {
+    const news = el("div", "hd-block");
+    news.innerHTML = d.news_html;
+    body.appendChild(news);
+  }
+
   (d.caveats || []).forEach(c => body.appendChild(el("div", "caveat", c)));
   if (d.rebased) charts.detailChart("hd-chart", d.rebased);
 }
@@ -850,28 +824,9 @@ function metric(value, label, ctx) {
   return `<div class="metric"><span class="value">${value}</span><span class="label">${label}</span>${ctx ? `<span class="ctx">${ctx}</span>` : ""}</div>`;
 }
 
-// ---- per-stock report (§11) -----------------------------------------------
-
-function runStockReport(ticker) {
-  if (!ticker) return;
-  const st = $("#st-status"), host = $("#st-host"), exp = $("#st-export");
-  exp.disabled = true; host.style.display = "none";
-  status(st, `Building stock report for ${ticker.toUpperCase()}…`);
-  startTask("stock_report", [ticker], {
-    onProgress: m => status(st, `${m.label}…`),
-    onDone: d => {
-      if (d.redirect) {           // fund/ETF entered → switch to the fund report
-        status(st, d.reason || "Redirecting to the fund report…");
-        switchTab("analyze"); $("#an-ticker").value = d.ticker; $("#an-run").click();
-        return;
-      }
-      state.stockSymbol = d.symbol; state.stockHtml = d.html;
-      host.srcdoc = d.html; host.style.display = "block"; exp.disabled = false;
-      status(st, d.degraded ? "Reduced report — no data-provider (FMP) key configured." : "");
-    },
-    onError: m => status(st, fmt.errorHint(m.kind, m.error || "error"), true),
-  });
-}
+// ---- per-stock report export (§11) ----------------------------------------
+// Building the report is folded into the unified Analyze flow; this only writes
+// the already-shown stock report to HTML/PDF.
 
 async function exportStock(symbol, format, node) {
   if (!symbol) return;
@@ -888,7 +843,5 @@ async function exportStock(symbol, format, node) {
     onError: m => status(node, fmt.errorHint(m.kind, m.error || "error"), true),
   });
 }
-
-window.runStockReport = runStockReport;   // used by the holding-detail button
 
 window.addEventListener("DOMContentLoaded", boot);

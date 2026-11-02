@@ -195,3 +195,18 @@ tbody tr.not-clickable td:first-child { color: var(--ink-faint); }
   border: 1px solid var(--border); border-radius: var(--r-1); margin-top: var(--s-2); }
 .dispersion-bar i { position: absolute; top: 0; bottom: 0; background: color-mix(in srgb, var(--accent) 25%, transparent); }
 .dispersion-bar u { position: absolute; top: -3px; bottom: -3px; width: 2px; }
+
+/* --- Recent headlines (§B6) -------------------------------------------------
+   Styles the markup emitted by report/news_block.py, so the holding-detail
+   view and the stock report render the same component identically. */
+.news h2 { font-size: var(--t-sm); color: var(--ink-dim); text-transform: uppercase;
+  letter-spacing: .04em; margin-bottom: var(--s-2); }
+.news .section-intro { color: var(--ink-faint); font-size: var(--t-xs); margin-bottom: var(--s-3); }
+.news .newslist { list-style: none; margin: 0; padding: 0; }
+.news .newsitem { padding: var(--s-2) 0 var(--s-2) var(--s-3);
+  border-left: 2px solid var(--border); margin-bottom: var(--s-2); }
+.news .newstitle { display: block; font-size: var(--t-sm); line-height: 1.35; }
+.news .newstitle a { color: var(--accent); text-decoration: none; }
+.news .newstitle a:hover { text-decoration: underline; }
+.news .newsmeta { display: block; font-size: var(--t-xs); color: var(--ink-faint); margin-top: 2px; }
+.news .thin-note { color: var(--ink-faint); font-size: var(--t-xs); margin: var(--s-2) 0; }

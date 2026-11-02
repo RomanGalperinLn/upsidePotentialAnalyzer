@@ -40,6 +40,85 @@ _WEASY_STATUS: tuple[bool, str] | None = None
 
 _EXTERNAL_URL_RE = re.compile(r"https?://", re.IGNORECASE)
 
+# --- the two kinds of external reference (§B3) --------------------------------
+#
+# A *loaded resource* — <img src>, <script src>, <link href>, a CSS url() — is
+# fetched while the document renders. One of those makes the PDF depend on the
+# network and can hang the renderer, so the count allowed anywhere is zero.
+#
+# A *navigational anchor* — <a href> — is fetched only if a reader clicks it.
+# The Recent-headlines block needs them: a headline attributed to a publisher
+# with no way to reach the article is a citation to nowhere. They are permitted
+# **only** inside that block, only with rel="noopener noreferrer", and the check
+# below enforces both directions — no loaded resources anywhere, and no external
+# anchor outside the news block.
+
+_NEWS_SECTION_RE = re.compile(
+    r"<section[^>]*\bclass=['\"][^'\"]*\bnews\b[^'\"]*['\"][^>]*>.*?</section>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"<[a-zA-Z][^>]*>")
+_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>.*?</style>", re.IGNORECASE | re.DOTALL)
+_ANCHOR_OPEN_RE = re.compile(r"<a(?![a-zA-Z])", re.IGNORECASE)
+NEWS_LINK_CLASS = "news-link"
+_REQUIRED_REL = ("noopener", "noreferrer")
+
+
+def _news_spans(html: str) -> list[tuple[int, int]]:
+    return [m.span() for m in _NEWS_SECTION_RE.finditer(html)]
+
+
+def _inside(position: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= position < end for start, end in spans)
+
+
+def offline_violations(html: str) -> list[str]:
+    """Every external reference this document is not allowed to carry (§B3).
+
+    Returns human-readable strings, empty when the document is clean. Split out
+    from :func:`assert_offline` so tests can assert on the *classification*, not
+    just on whether an exception fired.
+    """
+    problems: list[str] = []
+    news = _news_spans(html)
+
+    for match in _TAG_RE.finditer(html):
+        tag = match.group(0)
+        if not _EXTERNAL_URL_RE.search(tag):
+            continue
+        if _ANCHOR_OPEN_RE.match(tag):
+            if not _inside(match.start(), news):
+                problems.append(
+                    f"external URL in a link outside the news block: {tag[:90]}")
+                continue
+            rel = tag.lower()
+            if NEWS_LINK_CLASS not in rel:
+                problems.append(
+                    f"external URL in a news link missing the {NEWS_LINK_CLASS} "
+                    f"class: {tag[:90]}")
+            if not all(token in rel for token in _REQUIRED_REL):
+                problems.append(
+                    f'external URL in a news link missing rel="noopener '
+                    f'noreferrer": {tag[:90]}')
+        else:
+            problems.append(
+                f"external URL in a loaded resource: {tag[:90]}")
+
+    for match in _STYLE_BLOCK_RE.finditer(html):
+        if _EXTERNAL_URL_RE.search(match.group(0)):
+            problems.append("external URL inside a <style> block (CSS is always loaded)")
+
+    # Bare text occurrences outside any tag: not loadable, but they mean an
+    # unescaped URL leaked into prose, which the offline promise should catch.
+    # News sections are removed wholesale first — a headline is free to mention
+    # a URL in its own text.
+    outside = _NEWS_SECTION_RE.sub(" ", html)
+    outside = _TAG_RE.sub(" ", _STYLE_BLOCK_RE.sub(" ", outside))
+    if _EXTERNAL_URL_RE.search(outside):
+        problems.append("external URL in document text outside the news block")
+
+    return problems
+
 
 class PdfError(Exception):
     """Raised for an unrecoverable PDF-generation problem (caller degrades)."""
@@ -67,19 +146,24 @@ class PdfResult:
 
 
 def assert_offline(html: str) -> None:
-    """Raise :class:`PdfError` if the HTML references any ``http(s)`` resource.
+    """Raise :class:`PdfError` unless the HTML is self-contained (§B3).
 
-    The report is meant to render fully offline; a stray external URL would
-    make the PDF depend on the network (and could hang WeasyPrint). Base64
-    ``data:`` URIs and ``#`` anchors are fine — only ``http``/``https`` is
-    rejected.
+    Self-contained means **nothing is loaded from the network while rendering**:
+    no external ``img``/``script``/``link`` source, no CSS ``url()``. Base64
+    ``data:`` URIs and ``#`` anchors are fine.
+
+    The one permitted external reference is a *navigational* ``<a href>`` inside
+    the Recent-headlines block, carrying ``rel="noopener noreferrer"`` — clicking
+    it needs the network, rendering it does not, so the PDF still prints
+    identically offline. An external link anywhere else is still rejected.
     """
-    if _EXTERNAL_URL_RE.search(html):
-        sample = _EXTERNAL_URL_RE.search(html)
+    problems = offline_violations(html)
+    if problems:
         raise PdfError(
-            "report HTML references an external URL "
-            f"({html[sample.start():sample.start() + 40]!r}); refusing to render "
-            "a non-self-contained PDF"
+            "report HTML is not self-contained — "
+            + "; ".join(problems[:3])
+            + (f" (+{len(problems) - 3} more)" if len(problems) > 3 else "")
+            + "; refusing to render a non-self-contained PDF"
         )
 
 

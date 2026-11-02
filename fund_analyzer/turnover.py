@@ -27,8 +27,12 @@ as active.
 from __future__ import annotations
 
 import datetime as _dt
+import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Mapping
+
+log = logging.getLogger(__name__)
 
 #: Tier labels (2 = snapshot-derived, 1 = reported ratio only, 3 = insufficient).
 TIER_SNAPSHOT = "snapshot-derived"
@@ -36,6 +40,105 @@ TIER_REPORTED_ONLY = "reported-only"
 TIER_INSUFFICIENT = "insufficient-history"
 
 NOT_REPORTED = "not reported"
+SUSPECT_READ = "not reported (source value failed a plausibility check)"
+
+#: Turnover is stored internally as a FRACTION (0.4897 = 48.97%), matching the
+#: weight convention. Guard thresholds are fractions too:
+#:   * hard: a value above this is impossible — real fund turnover essentially
+#:     never exceeds a few hundred percent; even hyperactive strategies top out
+#:     ~300–500%. 1000% (10.0) is already far beyond any real fund.
+#:   * soft: high but not impossible (500–1000%) — shown, with a logged note.
+#: NB: this is DELIBERATELY NOT the weights' ">1.5 → percent" heuristic — turnover
+#: fractions legitimately exceed 1.5 (PTTRX ≈ 4.97 = 497%, PIMIX ≈ 6.74 = 674%),
+#: so reusing that heuristic here would corrupt real high-turnover funds. See the
+#: units diagnosis in the commit that added this.
+TURNOVER_IMPLAUSIBLE_MAX = 10.0    # 1000% (config: turnover_implausible_max)
+TURNOVER_SOFT_MAX = 5.0            # 500%
+
+
+@dataclass
+class ReportedTurnover:
+    """Interpreted reported turnover: canonical fraction + plausibility verdict."""
+
+    ratio: float | None            # canonical fraction for display, or None (missing/suspect)
+    read: str                      # plain-language read, NOT_REPORTED, or SUSPECT_READ
+    suspect: bool                  # tripped the hard implausibility guard (not displayed)
+    soft_flag: bool                # in the soft band (high but shown)
+    raw: float | None              # raw provider value (for logging / the confidence line)
+    as_of: str | None = None
+
+
+def _parse_reported(raw: Any) -> float | None:
+    """Coerce a raw provider value to a number in the source's own units.
+
+    Handles: None/empty → None; a string with a trailing ``%`` → parsed and
+    divided by 100 (it was a percent); a bare number → as-is (interpreted later);
+    non-numeric → None.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip().replace(",", "")
+        if not s:
+            return None
+        is_percent = s.endswith("%")
+        s = s.rstrip("%").strip()
+        try:
+            value = float(s)
+        except ValueError:
+            return None
+        return value / 100.0 if is_percent else value
+    if isinstance(raw, bool):
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def interpret_reported_turnover(
+    raw: Any, *,
+    implausible_max: float = TURNOVER_IMPLAUSIBLE_MAX,
+    soft_max: float = TURNOVER_SOFT_MAX,
+    as_of: str | None = None,
+) -> ReportedTurnover:
+    """Normalize a raw reported turnover value and apply the plausibility guard.
+
+    Canonical form is a fraction. yfinance returns turnover as a fraction, but the
+    field is occasionally delivered already as a percent (48.97 instead of
+    0.4897) — that is the units bug. A value too large to be a fraction is
+    recovered by a single ÷100 (48.97 → 0.4897 = 48.97%; legit high fractions
+    like 4.97 = 497% are below the bound and left alone). If it is STILL
+    impossible after that one recovery, we refuse to display a number — a
+    transparent tool must not state a figure it can detect is impossible (§3).
+    """
+    parsed = _parse_reported(raw)
+    if parsed is None:
+        return ReportedTurnover(None, NOT_REPORTED, False, False, None, as_of)
+    if parsed <= 0:
+        # Zero is the provider's missing-value default, not a real datum: a fund
+        # that never trades does not exist (even index funds rebalance), so an
+        # exact 0.0 (or a negative) is "not reported", and the plain-language
+        # "no reported trading" sentence must NOT render (§D9). Negatives are
+        # additionally impossible and logged.
+        if parsed < 0:
+            log.warning("reported turnover %r is negative — treating as not reported", raw)
+        return ReportedTurnover(None, NOT_REPORTED, False, False, parsed, as_of)
+
+    value = parsed
+    if value > implausible_max:            # single mis-scaled-percent recovery
+        value = value / 100.0
+    if value > implausible_max:            # still impossible → refuse to display
+        log.warning("reported turnover %r implausible (> %g as a fraction) — suppressed",
+                    raw, implausible_max)
+        return ReportedTurnover(None, SUSPECT_READ, True, False, parsed, as_of)
+
+    soft = value > soft_max
+    if soft:
+        log.info("reported turnover %.2f (%.0f%%) is unusually high — shown with a note",
+                 value, value * 100.0)
+    return ReportedTurnover(value, reported_turnover_read(value), False, soft, parsed, as_of)
 
 
 def reported_turnover_read(ratio: float | None) -> str:
@@ -55,6 +158,15 @@ def reported_turnover_read(ratio: float | None) -> str:
     else:
         portion = f"the portfolio about {ratio:.1f} times per year"
     return f"{pct:.0f}% — approximately the equivalent of replacing {portion}"
+
+
+def reported_asof_note(as_of: str | None) -> str:
+    """Fiscal-period phrasing for the reported ratio (§4). The figure is annual
+    and fiscal-year-based, so it is dated even when the source omits the date —
+    honestly, never fabricated."""
+    if as_of:
+        return f"fiscal year ending {as_of}"
+    return "annual figure; fiscal period not disclosed by the source"
 
 
 def insufficient_history_state(min_interval_days: int, n_snapshots: int = 0) -> str:
@@ -403,7 +515,7 @@ class TurnoverBlock:
     """The assembled three-tier turnover section for one fund."""
 
     tier: str
-    reported_ratio: float | None
+    reported_ratio: float | None       # canonical fraction (None if missing/suspect)
     reported_read: str
     reported_as_of: str | None
     latest: IntervalTurnover | None
@@ -413,6 +525,9 @@ class TurnoverBlock:
     methodology: str
     n_snapshots: int
     dashboard_line: str
+    reported_suspect: bool = False     # tripped the implausibility guard
+    reported_soft: bool = False        # high but shown (soft band)
+    reported_raw: float | None = None  # raw provider value (for the confidence line)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -423,6 +538,8 @@ class TurnoverBlock:
             "insufficient_state": self.insufficient_state, "conclusion": self.conclusion,
             "methodology": self.methodology, "n_snapshots": self.n_snapshots,
             "dashboard_line": self.dashboard_line,
+            "reported_suspect": self.reported_suspect, "reported_soft": self.reported_soft,
+            "reported_raw": self.reported_raw,
         }
 
 
@@ -437,16 +554,20 @@ def assemble_turnover_block(
     intervals: list[IntervalTurnover],
     n_snapshots: int,
     min_interval_days: int,
+    implausible_max: float = TURNOVER_IMPLAUSIBLE_MAX,
 ) -> TurnoverBlock:
     """Decide the tier and build the section (§2, §5). Pure.
 
-    Tier 1 (reported ratio) is the always-present headline. Tier 2 metrics
-    render when at least one usable interval exists; otherwise the honest Tier 3
-    state. The conclusion is a single deterministic, non-advisory sentence,
-    emitted only when snapshot data exists.
+    ``reported_ratio`` is the RAW provider value; it is normalized and
+    plausibility-checked here (:func:`interpret_reported_turnover`). Tier 1
+    (reported ratio) is the always-present headline — but a value that fails the
+    guard renders "not reported (failed a plausibility check)" with NO number and
+    NO "times per year" sentence (§3.3). Tier 2 metrics render when a usable
+    interval exists; otherwise the honest Tier 3 state.
     """
     usable = [it for it in intervals if not it.skipped and it.active_turnover is not None]
-    reported_read = reported_turnover_read(reported_ratio)
+    reported = interpret_reported_turnover(
+        reported_ratio, implausible_max=implausible_max, as_of=reported_as_of)
 
     conclusion = None
     insufficient_state = None
@@ -459,18 +580,23 @@ def assemble_turnover_block(
         tier = TIER_INSUFFICIENT
         insufficient_state = insufficient_history_state(min_interval_days, n_snapshots)
 
-    # dashboard one-liner: reported ratio + latest annualized active turnover
-    parts = [f"Reported turnover: {reported_read}"]
+    # dashboard one-liner: reported ratio (+ its fiscal as-of when a value shows)
+    reported_bit = f"Reported turnover: {reported.read}"
+    if reported.ratio is not None:
+        reported_bit += f" ({reported_asof_note(reported_as_of)})"
+    parts = [reported_bit]
     if latest is not None:
         atv = latest.active_turnover_annualized if latest.annualized else latest.active_turnover
         parts.append(f"latest active turnover {_pct(atv)} (annualized) over {latest.interval_label}")
     dashboard_line = "; ".join(parts) + "."
 
     return TurnoverBlock(
-        tier=tier, reported_ratio=reported_ratio, reported_read=reported_read,
+        tier=tier, reported_ratio=reported.ratio, reported_read=reported.read,
         reported_as_of=reported_as_of, latest=latest, intervals=intervals,
         insufficient_state=insufficient_state, conclusion=conclusion,
-        methodology=METHODOLOGY, n_snapshots=n_snapshots, dashboard_line=dashboard_line)
+        methodology=METHODOLOGY, n_snapshots=n_snapshots, dashboard_line=dashboard_line,
+        reported_suspect=reported.suspect, reported_soft=reported.soft_flag,
+        reported_raw=reported.raw)
 
 
 def _conclusion_sentence(it: IntervalTurnover) -> str:

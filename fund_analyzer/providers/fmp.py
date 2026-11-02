@@ -60,6 +60,7 @@ ENDPOINTS: dict[str, str] = {
     "income_statement": "/stable/income-statement",
     "earnings": "/stable/earnings",
     "dividends": "/stable/dividends",
+    "stock_news": "/stable/news/stock",
 }
 
 #: Default TTLs (seconds) per capability; overridable via config.
@@ -79,6 +80,9 @@ DEFAULT_TTLS: dict[str, float] = {
     "income_statement": 24 * 3600.0,
     "earnings": 12 * 3600.0,
     "dividends": 24 * 3600.0,
+    # Headlines go stale fast; the report-level news cache (news_ttl_minutes)
+    # is the authority, this is just a floor on repeat HTTP calls.
+    "stock_news": 45 * 60.0,
 }
 
 #: FMP vs Yahoo consensus targets diverging by more than this fraction of
@@ -510,6 +514,19 @@ class FmpClient:
             "history": [{"date": r.get("date"), "dividend": _num(r.get("dividend") or r.get("adjDividend"))}
                         for r in rows],
         }
+
+    def get_stock_news(self, symbol: str, limit: int = 24) -> list[dict[str, Any]] | None:
+        """Recent news INDEX rows for one symbol (§B1) — never article pages.
+
+        Returns the provider's rows untouched; :mod:`providers.news` decides
+        which four fields survive into the report. This method never follows the
+        ``url`` it returns: only FMP's own index endpoint is called, so no
+        publisher's page is fetched or scraped.
+        """
+        rows = self._get("stock_news", f"{symbol}:{limit}", symbols=symbol, limit=limit)
+        if not isinstance(rows, list):
+            return None
+        return [r for r in rows if isinstance(r, dict)] or None
 
     def get_fundamentals(self, symbol: str) -> dict[str, Any] | None:
         """Key ratios for scoring/screener + sector (valuation-seam data)."""

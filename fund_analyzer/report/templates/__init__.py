@@ -74,6 +74,10 @@ img.chart { max-width: 100%; height: auto; display: block; margin: 14px 0;
             border: 1px solid var(--rule); }
 .legend { font-size: 11px; color: var(--muted); margin: 6px 0 14px; }
 .prov td, .prov th { white-space: normal; }
+dl.glossary { margin: 8px 0; display: grid; grid-template-columns: minmax(160px, 220px) 1fr;
+              gap: 4px 18px; align-items: baseline; }
+dl.glossary dt { font-weight: 600; color: var(--ink); font-size: 12.5px; }
+dl.glossary dd { margin: 0; color: var(--ink); font-size: 12.5px; }
 footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule);
          font-size: 11px; color: var(--muted); }
 @media print {
@@ -90,5 +94,7 @@ footer { margin-top: 30px; padding-top: 14px; border-top: 1px solid var(--rule);
   a { color: var(--ink); text-decoration: none; }
   @page { margin: 14mm; }
   .section { break-before: auto; }
+  /* keep each term with its definition when the glossary spans a page break */
+  dl.glossary dt, dl.glossary dd { break-inside: avoid; page-break-inside: avoid; }
 }
 """

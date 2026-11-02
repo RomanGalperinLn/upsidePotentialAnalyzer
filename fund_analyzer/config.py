@@ -40,6 +40,34 @@ class Config:
     fmp_api_key: str = ""  # or env FMP_API_KEY; never logged/exported
     fmp_rate_limit: int = 30  # calls per minute (conservative default)
     fmp_call_budget: int = 250  # screener runs above this require confirmation
+
+    # --- Twelve Data: cross-validation + gap-fill ONLY (never primary) -------
+    #: Key from config or env TWELVEDATA_API_KEY (env wins); never logged/exported.
+    twelvedata_api_key: str = ""
+    #: Free-tier limits, per Twelve Data's published pricing (verify at
+    #: https://twelvedata.com/pricing — free tier is credit-metered per day with
+    #: a per-minute ceiling). Kept in config, NOT in code, so they track the plan.
+    twelvedata_daily_credit_budget: int = 800   # free tier ≈ 800 credits/day
+    twelvedata_rate_limit_per_min: int = 8      # free tier ≈ 8 API credits/minute
+    #: Twelve Data is consulted for GAP-FILL (earlier providers returned nothing)
+    #: and CROSS-VALIDATION of a few high-impact figures — never as a primary.
+    twelvedata_gap_fill: bool = True
+    enable_cross_validation: bool = True        # single-fund/stock only, never bulk
+    crossvalidate_price_tolerance: float = 0.01   # 1% — below → corroborated
+    crossvalidate_target_tolerance: float = 0.10  # 10% — below → corroborated
+    #: Cross-source display mean is render-only, never in a computation (§D).
+    show_cross_source_mean: bool = True
+
+    # --- history hygiene (§A) ------------------------------------------------
+    #: Fewest holdings Yahoo's top-holdings frame may have before it is rejected
+    #: as partial-data (a real fund's top holdings number ~10) — §A1.
+    yahoo_top_holdings_min: int = 5
+    #: Bank at most one snapshot per fund per this many hours; re-analyses inside
+    #: the window UPDATE the latest snapshot instead of appending (§A2).
+    snapshot_min_interval_hours: float = 6.0
+    #: A blended-upside chart needs at least this many comparable points, else it
+    #: shows the "insufficient comparable history" line (§A4).
+    history_min_points: int = 3
     #: Composite weights — fully user-visible/editable (§1.1). Renormalized
     #: over AVAILABLE components per holding (§1.4).
     signal_weights: dict[str, Any] = field(
@@ -149,6 +177,23 @@ class Config:
     turnover_top_moves: int = 10                # top active increases/decreases shown
     weight_history_top_n: int = 8               # holdings in the stacked weight-history chart
     turnover_require_same_depth: bool = True    # mixed depth → skip (vs overlap-restrict)
+    #: Reported-turnover plausibility bound, as a FRACTION (10.0 = 1000%). A
+    #: normalized value above this failed the check and is NOT displayed as a
+    #: number — real fund turnover never approaches this (§3).
+    turnover_implausible_max: float = 10.0
+
+    # --- report presentation -------------------------------------------------
+    #: Fraction of a block's cells that must carry a real value before the block
+    #: renders as a grid. Below this it collapses to one informative line, and a
+    #: block with nothing at all is omitted entirely (§2.1). Guards against the
+    #: "n/a wall" — a full table skeleton filled with dashes.
+    section_min_data_ratio: float = 0.4
+
+    # --- recent news (headlines only; never article text) --------------------
+    enable_news: bool = True                    # off → the section is not built at all
+    news_count: int = 8                         # max headlines shown, newest first
+    news_window_days: int = 30                  # ignore anything older than this
+    news_ttl_minutes: int = 45                  # per-symbol cache lifetime
 
 
 _RAW_KEYS = {
@@ -164,6 +209,17 @@ _RAW_KEYS = {
     "fmp_api_key",
     "fmp_rate_limit",
     "fmp_call_budget",
+    "twelvedata_api_key",
+    "twelvedata_daily_credit_budget",
+    "twelvedata_rate_limit_per_min",
+    "twelvedata_gap_fill",
+    "enable_cross_validation",
+    "crossvalidate_price_tolerance",
+    "crossvalidate_target_tolerance",
+    "show_cross_source_mean",
+    "yahoo_top_holdings_min",
+    "snapshot_min_interval_hours",
+    "history_min_points",
     "signal_weights",
     "enable_momentum",
     "saved_screens",
@@ -212,6 +268,12 @@ _RAW_KEYS = {
     "turnover_top_moves",
     "weight_history_top_n",
     "turnover_require_same_depth",
+    "turnover_implausible_max",
+    "section_min_data_ratio",
+    "enable_news",
+    "news_count",
+    "news_window_days",
+    "news_ttl_minutes",
 }
 
 

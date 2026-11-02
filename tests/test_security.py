@@ -256,13 +256,23 @@ def test_fmp_sanitize_redacts_key_and_encoded_form():
 
 
 def test_key_not_exposed_to_frontend():
-    """api.get_config returns a boolean, never the key (T1)."""
+    """api.get_config returns booleans, never a key (T1) — FMP and Twelve Data."""
     from fund_analyzer.api import Api
     r = Api().get_config()
     flat = str(r)
-    assert "fmp_configured" in flat
-    # no config field named exactly the key, and no long key-shaped value
-    assert "fmp_api_key" not in flat
+    assert "fmp_configured" in flat and "twelvedata_configured" in flat
+    # no config field named exactly a key, and no long key-shaped value
+    assert "fmp_api_key" not in flat and "twelvedata_api_key" not in flat
+
+
+def test_registered_live_secret_redacted_globally():
+    """register_secret (used for the FMP and Twelve Data keys at startup) scrubs a
+    bare key from any log/error, even when it never appeared in apikey= form."""
+    from fund_analyzer import security
+    key = "twelvedata_live_key_9f8e7d6c5b4a01"
+    security.register_secret(key)
+    assert key not in security.redact_secrets(f"bare leak {key} in a message")
+    assert key not in security.redact_secrets(f"url ...&apikey={key} trailing")
 
 
 # --- T1: repo hygiene --------------------------------------------------------

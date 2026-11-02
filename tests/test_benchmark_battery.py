@@ -92,6 +92,38 @@ class TestRegistryBattery:
         assert r.primary != "SPY"            # substituted, never fund-vs-itself
         assert any("tracks its own index" in d for d in r.disclosures)
 
+    def test_qqq_degenerate_structural_flag(self):
+        # The Part 1 root cause, now a policy: QQQ is its own index → the machine
+        # flag fires (not just a disclosure), so consumers suppress structurally.
+        r = resolve("QQQ", {"category": "Large Growth"}, config=cfg())
+        from fund_analyzer.benchmark import FLAG_DEGENERATE
+        assert r.degenerate and FLAG_DEGENERATE in r.flags
+        assert r.primary.upper() != "QQQ" and r.self_index.upper() == "QQQ"
+        assert r.asset_class == "equity"
+
+    @pytest.mark.parametrize("fund", ["QQQ", "SPY", "VOO", "VTI", "IVV"])
+    def test_sp_and_nasdaq_trackers_all_degenerate(self, fund):
+        # Same degeneracy across S&P-500 trackers with DIFFERENT tickers and the
+        # Nasdaq-100 tracker — detected structurally, not by ticker equality.
+        r = resolve(fund, {"category": "Large Blend"}, config=cfg())
+        assert r.degenerate and r.primary.upper() != fund.upper()
+
+    def test_bond_fund_asset_class_and_no_equity_metrics(self):
+        r = resolve("VBTLX", {}, holdings=None, config=cfg())
+        assert r.asset_class == "fixed income"        # not equity (§2.2)
+        assert "UNSUPPORTED_ASSET_CLASS" in r.flags   # equity-only analytics suppressed
+
+    def test_international_fund_states_currency_treatment(self):
+        r = resolve("FISMX", {}, config=cfg())
+        assert r.region == "intl"
+        assert "unhedged" in r.currency_treatment.lower()
+        assert r.currency_mismatch_possible
+
+    def test_us_fund_currency_single(self):
+        r = resolve("VTSAX", {}, config=cfg())
+        assert "single-currency" in r.currency_treatment.lower()
+        assert not r.currency_mismatch_possible
+
 
 # --- inference battery (registry-miss path: category + holdings layers) -------
 

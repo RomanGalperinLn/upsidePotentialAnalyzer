@@ -15,38 +15,21 @@ import numpy as np
 import pandas as pd
 
 from . import analytics as an
+from . import format as fmt
 from . import technicals as tech
 from .benchmark import _SECTOR_NAME_PATTERNS
 import re
 
 # --- formatting ---------------------------------------------------------------
+# Every rendering convention lives in format.py (§2.4). These are aliases, not
+# reimplementations: the four private copies this module used to carry had
+# drifted apart from the ones in stock_eval/stock_checklist/stock_builder.
 
-
-def _pct(v: float | None, places: int = 1, signed: bool = False) -> str:
-    return "n/a" if v is None else f"{v * 100.0:{'+' if signed else ''}.{places}f}%"
-
-
-def _num(v: float | None, places: int = 2) -> str:
-    return "n/a" if v is None else f"{v:.{places}f}"
-
-
-def _mult(v: float | None, places: int = 1) -> str:
-    return "n/a" if v is None else f"{v:.{places}f}×"
-
-
-def _money(v: float | None) -> str:
-    if v is None:
-        return "n/a"
-    a = abs(v)
-    if a >= 1e12:
-        return f"${v / 1e12:.2f}T"
-    if a >= 1e9:
-        return f"${v / 1e9:.2f}B"
-    if a >= 1e6:
-        return f"${v / 1e6:.2f}M"
-    if a >= 100:
-        return f"${v:,.0f}"
-    return f"${v:,.2f}"
+_pct = fmt.pct
+_num = fmt.num
+_mult = fmt.mult
+_money = fmt.money        # aggregates only (market cap, enterprise value)
+_price = fmt.price        # share prices / targets — always two decimals
 
 
 NEGATIVE_MULTIPLE_NOTE = "not meaningful with negative earnings"
@@ -248,17 +231,7 @@ KEY_FIGURES: list[tuple[str, str, str]] = [
 _EARNINGS_MULTIPLES = frozenset({"pe", "forward_pe", "peg", "ev_ebitda"})
 
 
-def _int_str(v: float | None) -> str:
-    if v is None:
-        return "n/a"
-    a = abs(v)
-    if a >= 1e9:
-        return f"{v / 1e9:.2f}B"
-    if a >= 1e6:
-        return f"{v / 1e6:.2f}M"
-    if a >= 1e3:
-        return f"{v / 1e3:.1f}K"
-    return f"{v:.0f}"
+_int_str = fmt.count
 
 
 def build_key_figures(

@@ -74,23 +74,23 @@ const MOCK = {
       rows: rows_ext.map(r => [r.symbol, r.weight, r.price, r.target, r.upside]),
     };
   },
+  // Unified search: a fund/ETF ticker yields the fund analysis (kind:"fund");
+  // any other ticker yields the per-stock report (kind:"stock"). Mirrors the
+  // real start_analyze router so browser-dev exercises the same UI branches.
   async start_analyze(ticker) {
-    const id = ++_mockId;
-    setTimeout(() => { mockPush("analyze", id, { type: "progress", i: 1, n: 2, label: ticker }); }, 60);
-    setTimeout(() => { mockPush("analyze", id, { type: "done", data: this._analysis(ticker) }); }, 220);
-    return { ok: true, task_id: id, channel: "analyze" };
-  },
-  async stock_report(ticker) {
     const id = ++_mockId; const sym = (ticker || "").toUpperCase();
-    const fund = ["SPY", "QQQ", "VTI", "VOO", "IWM"].includes(sym);
-    setTimeout(() => mockPush("stock_report", id, { type: "progress", i: 1, n: 8, label: `Fetching ${sym}` }), 60);
-    setTimeout(() => mockPush("stock_report", id, { type: "done", data: fund
-      ? { redirect: true, to: "fund", ticker: sym, reason: `${sym} is a fund/ETF; showing the fund report instead.` }
-      : { kind: "stock", symbol: sym, degraded: false,
-          html: `<!DOCTYPE html><html><body style="font:14px system-ui;padding:24px">`
-            + `<h1>${sym} — stock report (mock)</h1><p>Transparent evaluation, checklist, peers, `
-            + `fundamentals, technicals, glossary. Descriptive only — not advice or a rating.</p></body></html>` } }), 260);
-    return { ok: true, task_id: id, channel: "stock_report" };
+    const isFund = ["SPY", "QQQ", "VTI", "VOO", "IWM", "ARKK", "VTSAX"].includes(sym);
+    setTimeout(() => { mockPush("analyze", id, { type: "progress", i: 1, n: 2, label: sym }); }, 60);
+    setTimeout(() => {
+      const data = isFund
+        ? { kind: "fund", ...this._analysis(sym) }
+        : { kind: "stock", symbol: sym, degraded: false,
+            html: `<!DOCTYPE html><html><body style="font:14px system-ui;padding:24px">`
+              + `<h1>${sym} — stock report (mock)</h1><p>Identity, transparent evaluation, checklist, `
+              + `peers, fundamentals, technicals, recent headlines, glossary. Descriptive only.</p></body></html>` };
+      mockPush("analyze", id, { type: "done", data });
+    }, 240);
+    return { ok: true, task_id: id, channel: "analyze" };
   },
   async start_stock_export(sym, fmt, path) {
     const id = ++_mockId;
@@ -126,33 +126,6 @@ const MOCK = {
       depth_caveat: null, warnings: [], methodology_note: "mock", source_a: "mock", source_b: "mock",
     } }), 180);
     return { ok: true, task_id: id, channel: "compare" };
-  },
-  async start_signals(ticker) {
-    const id = ++_mockId;
-    const a = this._analysis(ticker);
-    const scores = {}; a.rows_ext.forEach((r, i) => scores[r.symbol] = {
-      symbol: r.symbol, composite: 0.5 - i * 0.1, percentile: 90 - i * 10,
-      weights_used: { analyst: 0.5, insider: 0.5 },
-      components: [{ key: "analyst", score: 0.6, available: true }, { key: "insider", score: 0.4 - i * 0.1, available: true }],
-    });
-    setTimeout(() => mockPush("signals", id, { type: "done", data: {
-      available: true, fund: ticker.toUpperCase(), source: "Mock signals", metered: false,
-      weights: { analyst: 1, insider: 1, institutional: 1, fundamentals: 1, momentum: 1 },
-      rollup: { avg_percentile: 55, n_scored: 8, insider_buying_count: 5, institutional_rising_count: 6, bullish_consensus_count: 7 },
-      scores,
-    } }), 200);
-    return { ok: true, task_id: id, channel: "signals" };
-  },
-  async start_screen(funds) {
-    const id = ++_mockId;
-    setTimeout(() => mockPush("screen", id, { type: "done", data: {
-      available: true, funds: funds.map(f => f.toUpperCase()), universe_size: 40, matched: 3, actual_calls: 0, warnings: [],
-      rows: [
-        { symbol: "NVDA", funds: funds, aggregate_weight: 0.14, upside: 0.45, percentile: 99, insider: 0.9, institutional: 1, sector: "Technology" },
-        { symbol: "AAPL", funds: funds, aggregate_weight: 0.13, upside: 0.05, percentile: 60, insider: 0.1, institutional: 1, sector: "Technology" },
-      ],
-    } }), 200);
-    return { ok: true, task_id: id, channel: "screen" };
   },
   async start_benchmark_debug(ticker) {
     const id = ++_mockId;
@@ -283,7 +256,6 @@ const MOCK = {
   async history_runs() { return { ok: true, data: [
     { ts_utc: "2026-06-01T10:00:00", blended_upside: 0.1, coverage: 0.4, depth_desc: "top 10" },
     { ts_utc: "2026-07-01T10:00:00", blended_upside: 0.15, coverage: 0.45, depth_desc: "top 10" }] }; },
-  async list_screens() { return { ok: true, data: [] }; },
   async get_config() { return { ok: true, data: { theme: "dark", default_window: [1180, 760], fmp_configured: false } }; },
   async glossary() {
     return { ok: true, data: {

@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
+from . import format as fmt
 from .stock_report import StockReportData
 
 CHECKLIST_HEADER = (
@@ -26,29 +27,19 @@ CHECKLIST_HEADER = (
 
 NO_PRIOR_NOTE = "No prior report on record for this symbol — this is the first snapshot."
 
+#: Rendered in the threshold column when the threshold itself is unavailable, so
+#: the row reads as unmeasurable rather than as a broken "> n/a" comparison.
+NOT_MEASURABLE = "no threshold available"
+
 
 # --- formatting ---------------------------------------------------------------
 
 
-def _pct(v: float | None, places: int = 1, signed: bool = False) -> str:
-    return "n/a" if v is None else f"{v * 100.0:{'+' if signed else ''}.{places}f}%"
-
-
-def _money(v: float | None) -> str:
-    if v is None:
-        return "n/a"
-    a = abs(v)
-    if a >= 1e9:
-        return f"${v / 1e9:.2f}B"
-    if a >= 1e6:
-        return f"${v / 1e6:.2f}M"
-    if a >= 100:
-        return f"${v:,.0f}"
-    return f"${v:,.2f}"
-
-
-def _num(v: float | None, places: int = 2) -> str:
-    return "n/a" if v is None else f"{v:.{places}f}"
+# Aliases onto the one formatting module (§2.4).
+_pct = fmt.pct
+_num = fmt.num
+_money = fmt.price      # every money value here is a share price or target
+_ordinal = fmt.ordinal
 
 
 def _int(v: float | None) -> str:
@@ -134,10 +125,18 @@ def evaluate_checklist(
 
     def crit(key, label, value, comparator, threshold, fmt: Callable[[float | None], str],
              source, thr_str=None) -> Criterion:
+        # A criterion whose THRESHOLD is itself unavailable (the 200-day average
+        # on a short history) has nothing to compare against. Blank the
+        # comparator rather than rendering "> n/a", which reads as a broken
+        # comparison instead of as an unmeasurable check (§2.1).
+        rendered_threshold = thr_str if thr_str is not None else fmt(threshold)
+        shown_comparator = comparator if threshold is not None else ""
+        if threshold is None:
+            rendered_threshold = NOT_MEASURABLE
         return Criterion(
             key=key, label=label, value=value, value_str=fmt(value),
-            comparator=comparator, threshold=threshold,
-            threshold_str=(thr_str if thr_str is not None else fmt(threshold)),
+            comparator=shown_comparator, threshold=threshold,
+            threshold_str=rendered_threshold,
             status=_cmp(value, comparator, threshold), source=source,
         )
 
@@ -202,14 +201,6 @@ class ChangeReport:
     note: str = ""
 
 
-def _ordinal(n: int) -> str:
-    if 10 <= n % 100 <= 20:
-        suf = "th"
-    else:
-        suf = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
-    return f"{n}{suf}"
-
-
 def build_change_report(
     current: Mapping[str, Any],
     prior: Mapping[str, Any] | None,
@@ -254,7 +245,7 @@ def build_change_report(
         changes.append(Change(
             "percentile", "Composite percentile",
             f"Composite percentile drifted {_ordinal(round(pperc))} → "
-            f"{_ordinal(round(cperc))} ({cperc - pperc:+.0f} points){since}.",
+            f"{_ordinal(round(cperc))} ({fmt.signed_points(cperc - pperc)} points){since}.",
             prior=pperc, current=cperc, delta=cperc - pperc))
 
     # Consensus mix shift (buys / holds / sells).

@@ -167,6 +167,23 @@ def is_current(channel: str, task_id: int, current: dict[str, int]) -> bool:
 # --- error classification (§2.3) ---------------------------------------------
 
 
+def _caused_by(exc: BaseException, exc_type: type) -> bool:
+    """True if ``exc`` is ``exc_type`` or was raised from one via ``__cause__``.
+
+    ``analyze_fund`` normalizes its domain errors to ``ValueError`` (chaining the
+    original as ``__cause__``), so the unified router must walk the chain to tell
+    a genuine "that's a stock" apart from any other input error.
+    """
+    seen = exc
+    depth = 0
+    while seen is not None and depth < 8:
+        if isinstance(seen, exc_type):
+            return True
+        seen = seen.__cause__
+        depth += 1
+    return False
+
+
 def classify_error(exc: BaseException) -> tuple[str, str]:
     """Return ``(kind, message)`` preserving the distinct prior-version texts."""
     from .core import FundAnalyzerError, NotAFundError
@@ -287,19 +304,49 @@ class Api:
     # -- Analyze -----------------------------------------------------------
 
     def start_analyze(self, ticker: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Analyze a fund (holdings + upside). Channel ``analyze``."""
+        """Unified analysis — one search, fund OR stock. Channel ``analyze``.
+
+        A single ticker box routes on what the ticker *is*: a fund/ETF gets the
+        holdings-upside analysis; an equity gets the per-stock report. The fund
+        path is authoritative for the classification — it raises
+        :class:`NotAFundError` for a non-fund quote type — so we try it first and
+        fall through to the stock report only when it says "that's a stock". The
+        result carries a ``kind`` (``"fund"`` / ``"stock"``) so the UI knows which
+        renderer to use.
+        """
         opts = opts or {}
         from . import engine
+        from .core import NotAFundError
 
         def work(progress):
-            return engine.analyze_fund(
-                ticker,
-                top_n=int(opts.get("top_n", 10)),
-                depth=opts.get("depth"),
-                max_workers=int(opts.get("max_workers", 4)),
-                mode=str(opts.get("mode", "analyst")),
-                progress=progress,
-            )
+            try:
+                data = engine.analyze_fund(
+                    ticker,
+                    top_n=int(opts.get("top_n", 10)),
+                    depth=opts.get("depth"),
+                    max_workers=int(opts.get("max_workers", 4)),
+                    mode=str(opts.get("mode", "analyst")),
+                    progress=progress,
+                )
+                data["kind"] = "fund"
+                return data
+            except Exception as exc:  # noqa: BLE001 — re-raised unless it's a stock
+                if not _caused_by(exc, NotAFundError):
+                    raise
+            # It's an equity: build the per-stock report instead of erroring.
+            from . import paths
+            from .stock_engine import generate_stock_report
+
+            result = generate_stock_report(
+                ticker, history_db=str(paths.history_db_path()), progress=progress)
+            if result.get("kind") == "redirect":  # pragma: no cover - defensive
+                raise ValueError(result.get("reason") or f"could not analyze {ticker}")
+            return {
+                "kind": "stock", "symbol": result["symbol"], "html": result["html"],
+                "report": result.get("report"), "degraded": result.get("degraded", False),
+                "filename_html": result.get("filename_html"),
+                "filename_pdf": result.get("filename_pdf"),
+            }
 
         return self._run("analyze", work)
 
@@ -415,70 +462,13 @@ class Api:
 
         return self._guard(lambda: engine.history_runs(fund))
 
+    def history_segments(self, fund: str) -> dict[str, Any]:
+        """Comparability-segmented history for the chart (§A3). Channel-free getter."""
+        from . import engine
+
+        return self._guard(lambda: engine.history_segments(fund))
+
     # -- Signals -----------------------------------------------------------
-
-    def start_signals(self, ticker: str, opts: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Analyze then score signals for a fund. Channel ``signals``."""
-        opts = opts or {}
-        from . import engine
-
-        def work(progress):
-            analysis = engine.analyze_fund(
-                ticker, top_n=int(opts.get("top_n", 10)), depth=opts.get("depth"),
-            )
-            payload = engine.fetch_signals(
-                analysis,
-                progress=progress,
-                confirm_over_budget=bool(opts.get("confirm", False)),
-            )
-            payload["fund"] = analysis.get("fund")
-            return payload
-
-        return self._run("signals", work)
-
-    # -- Screener ----------------------------------------------------------
-
-    def start_screen(self, funds: list[str], criteria: dict[str, Any] | None = None,
-                     confirm: bool = False) -> dict[str, Any]:
-        """Cross-fund signal screener. Channel ``screen``."""
-        from . import engine
-
-        criteria = criteria or {}
-
-        def work(progress):
-            crit = engine.screen_criteria_from_simple(
-                insider_buying=bool(criteria.get("insider_buying")),
-                inst_rising=bool(criteria.get("inst_rising")),
-                upside_min_pct=criteria.get("upside_min_pct"),
-                percentile_min=criteria.get("percentile_min"),
-            )
-            return engine.run_screen(
-                funds, crit, sort=str(criteria.get("sort", "composite")),
-                confirm_over_budget=confirm, progress=progress,
-            )
-
-        return self._run("screen", work)
-
-    def list_screens(self) -> dict[str, Any]:
-        from . import engine
-
-        return self._guard(lambda: [s for s in engine.get_config().saved_screens if isinstance(s, dict)])
-
-    def save_screen(self, name: str, criteria: dict[str, Any]) -> dict[str, Any]:
-        from . import engine
-        from .core import screen_to_dict
-
-        def do():
-            crit = engine.screen_criteria_from_simple(
-                insider_buying=bool(criteria.get("insider_buying")),
-                inst_rising=bool(criteria.get("inst_rising")),
-                upside_min_pct=criteria.get("upside_min_pct"),
-                percentile_min=criteria.get("percentile_min"),
-            )
-            engine.save_screen(screen_to_dict(name, crit, "all", str(criteria.get("sort", "composite"))))
-            return {"saved": name}
-
-        return self._guard(do)
 
     # -- Report / PDF export (§4) ------------------------------------------
 
@@ -510,27 +500,7 @@ class Api:
 
         return self._run("export", work)
 
-    # -- Per-stock report (§11) --------------------------------------------
-
-    def stock_report(self, ticker: str) -> dict[str, Any]:
-        """Build the per-stock report; stream progress and return its HTML.
-
-        Channel ``stock_report``. A fund/ETF ticker returns ``{redirect: True,
-        to: 'fund', ticker}`` so the frontend can switch to the fund report.
-        """
-        from . import paths
-        from .stock_engine import generate_stock_report
-
-        def work(progress):
-            outcome = generate_stock_report(
-                ticker, progress=progress, history_db=str(paths.history_db_path()))
-            if outcome.get("kind") == "redirect":
-                return {"redirect": True, "to": outcome.get("to"),
-                        "ticker": outcome.get("ticker"), "reason": outcome.get("reason")}
-            return {"kind": "stock", "symbol": outcome["symbol"], "html": outcome["html"],
-                    "degraded": outcome.get("degraded", False), "report": outcome["report"]}
-
-        return self._run("stock_report", work)
+    # -- Per-stock report export (§11) — building is folded into start_analyze -
 
     def start_stock_export(self, ticker: str, fmt: str, out_path: str) -> dict[str, Any]:
         """Write the per-stock report to HTML and/or PDF. Channel ``export``."""
@@ -594,6 +564,8 @@ class Api:
         return self._guard(do)
 
     def get_config(self) -> dict[str, Any]:
+        import os
+
         from .config import load_config
 
         def do():
@@ -602,6 +574,9 @@ class Api:
                 "theme": _ui_get(cfg, "theme", "dark"),
                 "default_window": _ui_get(cfg, "default_window", [1180, 760]),
                 "fmp_configured": bool(cfg.fmp_api_key),
+                "twelvedata_configured": bool(
+                    getattr(cfg, "twelvedata_api_key", "")
+                    or os.getenv("TWELVEDATA_API_KEY", "")),
                 "signals_provider": cfg.signals_provider,
                 "pdf_engine": cfg.pdf_engine,
             }

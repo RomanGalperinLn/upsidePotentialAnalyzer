@@ -168,3 +168,86 @@ def test_api_glossary_bridge_returns_all_terms():
     assert set(r["data"]) == set(gl.GLOSSARY)          # single source, no subset/drift
     assert r["data"]["beta"]["term"] == "Beta"
     assert "definition" in r["data"]["beta"]
+
+
+# --- fund-report glossary (§10, fund side) -----------------------------------
+
+def _fund_report_data():
+    """A representative computed fund-report dict, enough to exercise the
+    fund term-collector across dashboard / risk / attribution / turnover."""
+    class _Reg:
+        beta, r_squared, alpha_annual = 1.22, 0.88, 0.014
+
+    class _Risk:
+        volatility, max_drawdown, tracking_error = 0.215, -0.35, 0.083
+        sharpe, sortino, information_ratio = 0.54, 0.55, 0.39
+        up_capture, down_capture = 1.28, 1.28
+        var_historical_95, var_historical_99, var_normal_95 = 0.037, 0.049, 0.039
+
+    return {
+        "primary_benchmark": "VTI",
+        "analysis": {"blended_upside": 0.369, "coverage": 0.45,
+                     "effective_n": 9.0, "hhi": 0.0225},
+        "conclusion_metrics": {"dispersion_label": "wide"},
+        "regressions": {"VTI": _Reg()},
+        "risk": {"VTI": _Risk()},
+        "returns": [{"window": "1Y", "active": {"VTI": 0.035}}],
+        "charts": {"performance": "iVBOR"},
+        "attribution": {"top_contributors": [{"symbol": "MU", "contribution": 0.4}]},
+        "active": {"active_share": 0.42, "suppressed": False, "fund_expense": 0.0018},
+        "bubble_map": {"points": []},
+        "quality_matrix": {"available": True},
+        "turnover": {"reported_ratio": 0.0, "dashboard_line": "…",
+                     "latest": {"interval_label": "…"}},
+    }
+
+
+def test_fund_report_glossary_two_way_sync():
+    """Every marked fund term has a definition, and the marked set is exactly
+    the fund-metric terms the report renders (no drift, no orphans)."""
+    c = gl.TermCollector()
+    gl.register_fund_report_terms(c, _fund_report_data())
+    known, missing = gl.build_glossary(c.terms)
+    assert missing == []
+    assert {e.key for e in known} == c.terms
+    # the fund-specific metrics all appear
+    for key in ("upside", "coverage", "beta", "r_squared", "alpha", "volatility",
+                "drawdown", "tracking_error", "sharpe", "sortino", "information_ratio",
+                "capture", "value_at_risk", "active_return", "effective_n", "hhi",
+                "active_share", "expense_ratio", "contribution", "correlation",
+                "composite", "turnover", "weight_drift"):
+        assert key in c.terms, key
+
+
+def test_fund_glossary_absent_metrics_not_defined():
+    """A minimal report (no risk table, no attribution, no turnover) must not
+    define those terms — the page mirrors what actually rendered."""
+    c = gl.TermCollector()
+    gl.register_fund_report_terms(c, {
+        "primary_benchmark": "VTI",
+        "analysis": {"blended_upside": 0.1, "coverage": 0.5},
+        "regressions": {}, "risk": {}, "returns": [], "charts": {},
+    })
+    for absent in ("sharpe", "sortino", "value_at_risk", "capture", "contribution",
+                   "turnover", "active_share", "expense_ratio"):
+        assert absent not in c.terms, absent
+
+
+def test_fund_report_renders_glossary_section():
+    """The rendered fund HTML carries a Glossary section whose data-term markers
+    pair one-to-one with the computed glossary entries."""
+    import re
+    from fund_analyzer.report import builder as fb
+
+    data = _fund_report_data()
+    data.update(fund="QQQ", generated_at="2026-07-30")
+    # drive the real collector the way compute_report does
+    collector = gl.TermCollector()
+    gl.register_fund_report_terms(collector, data)
+    built, _ = gl.build_glossary(collector.terms)
+    data["glossary"] = [{"key": e.key, "term": e.term, "definition": e.definition} for e in built]
+
+    html = "".join(fb._render_glossary(data))
+    assert "id='glossary'" in html
+    markers = set(re.findall(r"data-term='([^']+)'", html))
+    assert markers == {e["key"] for e in data["glossary"]}

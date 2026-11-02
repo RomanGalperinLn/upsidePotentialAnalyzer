@@ -123,7 +123,9 @@ def test_target_delta_dollar_and_percent():
     cur = sc.snapshot_from_data(_data(target=228.0), ch)
     report = sc.build_change_report(cur, prior)
     tgt = next(c for c in report.changes if c.key == "target")
-    assert "$210 → $228" in tgt.text
+    # Prices carry two decimals everywhere (format.price, §2.4): the old
+    # magnitude-dependent form rendered "$96.09" and "$151" in the same row.
+    assert "$210.00 → $228.00" in tgt.text
     assert "+8.6%" in tgt.text and "2024-03-31" in tgt.text
     assert tgt.delta == pytest.approx(18.0)
 

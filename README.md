@@ -198,22 +198,26 @@ pip install -r requirements.txt   # includes pywebview + matplotlib
 python fund_webview.py
 ```
 
-Six-tab layout, all fed by the unchanged engine:
+Four-tab layout, all fed by the unchanged engine:
 
-- **Analyze** — blended upside with coverage and concentration context, a
-  sortable holdings table, and a live upside chart with dispersion whiskers.
-  The **Mode** selector switches between analyst / valuation / implied-move
-  (client-side when the data is already loaded). **Report** / **PDF** export
-  through a native save dialog.
+- **Analyze** — one search box for *any* ticker. The engine routes on what the
+  ticker is: a fund/ETF gets the blended-upside analysis (coverage +
+  concentration context, sortable holdings table, live upside chart with
+  dispersion whiskers, Mode selector for analyst / valuation / implied-move, and
+  Report / PDF export); an equity gets its per-stock report embedded inline
+  (identity, transparent non-rating evaluation, checklist, peers, fundamentals,
+  technicals, recent headlines), with its own HTML/PDF export. There is no
+  separate stock entry point — the same box does both.
 - **Compare** — weighted overlap of two funds, shared-holding table + chart.
 - **History** — the blended-upside time series for any previously analyzed fund.
-- **Signals** — per-holding conviction (analyst / insider / institutional),
-  FMP when configured, else the free Yahoo source.
-- **Screener** — high-conviction names across one or more funds; click a column
-  header to re-sort; over-budget FMP runs ask to confirm.
-- Simulation is **out of scope** — no simulation engine exists (the "engine
-  stays untouched" invariant means the UI never fabricates analytics), so no
-  tab is shown for it.
+- **Portfolio** — mean-variance analysis / efficient frontier / CAPM betas from
+  an uploaded holdings CSV.
+
+The previous standalone **Signals** and **Screener** tabs were removed to keep
+the entry point to a single search. The signal engine itself is unchanged — it
+still powers the composite score inside both the fund analysis and the per-stock
+evaluation; it simply no longer has its own screen. (The `screen` and `signals`
+CLI subcommands remain for scripted use.)
 
 ### How the UI talks to the engine (the bridge)
 
@@ -305,7 +309,9 @@ prediction of returns. Signals are lagged (insider/13F filings) and reflect
 past positioning."* TipRanks-partnership fields from FMP are labeled as
 sourced; we never invent analyst accuracy numbers.
 
-**Signals** (Analyze tab → "Signals ▸" → Fetch): analyst consensus
+**Signals** (engine layer — no longer a UI tab; still power the composite score
+in fund and stock analysis, and available via the `signals` CLI subcommand):
+analyst consensus
 (buy/hold/sell mix + target upside), insider Form-4 activity (noisy, lightly
 weighted), institutional 13F QoQ direction (quarterly, ~45-day lag, as-of
 shown), fundamentals ranked within the fund's own holdings, and optional
@@ -316,8 +322,8 @@ automatic and preserves old runs). FMP is also selectable as a **targets
 provider** (`"targets_providers": ["fmp", "yahoo"]`) — listing both enables a
 `‡` flag when the two sources' consensus targets diverge >10% of price.
 
-**Screener** (Screener tab, or CLI): screens the deduped union of *your
-funds'* holdings with fund-membership context:
+**Screener** (CLI `screen` subcommand — the UI tab was removed): screens the
+deduped union of *your funds'* holdings with fund-membership context:
 
 ```bash
 python -m fund_analyzer screen --funds QQQ VUG --insider-buying \
@@ -342,6 +348,26 @@ plan-gated endpoints disable themselves gracefully at runtime.
 available), `enable_momentum` (bool), `signal_ttls_hours`
 (grades/insider/institutional/fundamentals), `saved_screens`
 (`[{name, match: all|any, sort, criteria: [{field, op, value, include_na}]}]`).
+
+**API keys via environment (preferred for anything shared):** the app reads
+`FMP_API_KEY` and `TWELVEDATA_API_KEY` from the environment (config-file values
+win if both are set). Keys are never logged, never written into a report or API
+response, and never bundled into frontend/desktop assets.
+
+**Twelve Data (cross-validation + gap-fill only — never primary).** An optional
+second market-data source used to (a) *gap-fill* prices where FMP/Yahoo return
+nothing and (b) *cross-validate* a few high-impact figures (current price,
+benchmark history) so a disagreement is **flagged**, never averaged or silently
+substituted. Get a free key at <https://twelvedata.com/> and set
+`TWELVEDATA_API_KEY` (or `twelvedata_api_key` in config). Its free tier is
+credit-metered — **verify the current limits at <https://twelvedata.com/pricing>**
+and set them in config (defaults reflect the published free tier): keys
+`twelvedata_daily_credit_budget` (800 credits/day), `twelvedata_rate_limit_per_min`
+(8), `twelvedata_gap_fill` (true), `enable_cross_validation` (true, single
+fund/stock only — never bulk), `crossvalidate_price_tolerance` (0.01),
+`crossvalidate_target_tolerance` (0.10). Twelve Data is **not** used for fund
+holdings, 13F/insider, news, or analyst price targets (wrong tool); absence or
+budget exhaustion changes only the confidence-line flag, never a reported number.
 
 ## v4: Full research report
 
@@ -970,6 +996,106 @@ fund "over-trading" or "churning".
 
 **Eventual upgrade path (non-goal here):** true quarterly history via SEC N-PORT
 parsing — out of scope, as in prior specs.
+
+## Stock-report presentation & recent headlines (v11)
+
+Two changes to the per-stock report: how it presents what it already computed,
+and one new, deliberately narrow data feature. The analytics are unchanged.
+
+### Page-1 hierarchy
+
+The first page now answers, in order: what this company is (identity header with
+a styled monogram when no logo is available), what it costs (**price** and the
+close-to-close **day move**, dated to the close it came from), what analysts
+think (**target**, **upside**, **coverage count**), what changed since the last
+run, and a **confidence line**. The standing disclaimer follows that band rather
+than preceding it — it is still on page 1 and still verbatim, but it no longer
+pushes every fact below a hundred words of boilerplate.
+
+The confidence line is the stock counterpart of the fund report's
+(`data_quality.assess_stock`): analyst coverage, how much of the fundamentals
+table the provider actually disclosed, how many comparable peers backed the
+medians, and whether the benchmark explains the security's moves at all. It
+states facts, never a grade, and is styled as a designed element with a warning
+treatment when any fact is weak.
+
+### No n/a walls
+
+A block whose cells are mostly empty no longer renders its skeleton full of
+dashes. `report/collapse.py` counts what is present and returns one of three
+verdicts:
+
+* **render** — enough data, draw it normally;
+* **collapse** — a minority present: replace the grid with **one line that still
+  carries the facts that exist** ("the provider supplies 4 of 23 key figures, so
+  the table is replaced by the figures that exist: Market cap $1.18B · Net margin
+  5.8% · …");
+* **omit** — nothing at all: drop the block and leave a single note.
+
+The same rule collapses the peer table ("Only 1 peer with comparable data; 2 of
+14 cells populated"), drops empty relationship cards, suppresses `n/a (n=0)`
+medians, and blanks a checklist comparator whose threshold is itself unavailable
+(the old renderer printed `> n/a`). Degraded mode reads as designed rather than
+broken.
+
+### One formatting module, one chart language
+
+`fund_analyzer/format.py` is now the only place a number becomes text.
+Previously `_pct`/`_num`/`_mult`/`_money` were copy-pasted into four modules and
+had drifted — the checklist's copy rendered a $3.28T market cap as `$3280.00B`.
+Conventions are fixed per *metric type*: prices always carry two decimals so a
+column aligns on its point, aggregates compact to `$3.28T`, percents are signed
+where signs matter, and every negative uses the typographic minus with the sign
+outside the currency symbol (`−$5.70M`, not `$-5.70M`). Missing is always `n/a`,
+never `0`.
+
+`report/chartstyle.py` holds the palette, the type scale and the figure
+plumbing; `report/charts.py` draws through it. Every figure carries a title and
+a **subtitle band** naming its source, window and as-of — previously the source
+sat in a 6.5pt figure footer that scaled down to roughly 5pt on paper.
+
+### PDF pagination
+
+The document now has **no forced page breaks**; every break is decided by what
+fits. Headings are bound to the figure beneath them so an `<h2>` cannot be
+stranded at the foot of a page, charts are height-capped so two or three share a
+page instead of each claiming most of one, and the `@page` rule supplies a
+running header (security name and ticker) and `Page N of M` on every page.
+
+### Recent headlines (third-party)
+
+A headlines section in the stock report and the holding-detail view — **not** in
+the fund report.
+
+**What is displayed:** the headline verbatim, the publisher's name, the
+publication timestamp, and a link to the publisher's page. That is the entire
+feature. No article text is reproduced, no provider summary is carried (the safe
+amount is zero, and zero is a rule a test can enforce), and no article page is
+ever fetched or scraped — only the provider's index endpoint is called. The
+section adds **no interpretation**: no sentiment, no scoring, no causal
+narration, and no selection beyond recency. It is labeled "Recent headlines
+(third-party)" and shows the fetch time.
+
+**Sources:** FMP stock-news → yfinance `.news` → an explicit "unavailable" line.
+Items are filtered to the configured window, de-duplicated by link (ignoring
+tracking parameters) and by near-identical title, ordered newest-first and
+capped. Undated items are kept and sort last — an undated headline cannot be
+proven stale, and dropping it silently would hide a story the provider returned.
+
+**Self-containment.** The report still loads nothing from the network: zero
+external `img`/`script`/`link` sources and no CSS `url()`, anywhere. The one
+permitted external reference is a *navigational* `<a href>` **inside the news
+block**, carrying `rel="noopener noreferrer"`. `report.pdf.assert_offline`
+enforces both directions — no loaded resource anywhere, and no external anchor
+outside the news block. The links survive into the PDF as clickable annotations.
+
+**Determinism.** News is genuinely time-varying, so a report bakes in the
+headlines as of its generation time and shows that time. The determinism test
+runs with a fixture news provider and still requires byte-equality modulo the
+timestamp; everything outside this one section remains reproducible.
+
+**Config keys:** `section_min_data_ratio` (0.4), `enable_news` (true),
+`news_count` (8), `news_window_days` (30), `news_ttl_minutes` (45).
 
 ## Building the Windows app
 

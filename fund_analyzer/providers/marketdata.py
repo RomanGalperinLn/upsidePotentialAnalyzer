@@ -157,6 +157,24 @@ class MarketDataProvider:
                 family=info.get("fundFamily"),
                 currency=info.get("currency"),
             )
+            # Company identity fields (sector/industry/exchange/description/…).
+            # These already live in the ``assetProfile`` module of the .info call
+            # above — extracting them costs nothing extra and lets the stock
+            # report render a real identity when no FMP profile is configured
+            # (without them the header fell back to the bare ticker). None for a
+            # fund/ETF, which simply has no such fields.
+            data.update(
+                sector=info.get("sector"),
+                industry=info.get("industry"),
+                exchange=info.get("fullExchangeName") or info.get("exchange"),
+                country=info.get("country"),
+                website=info.get("website"),
+                description=info.get("longBusinessSummary"),
+                market_cap=_num(info.get("marketCap")),
+                beta=_num(info.get("beta")),
+                avg_volume=_num(info.get("averageVolume")),
+                shares_outstanding=_num(info.get("sharesOutstanding")),
+            )
             try:
                 funds = ticker.funds_data
                 overview = getattr(funds, "fund_overview", None) or {}
@@ -180,13 +198,23 @@ class MarketDataProvider:
                     }
                 data["expense_ratio"] = _expense_ratio(funds)
                 # Reported annual turnover ratio (Tier 1): fund_operations row,
-                # falling back to the .info field. A fraction (0.25 = 25%);
-                # None (never 0) when the fund does not disclose it.
+                # falling back to the .info field. yfinance's CONVENTION for this
+                # field is a FRACTION (0.25 = 25%); it is occasionally delivered
+                # already as a percent (48.97) — the units bug — which is
+                # recovered + plausibility-checked in turnover.interpret_reported_
+                # turnover, NOT here (the config threshold lives in that layer).
+                # The value is passed through raw so that layer sees the source
+                # magnitude. None (never 0) when the fund does not disclose it.
                 data["turnover_ratio"] = _operations_row(funds, "turnover")
             except Exception:  # noqa: BLE001 — meta is descriptive, not critical
                 log.debug("funds_data unavailable for %s", fund, exc_info=True)
             if data.get("turnover_ratio") is None:
                 data["turnover_ratio"] = _num(info.get("annualHoldingsTurnover"))
+            # Fiscal as-of for the reported turnover (§4): it is an annual,
+            # fiscal-year figure. yfinance discloses the fiscal-year-end only via
+            # .info['lastFiscalYearEnd'] (a UTC epoch), and not for every fund —
+            # left None when absent (the renderer says so; never fabricated).
+            data["turnover_as_of"] = _epoch_to_date(info.get("lastFiscalYearEnd"))
         except Exception:
             log.debug("fund meta fetch failed for %s", fund, exc_info=True)
             return None
@@ -197,6 +225,19 @@ class MarketDataProvider:
 def _expense_ratio(funds_data: Any) -> float | None:
     """Annual expense ratio from ``fund_operations`` (fund column, as a fraction)."""
     return _operations_row(funds_data, "expense ratio")
+
+
+def _epoch_to_date(value: Any) -> str | None:
+    """A UTC epoch seconds value → ``YYYY-MM-DD``, or None."""
+    n = _num(value)
+    if n is None or n <= 0:
+        return None
+    try:
+        import datetime as _dt
+
+        return _dt.datetime.fromtimestamp(n, _dt.timezone.utc).date().isoformat()
+    except (OverflowError, OSError, ValueError):  # pragma: no cover
+        return None
 
 
 def _operations_row(funds_data: Any, needle: str) -> float | None:

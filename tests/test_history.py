@@ -220,7 +220,10 @@ class TestSnapshotAndDelta:
         assert delta["prev_blended"] == pytest.approx(0.10)
         assert delta["target_effect"] == pytest.approx(0.10)
         assert "driver" in delta
-        assert len(history.runs_for_fund(db, "QQQ")) == 2
+        # §A2: two same-basis runs banked seconds apart COALESCE — the delta is
+        # still computed (against the prior snapshot, before it is updated in
+        # place), but only one current snapshot remains rather than two.
+        assert len(history.runs_for_fund(db, "QQQ")) == 1
 
     def test_history_failure_never_breaks_analysis(self, tmp_path):
         blocked = tmp_path / "f"

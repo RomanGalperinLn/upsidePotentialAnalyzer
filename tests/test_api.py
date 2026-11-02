@@ -201,19 +201,51 @@ class TestAsyncBridge:
         assert [p["i"] for p in progress] == [1, 2, 3]
 
     def test_engine_error_becomes_structured_push(self, api, monkeypatch):
-        from fund_analyzer.core import NotAFundError
-
+        # A genuine input error (not a not-a-fund) still surfaces as an error push.
         def boom(*a, **k):
-            raise NotAFundError("'AAPL' is a stock, not a fund.")
+            raise ValueError("Enter a ticker, not a fund name.")
 
         monkeypatch.setattr("fund_analyzer.engine.analyze_fund", boom)
         cap = Capture()
         api.set_evaluate_js(cap)
-        api.start_analyze("AAPL")
+        api.start_analyze("some name")
         assert cap.done.wait(timeout=5)
         last = cap.messages[-1]
-        assert last["type"] == "error" and last["kind"] == "not_a_fund"
-        assert "is a stock" in last["error"]
+        assert last["type"] == "error" and last["kind"] == "input"
+        assert "not a fund name" in last["error"]
+
+    def test_stock_ticker_routes_to_the_stock_report(self, api, monkeypatch):
+        # The unified search: a non-fund ticker is NOT an error — analyze_fund
+        # raises NotAFundError and the router falls through to the stock report.
+        from fund_analyzer.core import NotAFundError
+
+        def not_a_fund(*a, **k):
+            raise NotAFundError("'AAPL' is a stock, not a fund.")
+
+        def fake_stock(ticker, **k):
+            return {"kind": "stock", "symbol": ticker.upper(), "html": "<h1>AAPL</h1>",
+                    "report": {"symbol": ticker.upper()}, "degraded": True,
+                    "filename_html": "AAPL_x.html", "filename_pdf": "AAPL_x.pdf"}
+
+        monkeypatch.setattr("fund_analyzer.engine.analyze_fund", not_a_fund)
+        monkeypatch.setattr("fund_analyzer.stock_engine.generate_stock_report", fake_stock)
+        cap = Capture()
+        api.set_evaluate_js(cap)
+        api.start_analyze("AAPL")
+        assert cap.done.wait(timeout=5)
+        done = cap.messages[-1]
+        assert done["type"] == "done"
+        assert done["data"]["kind"] == "stock" and done["data"]["symbol"] == "AAPL"
+        assert done["data"]["html"] == "<h1>AAPL</h1>"
+
+    def test_fund_ticker_is_tagged_kind_fund(self, api, monkeypatch):
+        monkeypatch.setattr("fund_analyzer.engine.analyze_fund",
+                            lambda *a, **k: {"fund": "QQQ", "rows_ext": []})
+        cap = Capture()
+        api.set_evaluate_js(cap)
+        api.start_analyze("QQQ")
+        assert cap.done.wait(timeout=5)
+        assert cap.messages[-1]["data"]["kind"] == "fund"
 
     def test_superseded_run_result_dropped(self, api, monkeypatch):
         # A slow first run must not push its result after a newer run started.

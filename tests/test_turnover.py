@@ -455,3 +455,92 @@ def test_cli_dispatch_monkeypatched(monkeypatch, capsys):
     rc = m._turnover_main(["QQQ"])
     assert rc == 0
     assert "populates as you analyze" in capsys.readouterr().out
+
+
+# --- reported-turnover UNITS bug + implausibility guard (§6) ------------------
+
+import pytest as _pytest
+
+
+class TestReportedTurnoverUnits:
+    @_pytest.mark.parametrize("raw,expected_pct", [
+        (0.4897, 48.97),          # fraction → 48.97%
+        (48.97, 48.97),           # already-percent → recovered → 48.97% (NOT 4897%)
+        ("48.97%", 48.97),        # string with %
+        ("0.4897", 48.97),        # bare-number string (fraction)
+        (0.29, 29.0),             # FCNTX
+        (4.97, 497.0),            # PTTRX 497% — legit high fraction, untouched
+        (6.74, 674.0),            # PIMIX 674% — legit, untouched
+    ])
+    def test_normalization_table(self, raw, expected_pct):
+        r = tn.interpret_reported_turnover(raw)
+        assert r.ratio is not None
+        assert r.ratio * 100 == _pytest.approx(expected_pct, abs=0.01)
+
+    @_pytest.mark.parametrize("raw", [None, "", "n/a", -0.3, "-5%", 0.0, "0", "0%"])
+    def test_missing_or_invalid_is_not_reported_never_zero(self, raw):
+        # A bare 0.0 is the provider's missing-value default, not a real datum
+        # (§D9): no fund truly has zero turnover, so it reads "not reported" and
+        # the plain-language "no reported trading" sentence must not render.
+        r = tn.interpret_reported_turnover(raw)
+        assert r.ratio is None and r.read == tn.NOT_REPORTED and not r.suspect
+        assert "no reported trading" not in r.read
+
+    def test_the_4897_regression(self):
+        """The exact reported bug: raw 48.97 must render ~49%, NEVER 4897%."""
+        blk = tn.assemble_turnover_block(reported_ratio=48.97, reported_as_of="2024-12-31",
+                                         intervals=[], n_snapshots=0, min_interval_days=20).to_dict()
+        assert "4897" not in blk["reported_read"]
+        assert "times per year" not in blk["reported_read"]
+        assert blk["reported_ratio"] == _pytest.approx(0.4897, abs=1e-4)
+        assert "49%" in blk["reported_read"]
+        assert blk["reported_suspect"] is False
+
+    def test_guard_suppresses_impossible_value(self):
+        """A value impossible even after one ÷100 recovery → not displayed."""
+        blk = tn.assemble_turnover_block(reported_ratio=5000.0, reported_as_of="2024-12-31",
+                                         intervals=[], n_snapshots=0, min_interval_days=20).to_dict()
+        assert blk["reported_suspect"] is True
+        assert blk["reported_ratio"] is None
+        assert blk["reported_read"] == tn.SUSPECT_READ
+        assert "times per year" not in blk["reported_read"] and "%" not in blk["reported_read"]
+
+    def test_config_threshold_respected(self):
+        # 700 → one ÷100 recovery → 7.0 (700%). At the default 10.0 bound it
+        # displays; a tighter 5.0 bound leaves 7.0 still implausible → suppressed.
+        assert tn.interpret_reported_turnover(700.0).ratio == _pytest.approx(7.0)
+        r = tn.interpret_reported_turnover(700.0, implausible_max=5.0)
+        assert r.suspect is True and r.ratio is None
+
+    def test_soft_band_flags_but_displays(self):
+        r = tn.interpret_reported_turnover(6.74)          # 674%, in [500%,1000%]
+        assert r.ratio == _pytest.approx(6.74) and r.soft_flag is True and not r.suspect
+
+    def test_sentence_gating(self):
+        # guard trips → no plain-language "times per year"/"of the portfolio" line
+        for raw in (5000.0, None):
+            blk = tn.assemble_turnover_block(reported_ratio=raw, reported_as_of=None,
+                                             intervals=[], n_snapshots=0, min_interval_days=20)
+            assert "times per year" not in blk.reported_read
+            assert "of the portfolio" not in blk.reported_read
+
+    def test_asof_note_present_and_honest(self):
+        assert tn.reported_asof_note("2024-12-31") == "fiscal year ending 2024-12-31"
+        assert "not disclosed" in tn.reported_asof_note(None)
+        # dashboard line carries the fiscal note when a value shows
+        blk = tn.assemble_turnover_block(reported_ratio=0.4897, reported_as_of="2024-12-31",
+                                         intervals=[], n_snapshots=0, min_interval_days=20)
+        assert "fiscal year ending 2024-12-31" in blk.dashboard_line
+
+    def test_suspect_flag_in_data_quality_line(self):
+        from fund_analyzer import data_quality as dq
+        analysis = {"rows_ext": [1] * 5, "coverage": 0.9, "holdings_full": True,
+                    "holdings_as_of": "2026-06-01"}
+        turnover = {"reported_suspect": True}
+        line = dq.assess(analysis, turnover=turnover).line
+        assert "failed a plausibility check" in line
+
+    def test_determinism(self):
+        f = lambda: tn.assemble_turnover_block(reported_ratio=48.97, reported_as_of="2024-12-31",
+                                               intervals=[], n_snapshots=0, min_interval_days=20).to_dict()
+        assert f() == f()
