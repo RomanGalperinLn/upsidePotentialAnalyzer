@@ -10,7 +10,7 @@
 # is not reachable via user input. Tracked by the pip-audit CI gate (which
 # ignores exactly this advisory) and Dependabot, so the eventual yfinance bump
 # that allows curl_cffi>=0.15 is surfaced automatically. See SECURITY.md.
-yfinance==1.2.0
+yfinance==1.7.0
 
 # --- Web UI (pywebview, primary) --------------------------------------------
 # Hosts ui/web/ in the OS webview: Edge WebView2 on Windows, WKWebView on
