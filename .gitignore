@@ -17,3 +17,6 @@ config.json
 secrets.json
 *.key
 *.pem
+
+# Claude Code: personal permissions (shared config is .claude/settings.json)
+.claude/settings.local.json
