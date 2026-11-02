@@ -45,5 +45,6 @@ jobs:
           # Created automatically by /install-github-app (Claude Pro/Max subscription).
           # If you use an API key instead, swap for: anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          show_full_output: true   # TEMP: diagnosing first-run failure
           claude_args: >-
             --allowedTools "Bash(python -m pytest:*),Bash(node --test:*),Bash(python -m py_compile:*),Bash(git:*),Bash(gh pr:*),Bash(gh issue:*)"
