@@ -26,7 +26,7 @@ customtkinter==6.0.0   # themed widgets (ships JSON theme data — see the spec)
 matplotlib>=3.8,<4        # embedded chart via TkAgg; also renders report/export PNGs
 
 # --- v2: issuer full-holdings files ------------------------------------------
-openpyxl>=3.1,<4          # SSGA/SPDR publish holdings as XLSX (also in the spec)
+openpyxl>=3.1.5,<4          # SSGA/SPDR publish holdings as XLSX (also in the spec)
 
 # --- v6: portfolio analysis (Markowitz/CAPM) ---------------------------------
 # numpy/pandas arrive with matplotlib/yfinance but the portfolio math uses them
