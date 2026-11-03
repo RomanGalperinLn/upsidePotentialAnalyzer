@@ -23,3 +23,6 @@ secrets.json
 
 # static website build output (tools/build_site.py)
 _site/
+
+# Playwright MCP screenshots/snapshots
+.playwright-mcp/

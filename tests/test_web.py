@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from fund_analyzer.report.narrative import check_compliance
 from fund_analyzer.report.text import DISCLAIMER
 from fund_analyzer.web import pages
-from fund_analyzer.web.app import create_app
+from fund_analyzer.web.app import _dress_report, create_app
 from fund_analyzer.web.builder import BuildResult
 from fund_analyzer.web.service import Limits, ReportService
 
@@ -28,7 +28,8 @@ class FakeBuilder:
         if ticker in self.fail:
             return BuildResult(False, 0.01, "no data")
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(f"<html><head><title>{ticker}</title></head><body><h1>{kind} {ticker} report</h1></body></html>")
+        target.write_text(f"<html><head><title>{ticker}</title></head><body><style>h1{{color:red}}</style>"
+                          f"<h1>{kind} {ticker} report</h1></body></html>")
         return BuildResult(True, 0.01)
 
 
@@ -67,7 +68,8 @@ def test_site_chrome_passes_banned_phrase_filter(tmp_path, path):
 
 def test_generated_pages_pass_banned_phrase_filter():
     for text in (pages.building("fund", "QQQ", 12), pages.not_built("stock", "ZZZZ"),
-                 pages.message("Please slow down", "Try again in a minute."), pages.report_bar("fund", "QQQ")):
+                 pages.message("Please slow down", "Try again in a minute."), pages.report_bar("fund", "QQQ"),
+                 pages.report_head("fund", "QQQ"), pages.report_head("stock", "AAPL")):
         assert visible(text) == []
 
 
@@ -112,6 +114,45 @@ def test_first_visit_builds_then_serves_report_with_bar(tmp_path):
     assert pages.SITE_NAME in r.text                      # injected bar: way home + disclaimer
     assert r.text.index("Not investment advice") < r.text.index("fund QQQ report")
     assert b.calls == [("fund", "QQQ")]
+
+
+def test_served_report_gets_preview_tags_and_site_css_last(tmp_path):
+    svc, c = make(tmp_path)
+    c.get("/fund/QQQ"); settle(svc)
+    text = c.get("/fund/QQQ").text
+    assert 'property="og:title" content="QQQ fund report' in text
+    assert text.index("og:title") < text.index("</head>")
+    assert text.index("h1{color:red}") < text.index(".fa-bar{") < text.index("</body>")  # wins over report CSS
+    assert 'name="kind" value="fund"' in text                       # bar search stays on the same kind
+
+
+def test_report_css_rules_that_must_not_regress():
+    css = pages.REPORT_CSS
+    assert "@media screen and (max-width:760px)" in css             # never on paper: print would lose columns
+    assert "(max-width:760px)" not in css.replace("@media screen and (max-width:760px)", "")
+    assert "position:sticky" not in css.split("@media")[0]          # a sticky bar hides report headers and anchors
+    assert ":not(.group)" in css                                    # group headers are wider than a phone
+    assert " inherit;" not in css.replace("font-family:inherit;", "")  # inherit isn't valid inside a shorthand
+
+
+@pytest.mark.parametrize("filler", ["", "Türkiye İş Bankası " * 12])
+def test_dress_report_places_everything_correctly_with_unicode(filler):
+    # "İ".lower() is two characters, which must not shift the insertion points.
+    raw = f"<html><head><title>x</title></head><body class='a'><p>{filler}</p></body></html>"
+    out = _dress_report(raw, "fund", "QQQ")
+    assert out.endswith("</style></body></html>")
+    assert "<body class='a'><header" in out and "<head><meta" in out
+
+
+def test_dress_report_survives_fragments():
+    assert "fa-bar" in _dress_report("<p>no document tags</p>", "stock", "AAPL")
+
+
+def test_failed_search_keeps_what_the_visitor_typed(tmp_path):
+    _, c = make(tmp_path)
+    r = c.get("/go", params={"q": "bad;x", "kind": "stock"})
+    assert r.status_code == 400 and 'value="bad;x"' in r.text
+    assert 'value="stock" checked' in r.text
 
 
 def test_cached_report_is_not_rebuilt(tmp_path):

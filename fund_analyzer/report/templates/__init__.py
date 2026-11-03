@@ -46,7 +46,7 @@ h3 { font-size: 15px; margin: 20px 0 8px; color: var(--accent); }
         padding: 8px 12px; margin: 8px 0; font-size: 12.5px; }
 .caveat { color: var(--muted); font-size: 12px; font-style: italic; margin: 8px 0; }
 .dataquality { color: var(--muted); font-size: 12px; background: var(--panel);
-        border: 1px solid var(--border); border-radius: 6px; padding: 6px 12px; margin: 4px 0 12px; }
+        border: 1px solid var(--rule); border-radius: 6px; padding: 6px 12px; margin: 4px 0 12px; }
 .dashline { color: var(--muted); font-size: 12.5px; margin: 6px 0; }
 nav.toc { background: var(--panel); padding: 14px 20px; margin: 18px 0; }
 nav.toc ol { margin: 6px 0 0; padding-left: 22px; columns: 2; }

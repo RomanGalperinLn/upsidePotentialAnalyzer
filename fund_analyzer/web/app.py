@@ -11,6 +11,7 @@ from __future__ import annotations
 import hmac
 import logging
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -105,8 +106,7 @@ def create_app(service: ReportService | None = None) -> FastAPI:
         out = service.request(kind, ticker, ip)
         if out.state == "ready":
             text = out.path.read_text(encoding="utf-8", errors="replace")
-            text = _inject_bar(text, pages.report_bar(kind, ticker))
-            return _html(text, cache="public, max-age=600")
+            return _html(_dress_report(text, kind, ticker), cache="public, max-age=600")
         if out.state == "building":
             elapsed = int(time.time() - out.job.created)
             return _html(pages.building(kind, ticker, elapsed))
@@ -150,13 +150,24 @@ def create_app(service: ReportService | None = None) -> FastAPI:
     return app
 
 
-def _inject_bar(report_html: str, bar: str) -> str:
-    lower = report_html.lower()
-    i = lower.find("<body")
-    if i == -1:
-        return bar + report_html
-    j = report_html.find(">", i)
-    return report_html[: j + 1] + bar + report_html[j + 1 :] if j != -1 else bar + report_html
+def _insert_after(text: str, tag: str, addition: str) -> str:
+    """Insert right after the first opening ``tag``; prepend if it's missing.
+
+    Matches on the original string: lower() can change a string's length ("İ"),
+    which would shift every index taken from the lowered copy.
+    """
+    match = re.search(rf"<{tag}\b[^>]*>", text, re.IGNORECASE)
+    return text[: match.end()] + addition + text[match.end() :] if match else addition + text
+
+
+def _dress_report(report_html: str, kind: str, ticker: str) -> str:
+    """Add the site's chrome around a report. The stylesheet goes last so it
+    overrides the report's own CSS, which sits inside <body>."""
+    text = _insert_after(report_html, "head", pages.report_head(kind, ticker))
+    text = _insert_after(text, "body", pages.report_bar(kind, ticker))
+    style = f"<style>{pages.REPORT_CSS}</style>"
+    end = text.rfind("</body>")                 # the report builders emit lowercase tags
+    return text[:end] + style + text[end:] if end != -1 else text + style
 
 
 app = create_app() if os.environ.get("FA_WEB_NO_AUTOCREATE") != "1" else None
