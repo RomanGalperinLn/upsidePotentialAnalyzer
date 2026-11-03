@@ -177,7 +177,7 @@ body{padding:0!important}
   /* not group headers: their colspan cells are wider than the screen */
   .page table thead tr:last-child th:first-child:not(.group),.page table tbody td:first-child{position:sticky;left:0;box-shadow:1px 0 0 #d8dce2}
   .page table tbody td:first-child{background:#fff}
-  .page table thead tr:last-child th:first-child:not(.group){background:var(--panel)}
+  .page table thead tr:last-child th:first-child:not(.group){background:var(--panel);z-index:1}  /* every th is sticky, so later ones would paint over it */
   .fa-bar>div{flex-wrap:nowrap}
   .fa-bar a span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
   .fa-bar form{flex:1 1 auto}
